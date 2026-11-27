@@ -1,0 +1,142 @@
+# The asset flow the a2ui-web example drives: a human submit act (asset type,
+# amount, description) whose `ui` declaration the a2ui plugin renders
+# (doc/design/ui.md), then a human approve act that shows the submitted
+# content and takes the approver's remark, then a route on the decision.
+id: m-a2ui
+ver: 0.1.0
+rn: acts.form.asset
+steps:
+  - name: submit
+    id: submit
+    uses: acts.ui.a2ui
+    ui:
+      sendDataModel: true
+      dataModel:
+        # ChoicePicker keeps its selection as a string list; one type starts
+        # selected so the approve act's `${{ vars.assetType[0] }}` always reads
+        assetType: ["laptop"]
+        amount: 0
+        description: ""
+      components:
+        - { id: root, component: Column, children: [title, type_picker, amount_field, desc_field, button_row] }
+        - { id: title, component: Text, text: "Asset submission" }
+        - id: type_picker
+          component: ChoicePicker
+          label: Asset type
+          variant: mutuallyExclusive
+          displayStyle: chips
+          options:
+            - { label: Laptop, value: laptop }
+            - { label: Monitor, value: monitor }
+            - { label: Phone, value: phone }
+          value: { "@path": "/assetType" }
+        - id: amount_field
+          component: TextField
+          label: Amount
+          value: { "@path": "/amount" }
+          variant: number
+          placeholder: "0.00"
+        - id: desc_field
+          component: TextField
+          label: Description
+          value: { "@path": "/description" }
+          variant: longText
+          placeholder: What is this asset for?
+        - id: button_row
+          component: Row
+          children: [submit_label, submit_button]
+          justify: end
+        - { id: submit_label, component: Text, text: "Submit" }
+        - id: submit_button
+          component: Button
+          child: submit_label
+          variant: primary
+          action:
+            event:
+              name: submit
+              context:
+                assetType: { "@path": "/assetType" }
+                amount: { "@path": "/amount" }
+                description: { "@path": "/description" }
+
+  - name: approve
+    id: approve
+    uses: acts.ui.a2ui
+    assign:
+      owner: alice
+    # The submitted content rides the process vars (`submit`'s outputs) into
+    # this act's scope; the templates resolve at `ui:fetch` time.
+    ui:
+      sendDataModel: true
+      dataModel:
+        applicant: "Applicant: ${{ vars.actor }}"
+        assetType: "Asset type: ${{ vars.assetType[0] }}"
+        amount: "Amount: ${{ vars.amount }}"
+        description: "Description: ${{ vars.description }}"
+        remark: ""
+      components:
+        - { id: root, component: Column, children: [title, info_card, remark_field, button_row] }
+        - { id: title, component: Text, text: "Asset approval" }
+        - id: info_card
+          component: Card
+          child: info_column
+        - id: info_column
+          component: Column
+          children: [applicant_text, type_text, amount_text, desc_text]
+        - { id: applicant_text, component: Text, text: { "@path": "/applicant" } }
+        - { id: type_text, component: Text, text: { "@path": "/assetType" } }
+        - { id: amount_text, component: Text, text: { "@path": "/amount" } }
+        - { id: desc_text, component: Text, text: { "@path": "/description" } }
+        - id: remark_field
+          component: TextField
+          label: Approval remark
+          value: { "@path": "/remark" }
+          variant: longText
+          placeholder: Why?
+        - id: button_row
+          component: Row
+          children: [approve_button, reject_button]
+          justify: end
+        - id: approve_button
+          component: Button
+          child: approve_label
+          variant: primary
+          action:
+            event:
+              name: approve
+              context:
+                decision: approve
+                remark: { "@path": "/remark" }
+        - { id: approve_label, component: Text, text: "Approve" }
+        - id: reject_button
+          component: Button
+          child: reject_label
+          action:
+            event:
+              name: reject
+              context:
+                decision: reject
+                remark: { "@path": "/remark" }
+        - { id: reject_label, component: Text, text: "Reject" }
+
+  - name: route
+    id: route
+    branches:
+      - name: approved
+        id: approved
+        if: "decision == 'approve'"
+        steps:
+          - name: record
+            id: record_approved
+            uses: acts.transform.set
+            params:
+              outcome: "approved: ${{ assetType[0] }} for ${{ amount }}"
+      - name: rejected
+        id: rejected
+        if: "decision != 'approve'"
+        steps:
+          - name: record
+            id: record_rejected
+            uses: acts.transform.set
+            params:
+              outcome: "rejected: ${{ remark }}"

@@ -57,6 +57,9 @@ mod snapshot;
 mod store;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
+/// The declared-UI request pipeline: providers, the `ui:fetch`/`ui:data`
+/// actions and the `type: "ui"` wire shape.
+pub mod ui;
 mod utils;
 mod validator;
 
@@ -74,9 +77,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub use crate::scheduler::{Context, HealthState, SchedulerHealth};
 pub use acl::{
     ACTION_DISABLE_USER, ACTION_ENABLE_USER, ACTION_LOGIN, ACTION_LOGOUT, ACTION_LOGOUT_USER,
-    ACTION_REFRESH, ACTION_SETUSER, ACTION_SUBSCRIBE, ACTION_WHOAMI, ANONYMOUS_ROLE, AccessControl,
-    AclError, AnonymousAcl, AuthenticationResult, CATALOG_GROUPS, DisabledAcl, LoginTokens,
-    Principal, ScopePolicy, UserPolicy, UserSpec, action_catalog, carries_own_credential,
+    ACTION_REFRESH, ACTION_SETUSER, ACTION_SUBSCRIBE, ACTION_UI_DATA, ACTION_UI_FETCH,
+    ACTION_WHOAMI, ANONYMOUS_ROLE, AccessControl, AclError, AnonymousAcl, AuthenticationResult,
+    CATALOG_GROUPS, DisabledAcl, LoginTokens, Principal, ScopePolicy, UserPolicy, UserSpec,
+    action_catalog, carries_own_credential,
 };
 pub use builder::EngineBuilder;
 pub use caps::Capability;
@@ -111,6 +115,7 @@ pub use signal::Signal;
 pub use snapshot::{MAX_TTL_SECS, SnapshotEntry, SnapshotManager, SnapshotOptions, SnapshotPolicy};
 pub use store::*;
 pub use tokio_util::sync::CancellationToken;
+pub use ui::{UiContext, UiProvider, envelope_messages};
 pub type Result<T> = std::result::Result<T, ActError>;
 
 pub(crate) use crate::scheduler::NodeKind;

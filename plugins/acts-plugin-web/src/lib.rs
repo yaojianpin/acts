@@ -247,6 +247,8 @@ impl WebPlugin {
                 "/snap/reply",
                 capped("/snap/reply", post(routes::snap_reply)),
             )
+            .route("/ui/fetch", capped("/ui/fetch", post(routes::ui_fetch)))
+            .route("/ui/data", capped("/ui/data", post(routes::ui_data)))
             .route_layer(middleware::from_fn_with_state(
                 engine.clone(),
                 auth::require_auth,

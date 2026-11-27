@@ -95,10 +95,26 @@ impl NodeContent {
         }
     }
 
+    pub fn uses(&self) -> Option<String> {
+        match self {
+            NodeContent::Step(node) => node.uses.clone(),
+            _ => None,
+        }
+    }
+
     pub fn params(&self) -> serde_json::Value {
         match self {
             NodeContent::Step(node) => node.params.clone(),
             _ => serde_json::Value::Null,
+        }
+    }
+
+    /// The node's declared ui: a step's `ui` declaration (`crate::ui`),
+    /// `None` for a workflow/branch node.
+    pub fn ui(&self) -> Option<&serde_json::Value> {
+        match self {
+            NodeContent::Step(node) => node.ui.as_ref(),
+            _ => None,
         }
     }
 }

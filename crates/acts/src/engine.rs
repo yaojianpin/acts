@@ -1,5 +1,5 @@
 use crate::{
-    AccessControl, ActFunction, ActPackage, ActPlugin, ActUserVar, ChannelOptions, Config,
+    AccessControl, ActFunction, ActPackage, ActPlugin, ActUserVar, ChannelOptions, Config, Message,
     Principal, Signal, Vars,
     builder::EngineBuilder,
     export::{Channel, Executor},
@@ -177,6 +177,27 @@ impl Engine {
         provider: Option<&str>,
     ) -> crate::Result<()> {
         self.runtime.env().register_fn(function, provider)
+    }
+
+    /// Register a UI provider under its own [`crate::ui::UiProvider::name`]
+    /// — the name the declaring step's `uses` package routes to (the shipped
+    /// dialect is the `acts.ui.a2ui` package's id, see `doc/design/ui.md`).
+    /// One name, one provider: a second registration under a taken name is
+    /// refused. Call it from [`ActPlugin::prepare`] or an embedder.
+    pub fn register_ui(&self, provider: Arc<dyn crate::ui::UiProvider>) -> crate::Result<()> {
+        self.runtime.ui_registry().register(provider)
+    }
+
+    /// Emit UI envelopes as `type: "ui"` messages on the engine's channels.
+    ///
+    /// This is the plugin-side path: the kernel emits the `ui:fetch` render
+    /// stream itself; a provider's terminal [`crate::ui::UiProvider::close`]
+    /// envelopes go out through here when the act settles.
+    pub fn emit_ui(&self, messages: &[Message]) {
+        let emitter = self.runtime.emitter();
+        for message in messages {
+            emitter.emit_req(message);
+        }
     }
 
     /// Register a snapshot variable at the engine level — the in-process twin
@@ -421,6 +442,15 @@ impl Engine {
                 move |chan_id: String, msg: crate::Message| {
                     let acl = acl.clone();
                     Box::pin(async move {
+                        // The ui envelope stream is not a scope request: its
+                        // render was already admitted at `ui:fetch` (the
+                        // task-level owner/assignee/grant check), and the
+                        // message names no snapshot scope — the scope check
+                        // below would withhold it from every scoped subject,
+                        // including the one that asked for it.
+                        if msg.r#type == crate::ui::MESSAGE_TYPE {
+                            return true;
+                        }
                         let subject = chan_id.split('/').next().unwrap_or("");
                         let Some(principal) = acl.principal_of(subject).await else {
                             return false;

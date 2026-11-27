@@ -77,6 +77,9 @@ fn value<T: serde::Serialize>(r: crate::Result<T>) -> Ret {
         Err(crate::ActError::Denied(msg)) => Err(Error::Denied(msg)),
         // The entity the caller named does not exist: its id, its refusal.
         Err(crate::ActError::NotFound(msg)) => Err(Error::NotFound(msg)),
+        // A settled act (its `ui:fetch` arrived too late) keeps its kind: the
+        // caller re-reads the act instead of retrying the render.
+        Err(crate::ActError::Conflict(msg)) => Err(Error::Conflict(msg)),
         // A caller-correctable payload problem (a missing `uses`, an empty
         // pid): the same mapping the ACL management calls use.
         Err(crate::ActError::Action(msg)) => Err(Error::Invalid(msg)),
@@ -220,7 +223,14 @@ pub async fn apply_as(
         // checked again there, against the same principal — one policy,
         // enforced at each entry point, so a caller that reaches the executor
         // directly is held to exactly what this table would grant it.
-        crate::acl::check_action(principal, name).map_err(deny)?;
+        //
+        // `ui:fetch`/`ui:data` gate themselves (`crate::ui::prepare`): an
+        // explicit grant is one way in, being the act's owner or active
+        // delegatee is the other — neither implies the other, so the global
+        // grant check alone would wrongly refuse an owner without grants.
+        if !name.starts_with("ui:") {
+            crate::acl::check_action(principal, name).map_err(deny)?;
+        }
     }
 
     let executor = engine.executor(principal);
@@ -237,6 +247,14 @@ pub async fn apply_as(
             let pid = pop(&mut options, "pid")?;
             let tid = pop(&mut options, "tid")?;
             value(executor.act().remove(&pid, &tid, options).await)
+        }
+        // The declared-UI request pipeline (`crate::ui`): its own gate, its
+        // own provider routing, no executor handle.
+        name if name == crate::acl::ACTION_UI_FETCH => {
+            value(crate::ui::fetch(engine, principal, options).await)
+        }
+        name if name == crate::acl::ACTION_UI_DATA => {
+            value(crate::ui::data(engine, principal, options).await)
         }
         "act:submit" => {
             let pid = pop(&mut options, "pid")?;

@@ -47,6 +47,8 @@ pub struct Runtime {
     pub(crate) snapshots: Arc<SnapshotRegistry>,
     /// The fetch-on-miss single-flight coordinator (see `crate::snapshot`).
     fetches: crate::snapshot::SnapFetchRegistry,
+    /// The declared-UI providers (`Step.ui`, see `crate::ui`).
+    ui: Arc<crate::ui::UiRegistry>,
     /// The deterministic kernel host: it *is* the engine — it owns every
     /// started process (start, actions, effects, messages) and drives the operations
     /// over the aggregate documents, including the store-facing timers
@@ -83,6 +85,7 @@ impl std::fmt::Debug for Runtime {
                 "snapshots",
                 &format_args!("<{} entries>", self.snapshots.len()),
             )
+            .field("ui", &self.ui)
             .field("health", &self.scheduler_health())
             .finish()
     }
@@ -266,6 +269,11 @@ impl Runtime {
     /// The fetch-on-miss coordinator (single-flight per `(target, scope)`).
     pub(crate) fn fetch_registry(&self) -> &crate::snapshot::SnapFetchRegistry {
         &self.fetches
+    }
+
+    /// The declared-UI providers (`Step.ui`, see `crate::ui`).
+    pub fn ui_registry(&self) -> Arc<crate::ui::UiRegistry> {
+        self.ui.clone()
     }
 
     /// Register a variable-provided snapshot target (`pack:publish` with
@@ -769,6 +777,7 @@ impl Runtime {
             schema_cache,
             snapshots,
             fetches: crate::snapshot::SnapFetchRegistry::new(),
+            ui: Arc::new(crate::ui::UiRegistry::new()),
             workers,
             driver: Arc::new(parking_lot::Mutex::new(None)),
             #[cfg(not(test))]

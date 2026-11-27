@@ -178,6 +178,9 @@ pub enum ActPackageCatalog {
     /// such as Store, State, Observability, Pubsub
     #[default]
     App,
+
+    /// the packages for UI, such as Web, Terminal, Mobile
+    Ui,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

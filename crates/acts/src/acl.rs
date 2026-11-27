@@ -52,6 +52,15 @@ pub const ACTION_WHOAMI: &str = "acl:whoami";
 /// any other: a user may subscribe only if `msg:sub` is in its `allow` list.
 pub const ACTION_SUBSCRIBE: &str = "msg:sub";
 
+/// `ui:fetch { pid, tid }` — render a human act's declared UI (`Step.ui`).
+/// Authorized by an explicit grant on the action or by being the act's
+/// owner / active delegatee (see `crate::ui` and `doc/design/ui.md`).
+pub const ACTION_UI_FETCH: &str = "ui:fetch";
+
+/// `ui:data { pid, tid, source, args }` — one lazy UI data source's value;
+/// the same gate as [`ACTION_UI_FETCH`].
+pub const ACTION_UI_DATA: &str = "ui:data";
+
 /// `acl:login` — exchange user + password for a session token pair. Allowed
 /// without a credential: the credentials are the payload.
 pub const ACTION_LOGIN: &str = "acl:login";
@@ -444,7 +453,7 @@ pub fn action_catalog(action: &str) -> &'static str {
         "model:ls" | "model:get" | "pack:ls" | "pack:get" | "proc:ls" | "proc:get"
         | "proc:graph" | "task:ls" | "task:get" | "msg:ls" | "msg:get" | "evt:ls" | "evt:get"
         | "snap:get" | "snap:ls" | ACTION_WHOAMI | ACTION_GETUSER | ACTION_USERS
-        | ACTION_SUBSCRIBE => "read",
+        | ACTION_SUBSCRIBE | ACTION_UI_FETCH | ACTION_UI_DATA => "read",
         "model:deploy" | "pack:publish" => "deploy",
         "proc:start"
         | "proc:start_from_model"

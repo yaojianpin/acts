@@ -357,6 +357,16 @@ pub struct Step {
     #[serde(default)]
     pub exposes: Vec<Variant>,
 
+    /// The human act's declared UI. The step runs it through a UI package:
+    /// the `uses` id names the package *and* the provider the kernel routes
+    /// the declaration to (the shipped dialect is the `acts.ui.a2ui`
+    /// package, whose Irq run-as parks the act). The value is
+    /// provider-native and rides `tasks.node_data` (see `crate::ui` and
+    /// `doc/design/ui.md`); `${{ }}` templates in it resolve at request
+    /// time against the act's scope.
+    #[serde(default)]
+    pub ui: Option<JsonValue>,
+
     /// The kernel's own template step for a container package's `in` fan-out
     /// (`<step>#item`), set by the import
     /// ([`crate::scheduler::shell::model::materialize_container_acts`]) and
@@ -525,6 +535,12 @@ impl Step {
         self
     }
 
+    /// Declare the act's UI (see [`Step::ui`]).
+    pub fn with_ui(mut self, ui: JsonValue) -> Self {
+        self.ui = Some(ui);
+        self
+    }
+
     pub fn exposes(&self) -> Vars {
         let mut vars = Vars::new();
         self.exposes.iter().for_each(|var| {
@@ -635,5 +651,48 @@ mod tests {
         assert_eq!(serde_json::to_value(Assign::default()).unwrap(), json!({}));
         let parsed: Assign = serde_json::from_value(round).unwrap();
         assert_eq!(parsed, assign);
+    }
+
+    #[test]
+    fn ui_round_trips_and_defaults_to_none() {
+        // a declaration carries no provider: the kernel routes it to the
+        // default (the `acts.ui.a2ui` package's id); an explicit `provider`
+        // key stays legal for a second dialect
+        let ui = json!({
+            "sendDataModel": true,
+            "dataModel": { "amount": "${{ vars.amount }}" },
+            "components": [{ "id": "root", "component": "Column" }]
+        });
+        let step: Step = serde_json::from_value(json!({ "id": "approve", "ui": ui })).unwrap();
+        assert_eq!(step.ui.as_ref().unwrap(), &ui);
+        let round = serde_json::to_value(&step).unwrap();
+        assert_eq!(round["ui"], ui);
+        // serde round trip: the declaration survives unchanged
+        let parsed: Step = serde_json::from_value(round).unwrap();
+        assert_eq!(parsed.ui.as_ref().unwrap(), &ui);
+
+        // an explicit provider rides untouched
+        let routed: Step = serde_json::from_value(json!({
+            "id": "approve",
+            "ui": { "provider": "other", "components": [{ "id": "root", "component": "Text" }] }
+        }))
+        .unwrap();
+        assert_eq!(routed.ui.as_ref().unwrap()["provider"], json!("other"));
+
+        // a model without the key stays clean
+        let plain: Step = serde_json::from_value(json!({ "id": "plain" })).unwrap();
+        assert_eq!(plain.ui, None);
+        assert!(serde_json::to_value(&plain).is_ok());
+    }
+
+    #[test]
+    fn with_ui_sets_the_declaration() {
+        let step = Step::default().with_id("s1").with_ui(json!({
+            "components": [{ "id": "root", "component": "Text" }]
+        }));
+        assert_eq!(
+            step.ui.as_ref().unwrap()["components"],
+            json!([{ "id": "root", "component": "Text" }])
+        );
     }
 }

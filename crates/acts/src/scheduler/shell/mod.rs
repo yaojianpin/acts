@@ -122,7 +122,7 @@ pub(crate) mod caps;
 mod context;
 
 mod errors;
-mod facts;
+pub(crate) mod facts;
 pub(crate) mod graph;
 mod liveness;
 pub(crate) mod model;

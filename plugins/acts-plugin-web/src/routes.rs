@@ -419,6 +419,29 @@ pub async fn snap_reply(
     call(&state, &principal, "snap:reply", payload).await
 }
 
+/// The declared-UI request pipeline (`crate::ui`): the route only maps the
+/// path onto the wire action — the gate (an explicit grant, or being the
+/// act's owner / active delegatee) lives in the kernel, exactly like the
+/// `/api/act/{action}` surface. The envelopes ride the SSE subscription
+/// (`type=ui`); the reply is metadata only.
+pub async fn ui_fetch(
+    State(state): State<Arc<Engine>>,
+    Extension(principal): Extension<Principal>,
+    Json(data): Json<Vars>,
+) -> Result<impl IntoResponse, AppError> {
+    call(&state, &principal, acts::ACTION_UI_FETCH, data).await
+}
+
+/// One lazy UI data source (`ui:data`): the value rides the reply — A2UI's
+/// `callAgentFunction`/`agentFunctionResponse` pairing.
+pub async fn ui_data(
+    State(state): State<Arc<Engine>>,
+    Extension(principal): Extension<Principal>,
+    Json(data): Json<Vars>,
+) -> Result<impl IntoResponse, AppError> {
+    call(&state, &principal, acts::ACTION_UI_DATA, data).await
+}
+
 /// Fire a deployed trigger from an HTTP POST whose JSON body becomes the
 /// trigger payload — a webhook-style URL trigger is just a `manual` trigger
 /// reached over HTTP.

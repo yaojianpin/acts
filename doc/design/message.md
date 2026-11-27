@@ -33,6 +33,7 @@
 | `step` | step：无 `uses` 的 task payload 与带 `uses` 的 act payload 统一 |
 | `notice` | 通知：`RunAs::Msg` 包活动的唯一投递（`acts.core.msg` 等，计算后的 params 同时作为 `outputs`），以及催办记录（`act:remind` 发出，`from/to/message` params 同样进 `outputs`；见 `design/remind.md`） |
 | `assignment` | 转办/代办/撤销代办通知（`ref_msg_id` 指向原 `Created`） |
+| `ui` | UI render stream: one message carries one provider envelope (`inputs.a2ui`, `inputs.options` with `pid`/`tid` for subscription filtering; see `design/ui.md`) |
 
 内核物化的包装节点只存在于图/行投影，不产生消息：`<step>#item` 模板
 step，以及 `<step>#acts`/`<step>#in`/`<step>#act<N>` 虚拟分支。虚拟分支
