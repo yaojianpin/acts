@@ -688,9 +688,11 @@ pub(crate) fn headless_scope(
     let mut special = Vars::new();
     let mut vars = Vars::new();
     for (name, raw) in &spec.vars {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
-            continue;
-        };
+        // a string decision input is stored bare (`dev box`), everything else
+        // JSON text — decode tolerantly instead of dropping the name (a
+        // branch guard that cannot read `decision` fails the branch)
+        let value = serde_json::from_str::<serde_json::Value>(raw)
+            .unwrap_or_else(|_| serde_json::Value::String(raw.clone()));
         if matches!(name.as_str(), "$parent" | "$root") {
             special.set(name, value);
         } else {
@@ -885,13 +887,19 @@ mod tests {
         let (scope, task, ctx) = headless_scope(&runtime, &spec("s1")).unwrap();
         assert_eq!(task.pid, "p-scope");
         assert_eq!(task.node().id(), "s1");
-        // Seeded vars: valid JSON only, and the fan-out private names stay out
-        // of the public scope.
+        // Seeded vars: valid JSON decodes to its value, bare text (a string
+        // decision input, `kernel_inputs` keeps it as-is) decodes to the
+        // literal string, and the fan-out private names stay out of the
+        // public scope.
         assert_eq!(task.data().get::<i32>("v"), Some(1));
         // Private engine names are seeded like any other variable (the scope
         // chain carries them); the output surface is what filters them.
         assert_eq!(task.data().get::<i32>("#private"), Some(2));
-        assert!(task.data().get::<serde_json::Value>("broken").is_none());
+        assert_eq!(
+            task.data().get::<String>("broken").as_deref(),
+            Some("{not json"),
+            "bare text decodes as the literal string instead of vanishing"
+        );
         assert_eq!(
             scope.env().get::<String>("declared").as_deref(),
             Some("from-env")

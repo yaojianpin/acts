@@ -1,0 +1,2 @@
+# the static page (`web/dist`, built by `bun run build` in `web/`)
+tower-http = { workspace = true, features = ["fs"] }

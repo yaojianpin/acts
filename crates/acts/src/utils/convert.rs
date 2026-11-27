@@ -141,7 +141,10 @@ pub fn get_expr(text: &str) -> Option<String> {
 }
 
 pub fn get_exprs(text: &str) -> Vec<(core::ops::Range<usize>, String, String)> {
-    static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$\{\{(.*)\}\}").unwrap());
+    // non-greedy: a string with several templates must yield one capture per
+    // template — the greedy form fused them into a single expression whose
+    // content contained the literal `}}` between them and never compiled
+    static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$\{\{(.*?)\}\}").unwrap());
     RE.captures_iter(text)
         .map(|caps| {
             let input = caps.get(0).unwrap();
@@ -204,6 +207,13 @@ mod tests {
         assert_eq!(exprs[0].2, " 1 ");
         assert_eq!(exprs[0].0, 1..9);
         assert_eq!(exprs[1].2, " 2 ");
+
+        // one line, two templates: the greedy form fused them into a single
+        // expression whose content carried the `}}` between them
+        let exprs = get_exprs("approved: ${{ vars.a }} for ${{ vars.b }}");
+        assert_eq!(exprs.len(), 2);
+        assert_eq!(exprs[0].2, " vars.a ");
+        assert_eq!(exprs[1].2, " vars.b ");
 
         assert!(get_exprs("no expression").is_empty());
     }

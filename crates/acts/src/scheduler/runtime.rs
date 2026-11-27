@@ -685,6 +685,11 @@ impl Runtime {
             // completing act would fold it into the parent and overwrite the
             // run's `$initiator`.
             .filter(|(key, _)| key.as_str() != consts::ACT_ACTOR)
+            // A string input stays bare text: the push/act-control fields
+            // (`uses`, `name`, `assign`, …) read these pairs as plain values.
+            // Scope readers decode tolerantly — JSON when it parses, the
+            // literal text otherwise (`root_variables`, `evaluate_scope_expr`)
+            // — so a bare `dev box` still reaches the templates and guards.
             .map(|(key, value)| match value {
                 serde_json::Value::String(text) => (key.clone(), text.clone()),
                 other => (key.clone(), other.to_string()),
@@ -1000,6 +1005,34 @@ mod tests {
 
     fn runtime() -> Arc<Runtime> {
         Runtime::new(&Config::default(), None).unwrap()
+    }
+
+    /// The completion wire contract: the control fields read these pairs as
+    /// plain values (a pushed act's `uses`/`name`/`assign` are bare), the
+    /// business actor never lands on the act's scope, and the non-string
+    /// values ride as their JSON text. The scope side decodes tolerantly —
+    /// the regression for that lives in `ui::tests`
+    /// (`ui_a_string_decision_input_reaches_the_next_act`).
+    #[test]
+    fn kernel_inputs_keep_strings_bare_and_drop_the_actor() {
+        let options = crate::Vars::new()
+            .with("answer", "dev box")
+            .with("amount", 1234)
+            .with("uses", "acts.core.irq")
+            .with(consts::ACT_ACTOR, "alice");
+        let inputs = Runtime::kernel_inputs(&options);
+        let by_name = |name: &str| {
+            inputs
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        // bare text: the push/act-control readers compare these directly
+        assert_eq!(by_name("answer"), Some("dev box"));
+        assert_eq!(by_name("uses"), Some("acts.core.irq"));
+        assert_eq!(by_name("amount"), Some("1234"));
+        // attribution never lands on the act's scope
+        assert!(by_name(consts::ACT_ACTOR).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -108,6 +108,9 @@ tonic = { version = "0.14", default-features = false, features = [
 tonic-prost = "0.14"
 prost = "0.14"
 axum = "0.8"
+# `tower-http` serves the a2ui-web example's vite-built static page; members
+# enable only the features they need (the example: `fs`).
+tower-http = { version = "0.6", default-features = false }
 # `tower` is axum's own service layer crate, pinned here so a member's test can
 # drive a router in-process (`oneshot`) instead of racing a socket.
 tower = { version = "0.5", features = ["util"] }
