@@ -41,6 +41,10 @@ impl UiProvider for A2uiProvider {
         PACKAGE_ID
     }
 
+    async fn schema(&self, declaration: &JsonValue) -> Option<JsonValue> {
+        derive_decision_schema(declaration)
+    }
+
     async fn render(&self, ctx: &UiContext) -> acts::Result<Vec<JsonValue>> {
         let surface = format!("{}/{}", ctx.pid, ctx.tid);
         let envelopes = match spec::spec_of(ctx)? {
@@ -205,4 +209,181 @@ fn scope_pairs(ctx: &UiContext) -> Vec<(String, String)> {
         .unwrap_or_default();
     pairs.push(("args".to_string(), ctx.args.to_value().to_string()));
     pairs
+}
+
+/// The decision contract the layout declares (`doc/design/ui.md` §6.5),
+/// derived for [`UiProvider::schema`]: every button's `action.event.context`
+/// names a key the decision submits, and its value names the shape —
+///
+/// - a literal is the only value that key may carry; the same key bound to
+///   distinct literals across buttons becomes the enum of them
+///   (`decision: "approve" | "reject"`),
+/// - a `@path` into a `ChoicePicker`'s value binding becomes the picker's
+///   option values (the single-select string list the component writes),
+/// - a `@path` into a `TextField` becomes `number` for the `number`
+///   variant, `string` otherwise,
+/// - a key bound by every button is `required`; a key bound by no button
+///   is client-local and rejected (`additionalProperties: false`),
+/// - `sendDataModel: true` adds the optional `dataModel` key the client
+///   merges into the outputs.
+///
+/// `None` for a passthrough declaration (`envelopes`): the author's own
+/// envelopes carry no derivable form. No components either way (an empty
+/// surface) yields no keys to derive, so `None` too.
+pub(crate) fn derive_decision_schema(declaration: &JsonValue) -> Option<JsonValue> {
+    let components = declaration.get("components")?.as_array()?;
+    let send_data_model = declaration
+        .get("sendDataModel")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+
+    // the field components bound to a data-model path: the type source for
+    // whatever a button's context binds
+    let mut pickers: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut fields: HashMap<&str, &str> = HashMap::new();
+    for component in components {
+        let kind = component.get("component").and_then(JsonValue::as_str);
+        let path = component
+            .get("value")
+            .and_then(|binding| binding.get("@path"))
+            .and_then(JsonValue::as_str);
+        let Some((kind, path)) = kind.zip(path) else {
+            continue;
+        };
+        match kind {
+            "ChoicePicker" => {
+                let values: Vec<&str> = component
+                    .get("options")
+                    .and_then(JsonValue::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|option| option.get("value"))
+                    .filter_map(JsonValue::as_str)
+                    .collect();
+                if !values.is_empty() {
+                    pickers.insert(path, values);
+                }
+            }
+            "TextField" => {
+                fields.insert(
+                    path,
+                    component
+                        .get("variant")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("shortText"),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    // the buttons' context bindings, per key
+    let mut buttons: Vec<Vec<(&str, &JsonValue)>> = Vec::new();
+    for component in components {
+        if component.get("component").and_then(JsonValue::as_str) != Some("Button") {
+            continue;
+        }
+        let Some(context) = component
+            .pointer("/action/event/context")
+            .and_then(JsonValue::as_object)
+        else {
+            continue;
+        };
+        if context.is_empty() {
+            continue;
+        }
+        buttons.push(
+            context
+                .iter()
+                .map(|(name, value)| (name.as_str(), value))
+                .collect(),
+        );
+    }
+    if buttons.is_empty() {
+        return None;
+    }
+
+    let count = buttons.len();
+    let mut properties = serde_json::Map::new();
+    let mut required = Vec::new();
+    let mut keys: Vec<&str> = buttons
+        .iter()
+        .flat_map(|context| context.iter().map(|(key, _)| *key))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    for key in keys {
+        let bound = buttons
+            .iter()
+            .filter(|context| context.iter().any(|(name, _)| *name == key))
+            .count();
+        if bound == count {
+            required.push(key.to_string());
+        }
+        // the distinct sources this key is bound to across its buttons
+        let sources: Vec<&JsonValue> = buttons
+            .iter()
+            .filter_map(|context| {
+                context
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, binding)| *binding)
+            })
+            .collect();
+        let property = derive_property(&sources, &pickers, &fields);
+        properties.insert(key.to_string(), property);
+    }
+    if send_data_model {
+        properties.insert("dataModel".to_string(), json!({}));
+    }
+    Some(json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+    }))
+}
+
+/// The property schema for one submitted key, from the distinct bindings its
+/// buttons declare. Bindings that disagree (a literal here, a path there, two
+/// different fields) leave the key unconstrained — the layout is ambiguous,
+/// so the kernel enforces only what the layout states unambiguously.
+fn derive_property(
+    sources: &[&JsonValue],
+    pickers: &HashMap<&str, Vec<&str>>,
+    fields: &HashMap<&str, &str>,
+) -> JsonValue {
+    let mut literals: Vec<&str> = Vec::new();
+    let mut paths: Vec<&str> = Vec::new();
+    for source in sources {
+        match source.get("@path").and_then(JsonValue::as_str) {
+            Some(path) => paths.push(path),
+            None => {
+                if let Some(literal) = source.as_str() {
+                    literals.push(literal);
+                } else {
+                    return json!({});
+                }
+            }
+        }
+    }
+    if !literals.is_empty() && paths.is_empty() {
+        literals.sort_unstable();
+        literals.dedup();
+        return json!({ "type": "string", "enum": literals });
+    }
+    if literals.is_empty() && paths.iter().all(|path| *path == paths[0]) {
+        let path = paths[0];
+        if let Some(values) = pickers.get(path) {
+            let values: Vec<&str> = values.to_vec();
+            return json!({
+                "type": "array",
+                "items": { "type": "string", "enum": values },
+            });
+        }
+        if let Some(variant) = fields.get(path) {
+            return json!({ "type": if *variant == "number" { "number" } else { "string" } });
+        }
+    }
+    json!({})
 }

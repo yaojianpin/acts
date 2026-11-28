@@ -4,6 +4,7 @@
 //! have their own suites in `spec` and `http`.
 
 use super::*;
+use crate::provider::derive_decision_schema;
 use acts::actions::apply_as;
 use acts::{Principal, Vars, Workflow};
 use serde_json::{Value as JsonValue, json};
@@ -631,4 +632,200 @@ async fn acts_that_never_rendered_keep_no_surface_record() {
             Err(other) => panic!("{other:?}"),
         }
     }
+}
+
+// ----- the decision schema the layout derives -----
+
+#[test]
+fn the_layout_derives_the_decision_schema() {
+    let declaration = json!({
+        "sendDataModel": true,
+        "components": [
+            { "id": "root", "component": "Column", "children": ["picker", "amount", "btns"] },
+            { "id": "picker", "component": "ChoicePicker", "variant": "mutuallyExclusive",
+              "options": [
+                { "label": "Laptop", "value": "laptop" },
+                { "label": "Monitor", "value": "monitor" },
+              ],
+              "value": { "@path": "/assetType" } },
+            { "id": "amount", "component": "TextField", "variant": "number", "value": { "@path": "/amount" } },
+            { "id": "desc", "component": "TextField", "value": { "@path": "/description" } },
+            { "id": "btns", "component": "Row", "children": ["ok", "no"] },
+            { "id": "ok", "component": "Button", "child": "ok_label",
+              "action": { "event": { "name": "submit", "context": {
+                "assetType": { "@path": "/assetType" },
+                "amount": { "@path": "/amount" },
+                "description": { "@path": "/description" },
+              } } } },
+            { "id": "ok_label", "component": "Text", "text": "Submit" },
+            { "id": "no", "component": "Button", "variant": "secondary",
+              "action": { "event": { "name": "resubmit", "context": {
+                "amount": { "@path": "/amount" },
+              } } } },
+        ],
+    });
+    let schema = derive_decision_schema(&declaration).expect("the layout derives a schema");
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
+    // bound by every button: required; single button: optional
+    assert_eq!(schema["required"], json!(["amount"]));
+    // the picker bound path becomes the option enum, as the single-select list
+    assert_eq!(
+        schema["properties"]["assetType"],
+        json!({ "type": "array", "items": { "type": "string", "enum": ["laptop", "monitor"] } })
+    );
+    // the number variant of the bound TextField
+    assert_eq!(schema["properties"]["amount"], json!({ "type": "number" }));
+    // the long-text variant bound by one button only
+    assert_eq!(
+        schema["properties"]["description"],
+        json!({ "type": "string" })
+    );
+    // sendDataModel declares the dataModel key the client merges
+    assert_eq!(schema["properties"]["dataModel"], json!({}));
+
+    // a payload the layout does not declare is refused
+    let error =
+        acts::ActSchema::validate_raw(&schema, &json!({ "amount": 5, "junk": 1 })).unwrap_err();
+    assert!(error.to_string().contains("Validation error"), "{error}");
+
+    // the payload a conforming client submits passes
+    acts::ActSchema::validate_raw(&schema, &json!({ "amount": 5, "assetType": ["monitor"] }))
+        .unwrap();
+}
+
+#[test]
+fn decision_literals_become_the_enum() {
+    let declaration = json!({
+        "sendDataModel": false,
+        "components": [
+            { "id": "root", "component": "Column", "children": ["ok", "no"] },
+            { "id": "ok", "component": "Button",
+              "action": { "event": { "name": "approve", "context": {
+                "decision": "approve", "remark": { "@path": "/remark" },
+              } } } },
+            { "id": "no", "component": "Button",
+              "action": { "event": { "name": "reject", "context": {
+                "decision": "reject", "remark": { "@path": "/remark" },
+              } } } },
+        ],
+    });
+    let schema = derive_decision_schema(&declaration).expect("the buttons derive a schema");
+    assert_eq!(
+        schema["properties"]["decision"],
+        json!({ "type": "string", "enum": ["approve", "reject"] })
+    );
+    assert_eq!(schema["required"], json!(["decision", "remark"]));
+    // no sendDataModel: the dataModel key is not part of the contract
+    assert!(schema["properties"]["dataModel"].is_null());
+
+    // a decision literal outside the buttons' enum is refused
+    let error =
+        acts::ActSchema::validate_raw(&schema, &json!({ "decision": "maybe" })).unwrap_err();
+    assert!(error.to_string().contains("Validation error"), "{error}");
+}
+
+#[test]
+fn a_passthrough_declaration_derives_no_schema() {
+    let declaration = json!({
+        "envelopes": [{ "version": "1.0", "createSurface": { "surfaceId": "{{surface}}" } }],
+    });
+    assert!(derive_decision_schema(&declaration).is_none());
+    assert!(derive_decision_schema(&json!({ "components": [] })).is_none());
+}
+
+/// The kernel enforces the derived schema at the decision: a payload the
+/// layout does not declare is refused (the act keeps waiting), a conforming
+/// one completes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decision_off_the_declared_layout_is_refused() {
+    let engine = acts::Engine::builder()
+        .add_plugin(&UiPlugin::with_config(UiConfig::dev()))
+        .start()
+        .await
+        .unwrap();
+    let workflow = Workflow::from_yml(
+        r#"
+id: m-schema
+ver: 0.1.0
+steps:
+  - name: submit
+    id: submit
+    uses: acts.ui.a2ui
+    ui:
+      sendDataModel: true
+      components:
+        - { id: root, component: Column, children: [picker, amount, btn] }
+        - { id: picker, component: ChoicePicker, variant: mutuallyExclusive,
+            options: [{ label: Laptop, value: laptop }, { label: Monitor, value: monitor }],
+            value: { "@path": /assetType } }
+        - { id: amount, component: TextField, variant: number, value: { "@path": /amount } }
+        - { id: btn, component: Button, action: { event: { name: submit, context: {
+            assetType: { "@path": /assetType }, amount: { "@path": /amount } } } } }
+"#,
+    )
+    .unwrap();
+    engine
+        .executor(&Principal::unrestricted())
+        .model()
+        .deploy(&workflow, None)
+        .await
+        .unwrap();
+
+    let (tx, rx) = mpsc::channel::<acts::Message>();
+    engine.channel().on_message(move |e| {
+        let tx = tx.clone();
+        async move {
+            let _ = tx.send(e.inner().clone());
+        }
+    });
+    let principal = Principal::unrestricted();
+    let pid = engine
+        .executor(&principal)
+        .proc()
+        .start(&workflow.id, Vars::new())
+        .await
+        .unwrap()
+        .pid()
+        .to_string();
+    let mut tid = String::new();
+    while tid.is_empty() {
+        let message = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        if message.r#type == "step"
+            && message.state == MessageState::Created
+            && message.nid == "submit"
+        {
+            tid = message.tid.clone();
+        }
+    }
+
+    // a payload the layout does not declare: refused, nothing durable
+    let error = engine
+        .executor(&principal)
+        .act()
+        .complete(&pid, &tid, Vars::new().with("amount", 5))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("do not satisfy the declared ui"),
+        "{error}"
+    );
+
+    // a payload the layout declares: completes the act
+    engine
+        .executor(&principal)
+        .act()
+        .complete(
+            &pid,
+            &tid,
+            Vars::new()
+                .with("assetType", json!(["monitor"]))
+                .with("amount", 5)
+                .with(
+                    "dataModel",
+                    json!({ "assetType": ["monitor"], "amount": 5 }),
+                ),
+        )
+        .await
+        .unwrap();
 }

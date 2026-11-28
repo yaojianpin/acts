@@ -560,6 +560,45 @@ reassignment/delegation the original owner's submit is refused, and the
 client re-fetches the UI on the `assignment` message. `ui:fetch`/`ui:data`
 sit behind the same gate (§3.2).
 
+### 6.5 The submitted-data guarantee
+
+What the renderer submits is validated in layers; the last one is the
+guarantee.
+
+1. **Client checks (UX)**: the basic catalog's `Checkable` components
+   (`TextField`, `ChoicePicker`, `CheckBox`) declare `@checks`
+   (`required`/`regex`/`length`/`numeric`/`email`); a renderer that wires
+   the catalog's validation functions evaluates them reactively and shows
+   the errors while the user types. Advisory — the server cannot trust it.
+2. **Kernel decision schema (the guarantee)**: the layout is the contract.
+   Before a decision lands, the kernel asks the parked act's provider for
+   the JSON Schema its declaration derives
+   ([`UiProvider::schema`]) and validates the payload; a violating
+   decision is refused (`400`) before anything durable exists and the act
+   keeps waiting, so the submitter corrects the form and resubmits. The
+   a2ui provider derives it mechanically: every button's
+   `action.event.context` names a submitted key —
+   - a literal value (the model author's constant, e.g.
+     `decision: approve`) becomes an enum of the distinct literals bound to
+     that key across the surface's buttons (`approve | reject`),
+   - a `@path` into a `ChoicePicker`'s value binding becomes the picker's
+     option values as the single-select string list,
+   - a `@path` into a `TextField` becomes `number` for the `number`
+     variant, `string` otherwise,
+   - a key bound by every button is `required`; a key bound by no button
+     is client-local and rejected; `sendDataModel: true` declares the
+     optional `dataModel` key.
+   A passthrough declaration (`envelopes`) derives no schema — the author's
+   own envelopes carry no derivable form.
+3. **Workflow guards (coarse)**: the route's branch predicates and the
+   record steps see exactly what was accepted, so anything that slips
+   through shapes the run visibly instead of silently.
+
+The enforcement is generic: the kernel only asks the provider registered
+under the act's `uses` ([`crate::ui::UiRegistry`]) — any dialect that can
+derive a schema from its declaration gets the same guarantee, and a
+provider without an opinion changes nothing.
+
 ## 7. Risks and decisions
 
 | Item | Decision / mitigation |
@@ -659,6 +698,7 @@ envelopes in, `{version: "1.0", action}` wire messages out. The page chrome
 | `ui:fetch` three transports | gRPC `Send`, web `POST /api/ui/fetch`, NATS command all reach the same action, identical metadata |
 | `ui:fetch` authorization/state | non owner/assignee without a grant 403; no task / no declaration / no provider 404; settled act 409 |
 | a2ui simple | emitted sequence = createSurface → updateComponents → updateDataModel, `version:"1.0"`, surfaceId=`{pid}/{tid}` |
+| decision schema | a decision payload off the derived layout (unknown key, decision literal outside the buttons' enum) is refused `400` before anything durable; the act stays parked and a conforming payload completes it |
 | a2ui passthrough | placeholders substituted; the §4.2 checklist refuses item by item |
 | templates | `dataModel`'s `${{ vars.amount }}` evaluates at request time against the then-current scope; an unresolvable template → 400, act unaffected |
 | dataSource static | render-time fetches land at `path` in the dataModel; timeout/size/non-JSON → `ui:fetch` 400, no render stream emitted |

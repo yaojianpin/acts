@@ -88,6 +88,20 @@ impl ActSchema {
             }
         }
     }
+
+    /// Validate `value` against a raw JSON Schema (a provider-derived
+    /// contract, e.g. the declared-UI decision schema), through the same
+    /// shared validator cache.
+    pub fn validate_raw(schema: &serde_json::Value, value: &serde_json::Value) -> Result<()> {
+        let key = serde_json::to_string(schema)
+            .map_err(|e| ActError::Model(format!("Schema serialization error: {e}")))?;
+        let validator = VALIDATORS
+            .validator(&key, || schema.clone())
+            .map_err(|e| ActError::Model(format!("Schema compilation error: {e}")))?;
+        validator
+            .validate(value)
+            .map_err(|e| ActError::Model(format!("Validation error: {e}")))
+    }
 }
 /// JSON-schema property for one variant. A variant whose `type` was not
 /// declared (`typed == false`) gets no `type` constraint, so any runtime

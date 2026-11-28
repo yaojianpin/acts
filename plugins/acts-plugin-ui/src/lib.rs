@@ -110,13 +110,6 @@ impl ActPlugin for UiPlugin {
             let rendered = rendered.clone();
             let engine = engine.clone();
             let config = config.clone();
-            println!(
-                "ui plugin: {} {} {} {}",
-                e.inner().pid,
-                e.inner().tid,
-                e.inner().r#type,
-                e.inner().state
-            );
             async move {
                 if e.r#type != "step" || !is_terminal_state(e.state) {
                     return;

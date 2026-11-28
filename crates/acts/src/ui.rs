@@ -82,6 +82,19 @@ pub trait UiProvider: Send + Sync {
     /// The registration name — the step's `uses` id routes to it.
     fn name(&self) -> &str;
 
+    /// The JSON Schema a client's decision (`act:complete` / `act:submit`)
+    /// must satisfy, derived from `declaration` — the dynamic layout is the
+    /// contract: the buttons' `action.event.context` bindings name the
+    /// submitted keys, the value bindings and literals name their shapes.
+    /// The kernel validates the decision payload against this before
+    /// anything durable exists; a violating decision is refused (`400`) and
+    /// the act keeps waiting, so the submitter corrects the form. `None` =
+    /// no opinion (any well-named payload passes).
+    async fn schema(&self, declaration: &JsonValue) -> Option<JsonValue> {
+        let _ = declaration;
+        None
+    }
+
     /// The envelopes a `ui:fetch` for `(pid, tid)` answers with. A provider
     /// that produces nothing must fail instead of returning an empty stream.
     async fn render(&self, ctx: &UiContext) -> crate::Result<Vec<JsonValue>>;

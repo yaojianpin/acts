@@ -111,10 +111,6 @@ fn subscribe(app: Shared) {
 }
 
 fn broadcast_message(app: &App, message: &ChannelMessage) {
-    println!(
-        "broadcast_message: {}/{} {:?}",
-        message.pid, message.tid, message
-    );
     let event = match message.r#type.as_str() {
         // the act parked: its identity is what the browser needs first (in
         // this demo every parked step is an irq act)

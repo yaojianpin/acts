@@ -17,6 +17,64 @@ use crate::scheduler::{
 };
 
 impl ApplyAction {
+    /// The declared-UI decision contract (`doc/design/ui.md` §6.5): a parked
+    /// act whose `uses` names a ui provider validates its decision payload
+    /// against the schema the provider derives from the declaration — the
+    /// dynamic layout is the contract (the buttons' context bindings name
+    /// the submitted keys; the value bindings and literals name the shapes).
+    /// A violating decision is refused here, before anything durable exists:
+    /// the act keeps waiting and the submitter corrects the form. No ui, no
+    /// provider under that `uses`, or no derived schema = the payload passes
+    /// as any decision would.
+    async fn validate_decision_inputs(
+        host: &Workers,
+        snapshot: &crate::scheduler::core::commit::aggregate::ProcessSnapshot,
+        task: &crate::scheduler::core::commit::aggregate::TaskSnapshot,
+        inputs: &[(String, String)],
+    ) -> crate::Result<()> {
+        let Some(model) = model_of(snapshot)? else {
+            return Ok(());
+        };
+        let Some(step) = find_step_in_model(&model, task.model_node.as_str()) else {
+            return Ok(());
+        };
+        let Some(declaration) = step.ui.as_ref() else {
+            return Ok(());
+        };
+        let Some(uses) = step
+            .uses
+            .as_deref()
+            .map(str::trim)
+            .filter(|uses| !uses.is_empty())
+        else {
+            return Ok(());
+        };
+        let Some(registry) = host.ui_registry() else {
+            return Ok(());
+        };
+        let Some(provider) = registry.get(uses) else {
+            return Ok(());
+        };
+        let Some(schema) = provider.schema(declaration).await else {
+            return Ok(());
+        };
+        let mut payload = serde_json::Map::new();
+        for (name, raw) in inputs {
+            payload.insert(
+                name.clone(),
+                serde_json::from_str(raw)
+                    .unwrap_or_else(|_| serde_json::Value::String(raw.clone())),
+            );
+        }
+        crate::ActSchema::validate_raw(&schema, &serde_json::Value::Object(payload)).map_err(
+            |error| {
+                crate::ActError::Action(format!(
+                    "the decision inputs do not satisfy the declared ui: {error}"
+                ))
+            },
+        )
+    }
+
     /// Phase 3 of one completion: the durable plan a decided outcome implies.
     /// A plain execution completes and propagates; a container (a branched
     /// step, or a branch over its own steps) fans its children out instead and
@@ -205,6 +263,9 @@ impl ApplyAction {
                 // `catches` included: the completion is its *act* completing,
                 // which then runs into its handlers.
                 let success = matches!(kind, ActionKind::Complete | ActionKind::Submit);
+                if success {
+                    Self::validate_decision_inputs(host, snapshot, task, &inputs).await?;
+                }
                 if success
                     && let Some(command) = Self::fanout_command(
                         host,

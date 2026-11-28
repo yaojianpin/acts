@@ -260,6 +260,11 @@ pub(crate) struct Workers {
     /// Attached after construction — the guider needs the runtime handle,
     /// which needs the host.
     timer_guider: Arc<parking_lot::RwLock<Option<Arc<TimerGuider>>>>,
+    /// The declared-UI providers ([`crate::ui::UiRegistry`]): the decision
+    /// path consults the parked act's provider for the schema its
+    /// declaration derives (see [`Self::ui_registry`]). Attached by the
+    /// serving assembly after construction.
+    ui_registry: Arc<parking_lot::RwLock<Option<Arc<crate::ui::UiRegistry>>>>,
     /// The timers' failure state and cleanup counters (see [`TimerGuards`]):
     /// the host owns them so `scheduler_health` answers every loop — the four
     /// driver passes and the four timers — from one place.
@@ -513,6 +518,7 @@ impl Workers {
                 caps: Arc::new(parking_lot::RwLock::new(ports)),
                 deliver: Arc::new(tokio::sync::Notify::new()),
                 timer_guider: Arc::new(parking_lot::RwLock::new(None)),
+                ui_registry: Arc::new(parking_lot::RwLock::new(None)),
                 timer_guards: Arc::new(TimerGuards::new()),
                 reported: Arc::new(parking_lot::Mutex::new(ReportedRuns::default())),
                 event_drain: Arc::new(parking_lot::RwLock::new(None)),
@@ -665,6 +671,20 @@ impl Workers {
 
     pub(crate) fn timer_poll_ms(&self) -> i64 {
         self.timer_poll_ms
+    }
+
+    /// Attach the ui registry: the decision path then consults the parked
+    /// act's provider for the schema its declaration derives
+    /// ([`UiProvider::decision_schema`]). Attached by the serving assembly
+    /// (see [`Runtime::new`]); a bare kernel host runs without one and no
+    /// decision is schema-checked.
+    pub(crate) fn attach_ui_registry(&self, registry: Arc<crate::ui::UiRegistry>) {
+        *self.ui_registry.write() = Some(registry);
+    }
+
+    /// The attached ui registry, if any.
+    pub(crate) fn ui_registry(&self) -> Option<Arc<crate::ui::UiRegistry>> {
+        self.ui_registry.read().clone()
     }
 
     /// Attach the effect runner: from then on a Func package's work runs

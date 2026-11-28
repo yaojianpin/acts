@@ -793,6 +793,7 @@ impl Runtime {
         host.attach_effect_runner(Arc::new(crate::scheduler::shell::PackageEffectRunner::new(
             runtime.clone(),
         )));
+        host.attach_ui_registry(runtime.ui_registry());
         let emitter = runtime.emitter.clone();
         let publisher = Arc::new(
             crate::scheduler::shell::caps::message::DurableMessagePublisher::new(
