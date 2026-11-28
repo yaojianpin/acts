@@ -3,7 +3,7 @@
 `Engine::builder().add_plugin(&UiPlugin)` + the model from `model.yml` (the
 same two-step asset flow the a2ui-web example drives: `submit` (asset type,
 amount, description) → `approve` (the submitted content shown through
-`${{ vars.* }}`, a remark) → `route` on the decision), and a terminal
+`${{ ... }} templates (plain scope names)`, a remark) → `route` on the decision), and a terminal
 renderer client:
 
 1. subscribes `type=step`; when an act parks it sends `ui:fetch`

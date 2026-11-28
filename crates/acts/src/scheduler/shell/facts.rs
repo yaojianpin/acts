@@ -537,13 +537,25 @@ pub(super) fn process_message(
     let inputs = root_variables(snapshot, root, |_| true);
     let outputs = match &model {
         Some(model) if !model.exposes.is_empty() => {
+            eprintln!(
+                "DEBUG settle: exposes branch, {} exposes",
+                model.exposes.len()
+            );
             exposed_variables(snapshot, root, &model.exposes)
         }
         // No `exposes`: the run's whole variable space is its output surface,
         // minus the failure vocabulary the catch fan-out pins on a step
         // ([`is_error_fact`]) — a run that recovered from a caught failure must
         // not report its own error names as data.
-        _ => root_variables(snapshot, root, |name| !is_error_fact(name)),
+        _ => {
+            #[allow(clippy::let_and_return)]
+            let outputs = root_variables(snapshot, root, |name| !is_error_fact(name));
+            eprintln!(
+                "DEBUG settle: root branch, {} vars",
+                outputs.to_value().as_object().map(|m| m.len()).unwrap_or(0)
+            );
+            outputs
+        }
     };
     let mid = model.map(|model| model.id).unwrap_or_default();
     let state = snapshot

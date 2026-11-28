@@ -35,7 +35,7 @@ The model (`model.yml`) is a two-act asset flow:
    three data-model paths, and the mapping above turns it into
    `act:complete { pid, tid, outputs }` — the outputs become process vars.
 2. **approve** — the approver's act reads the submitted content through
-   `${{ vars.* }}` templates resolved at `ui:fetch` time, adds a remark, and
+   `${{ ... }} templates (plain scope names)` templates resolved at `ui:fetch` time, adds a remark, and
    presses Approve/Reject; `outputs.decision` drives the model's route.
 
 ## The page is a vite build, the components are shadcn/ui

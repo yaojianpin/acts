@@ -249,7 +249,7 @@ async fn templates_in_a_source_read_the_scope_and_the_args() {
     let provider = provider(UiConfig::dev());
     let ui = json!({
         "dataSource": { "children": {
-            "url": "http://".to_owned() + &addr.to_string() + "/children?amount=${{ vars.amount }}&parent=${{ args.parentId }}",
+            "url": "http://".to_owned() + &addr.to_string() + "/children?amount=${{ amount }}&parent=${{ args.parentId }}",
         } }
     });
     let local = ctx_with(ui, Vars::new().with("parentId", "dept-9"));
@@ -388,7 +388,7 @@ async fn the_plugin_drives_render_and_close_over_the_engine() {
                 { "id": "root", "component": "Column", "children": ["amount"] },
                 { "id": "amount", "component": "Text", "data": { "@path": "/amount" } },
             ],
-            "dataModel": { "amount": "${{ vars.amount }}" },
+            "dataModel": { "amount": "${{ amount }}" },
             "dataSource": { "items": { "url": url, "path": "/items" } },
         })),
         ..Default::default()

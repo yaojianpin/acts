@@ -111,10 +111,10 @@ pub ui: Option<JsonValue>,
   (numbers/booleans/objects never enter the expression engine).
   `components`, `theme` and `catalogId` are not evaluated. `ui:data`'s
   `args` join the scope as the `args` namespace (§2.5, §3.2).
-- Namespaces: the same act scope as `rules[].if`/`assign.owner` — plain
-  scope names plus the `vars` object (`${{ amount }}` and
-  `${{ vars.amount }}` are the same read), `$assign.*` projections,
-  snapshot variables (`$profile.*` via the existing fetch-on-miss, §5).
+- Namespaces: the same act scope as `rules[].if`/`assign.owner` — the plain
+  scope names (`${{ amount }}` reads the `amount` variable), `$assign.*`
+  projections, snapshot variables (`$profile.*` via the existing
+  fetch-on-miss, §5).
 - Resource contract: evaluation rides the existing acts-expr budget
   (`design/expression.md`); no new capability surface.
 - Failure semantics: a template that does not resolve fails the `ui:fetch`
@@ -148,7 +148,7 @@ Named source declarations (provider-native key):
     ui:
       dataSource:
         departments:                    # source name; a lazy ref is "ds:departments"
-          url: "https://hr.example.com/api/org?uid=${{ vars.actor }}"  # required, may carry templates
+          url: "https://hr.example.com/api/org?uid=${{ actor }}"  # required, may carry templates
           method: GET                   # default GET
           headers: {}                   # default {}; values may carry templates
           timeoutMs: 5000               # default 5s, capped at 30s
@@ -623,8 +623,8 @@ Crate `acts-example-plugin-a2ui`:
 - `model.yml`: the same two-act asset flow the a2ui-web example drives —
   `submit` (ChoicePicker asset type, number TextField amount, longText
   TextField description, a Submit button whose context binds the three
-  dataModel paths) + `approve` (the submitted content shown from
-  `${{ vars.* }}` templates resolved at `ui:fetch` time, a remark TextField,
+  dataModel paths) + `approve` (the submitted content shown from `${{ ... }}`
+  templates resolved at `ui:fetch` time, a remark TextField,
   Approve/Reject buttons whose context carries `decision`), routed on
   `outputs.decision` into an `outcome` var. The model declares no
   `dataSource`, so the plugin needs no egress posture.
@@ -670,7 +670,7 @@ Crate `acts-example-plugin-a2ui-web`, two bins = two roles:
 The model is a two-act asset flow: **submit** (ChoicePicker asset type,
 number TextField amount, longText TextField description, a Submit button
 whose context binds the three dataModel paths) and **approve** (the
-submitted content shown from `${{ vars.* }}` templates resolved at
+submitted content shown from `${{ ... }}` templates resolved at
 `ui:fetch` time, a remark TextField, Approve/Reject buttons whose context
 carries `decision`), routed on `outputs.decision` into an `outcome` var.
 
@@ -700,7 +700,7 @@ envelopes in, `{version: "1.0", action}` wire messages out. The page chrome
 | a2ui simple | emitted sequence = createSurface → updateComponents → updateDataModel, `version:"1.0"`, surfaceId=`{pid}/{tid}` |
 | decision schema | a decision payload off the derived layout (unknown key, decision literal outside the buttons' enum) is refused `400` before anything durable; the act stays parked and a conforming payload completes it |
 | a2ui passthrough | placeholders substituted; the §4.2 checklist refuses item by item |
-| templates | `dataModel`'s `${{ vars.amount }}` evaluates at request time against the then-current scope; an unresolvable template → 400, act unaffected |
+| templates | `dataModel`'s `${{ amount }}` evaluates at request time against the then-current scope; an unresolvable template → 400, act unaffected |
 | dataSource static | render-time fetches land at `path` in the dataModel; timeout/size/non-JSON → `ui:fetch` 400, no render stream emitted |
 | dataSource lazy | component `@call ds:*` → `ui:data`; `args` reach `${{ args.* }}`; unknown source 404; the reply `value` lands in the binding path |
 | egress | private addresses refused by default; `allowed_hosts` honored; `timeoutMs`/`maxBytes` caps honored |

@@ -13,7 +13,7 @@ steps:
       sendDataModel: true
       dataModel:
         # ChoicePicker keeps its selection as a string list; one type starts
-        # selected so the approve act's `${{ vars.assetType[0] }}` always reads
+        # selected so the approve act's `${{ assetType[0] }}` always reads
         assetType: ["laptop"]
         amount: 0
         description: ""
@@ -69,10 +69,10 @@ steps:
     ui:
       sendDataModel: true
       dataModel:
-        applicant: "Applicant: ${{ vars.actor }}"
-        assetType: "Asset type: ${{ vars.assetType[0] }}"
-        amount: "Amount: ${{ vars.amount }}"
-        description: "Description: ${{ vars.description }}"
+        applicant: "Applicant: ${{ actor }}"
+        assetType: "Asset type: ${{ assetType[0] }}"
+        amount: "Amount: ${{ amount }}"
+        description: "Description: ${{ description }}"
         remark: ""
       components:
         - { id: root, component: Column, children: [title, info_card, remark_field, button_row] }

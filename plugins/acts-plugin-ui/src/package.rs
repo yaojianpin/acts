@@ -60,7 +60,7 @@ impl ActPackage for A2uiPackage {
                     .to_string(),
                 value: json!({
                     "sendDataModel": true,
-                    "dataModel": { "amount": "${{ vars.amount }}", "remark": "" },
+                    "dataModel": { "amount": "${{ amount }}", "remark": "" },
                     "components": [
                         { "id": "root", "component": "Column", "children": ["amount_text", "remark_field", "btns"] },
                         { "id": "amount_text", "component": "Text", "data": { "@path": "/amount" } },

@@ -277,24 +277,19 @@ fn expand_string(text: &str, scope: &[(String, String)]) -> crate::Result<JsonVa
     Ok(JsonValue::String(out))
 }
 
-/// Evaluate one expression against the scope chain (nearest first). The
-/// plain scope names resolve directly and the same names are also readable
-/// under `vars` — `${{ amount }}` and `${{ vars.amount }}` are the same
-/// read. `None` when the expression does not compile, names nothing the
-/// scope holds, or has no JSON value.
+/// Evaluate one expression against the scope chain (nearest first): the
+/// variables read by their plain scope names. `None` when the expression
+/// does not compile, names nothing the scope holds, or has no JSON value.
 pub(crate) fn evaluate_scope_expr(expr: &str, scope: &[(String, String)]) -> Option<JsonValue> {
     let program = acts_expr::Expr::compile(expr).ok()?;
     let mut context = acts_expr::Context::new();
-    let mut vars = Map::new();
     for (name, raw) in scope {
         // a string decision input is stored bare (`dev box`), everything else
         // JSON text — decode tolerantly instead of dropping the name
         let value = serde_json::from_str::<JsonValue>(raw)
             .unwrap_or_else(|_| JsonValue::String(raw.clone()));
-        vars.insert(name.clone(), value.clone());
         context.set(name.as_str(), acts_expr::Value::from(value));
     }
-    context.set("vars", acts_expr::Value::from(JsonValue::Object(vars)));
     program.eval(&context).ok()?.to_json().ok()
 }
 
@@ -658,17 +653,6 @@ mod tests {
     }
 
     #[test]
-    fn ui_the_vars_namespace_reads_the_same_scope() {
-        let scope = scope(&[("amount", json!(800))]);
-        assert_eq!(
-            evaluate_scope_expr("vars.amount * 2", &scope).unwrap(),
-            json!(1600)
-        );
-        assert_eq!(evaluate_scope_expr("missing", &scope), None);
-        assert_eq!(evaluate_scope_expr("amount +", &scope), None);
-    }
-
-    #[test]
     fn ui_the_evaluator_reads_what_the_scope_holds() {
         let scope = vec![
             ("amount".to_string(), json!(800).to_string()),
@@ -821,7 +805,7 @@ mod tests {
                     .with_uses(TEST_PACKAGE, Vars::new())
                     .with_owner("alice")
                     .with_ui(json!({
-                        "dataModel": { "amount": "${{ vars.amount }}" },
+                        "dataModel": { "amount": "${{ amount }}" },
                         "components": [{ "id": "root", "component": "Text" }],
                     }))
             })
@@ -1293,7 +1277,7 @@ mod tests {
     }
 
     /// The kernel's completion contract, end to end through the ui pipeline:
-    /// a string decision input reaches the next act's `${{ vars.* }}`
+    /// a string decision input reaches the next act's `${{ ... }}`
     /// template. `dev box` used to be stored bare and every strict JSON
     /// decode silently skipped the name, so the successor's `ui:fetch` failed
     /// on the unresolvable template; the scope readers now decode tolerantly
@@ -1312,7 +1296,7 @@ mod tests {
                 step.with_id("approve")
                     .with_uses(TEST_PACKAGE, Vars::new())
                     .with_ui(json!({
-                        "dataModel": { "answer": "${{ vars.answer }}" },
+                        "dataModel": { "answer": "${{ answer }}" },
                         "components": [{ "id": "root", "component": "Text" }],
                     }))
             });

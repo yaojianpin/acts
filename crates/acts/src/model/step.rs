@@ -660,7 +660,7 @@ mod tests {
         // key stays legal for a second dialect
         let ui = json!({
             "sendDataModel": true,
-            "dataModel": { "amount": "${{ vars.amount }}" },
+            "dataModel": { "amount": "${{ amount }}" },
             "components": [{ "id": "root", "component": "Column" }]
         });
         let step: Step = serde_json::from_value(json!({ "id": "approve", "ui": ui })).unwrap();

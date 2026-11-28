@@ -21,8 +21,9 @@ use crate::{
             caps::assign::{Assign, Assignment},
             errors::runtime,
             facts::{
-                ActFacts, act_facts, evaluate_expression, input_vars, message_outputs,
-                msg_decision, node_facts, node_is_virtual, scope_vars,
+                ActFacts, act_facts, evaluate_expression, input_vars, is_error_fact,
+                message_outputs, msg_decision, node_facts, node_is_virtual, root_variables,
+                scope_vars,
             },
             find_step_in_model, model_of,
         },
@@ -291,6 +292,13 @@ fn task_message_payload(
         payload["error"] = serde_json::json!({ "code": code, "message": message });
     } else if let Some(outputs) = outputs {
         payload["outputs"] = message_outputs(outputs, task_id);
+    } else if crate::scheduler::core::decision::root_task(snapshot).as_ref() == Some(task_id) {
+        // The run's root records the run's variable surface: without a
+        // declared `exposes` (the lifecycle sink projects that), every public
+        // root-scope variable is the run's output — the settle message
+        // carries what the flow submitted, not an empty object.
+        payload["outputs"] =
+            root_variables(snapshot, task_id, |name| !is_error_fact(name)).to_value();
     }
     Ok(Some(payload))
 }
