@@ -2915,3 +2915,85 @@ async fn run_handle_for_an_absent_pid_reports_it_gone() {
     );
     engine.close().await;
 }
+
+/// The run's outputs are the explicit `exposes` contract: nothing declared
+/// exports nothing (the decision data stays in the scope chain and on the
+/// run's `inputs` trace), a declared variant is projected into the settle
+/// message's `outputs`.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn export_workflow_settle_outputs_follow_exposes() {
+    for (expose, expect) in [
+        (None, json!({})),
+        (Some("answer"), json!({ "answer": "dev box" })),
+    ] {
+        let engine = Engine::builder().start().await.unwrap();
+        let executor = engine.executor(&crate::Principal::unrestricted());
+        let mid = utils::longid();
+        let mut workflow = Workflow::new()
+            .with_id(&mid)
+            .with_step(|step| step.with_uses(USES_IRQ, Vars::new()));
+        if let Some(name) = expose {
+            workflow = workflow.with_expose(Variant::new().name(name));
+        }
+        engine
+            .executor(&crate::Principal::unrestricted())
+            .model()
+            .deploy(&workflow, None)
+            .await
+            .unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel::<Message>();
+        engine.channel().on_message(move |e| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(e.inner().clone());
+            }
+        });
+        let pid = executor
+            .proc()
+            .start(&workflow.id, Vars::new())
+            .await
+            .unwrap()
+            .pid()
+            .to_string();
+
+        let mut tid = String::new();
+        while tid.is_empty() {
+            let message = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            if message.r#type == "step" && message.state == MessageState::Created {
+                tid = message.tid.clone();
+            }
+        }
+        executor
+            .act()
+            .complete(&pid, &tid, Vars::new().with("answer", "dev box"))
+            .await
+            .unwrap();
+
+        // The root's own record (`outputs` = this commit's writes) delivers
+        // before the lifecycle sink's `on_proc` message, which projects the
+        // declared `exposes` — keep draining and take the non-empty surface
+        // the projection carries.
+        let mut outputs = json!({});
+        let mut deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_millis(300)) {
+                Ok(message)
+                    if message.r#type == "workflow" && message.state == MessageState::Completed =>
+                {
+                    let value = message.outputs.to_value();
+                    if value.as_object().is_some_and(|map| !map.is_empty()) {
+                        outputs = value;
+                    }
+                    deadline = deadline
+                        .min(std::time::Instant::now() + std::time::Duration::from_millis(1200));
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert_eq!(outputs, expect, "expose={expose:?}");
+        engine.close().await;
+    }
+}

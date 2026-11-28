@@ -1125,11 +1125,12 @@ async fn subflow_waits_for_its_child_before_the_parent_continues() {
     engine.close().await;
 }
 
-/// A model that declares no `exposes` outputs its own variables (the legacy
-/// fallback), never the engine's durable facts.
+/// A model that declares no `exposes` exports nothing: the run's outputs are
+/// the explicit `exposes` contract, the internal variable space rides the
+/// message's `inputs`, and the engine's durable facts never surface.
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_run_without_exposes_outputs_its_own_variables() {
+async fn a_run_without_exposes_exports_nothing() {
     let engine = Engine::builder().start().await.unwrap();
     let workflow = Workflow::new()
         .with_id("no-exposes")
@@ -1149,7 +1150,7 @@ async fn a_run_without_exposes_outputs_its_own_variables() {
     engine.channel().on_complete(move |e| {
         let s = s.clone();
         async move {
-            s.send(e.outputs.to_value());
+            s.send(json!({ "outputs": e.outputs.to_value(), "inputs": e.inputs.to_value() }));
         }
     });
     engine
@@ -1159,10 +1160,18 @@ async fn a_run_without_exposes_outputs_its_own_variables() {
         .await
         .unwrap();
 
-    let outputs = timeout(Duration::from_secs(20), sig.recv())
+    let surfaces = timeout(Duration::from_secs(20), sig.recv())
         .await
         .expect("the run never completed");
-    assert_eq!(outputs, json!({ "a": 42 }));
+    let surfaces: serde_json::Value = surfaces;
+    assert_eq!(
+        surfaces["outputs"],
+        json!({}),
+        "nothing declared exports nothing"
+    );
+    // the run's own data is the `inputs` trace, never the output surface
+    assert_eq!(surfaces["inputs"]["a"], json!(42));
+    assert_eq!(surfaces["outputs"]["a"], json!(null));
     engine.close().await;
 }
 

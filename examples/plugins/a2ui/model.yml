@@ -5,6 +5,14 @@
 id: m-a2ui
 ver: 0.1.0
 rn: acts.form.asset
+# the run's output surface: what the settle message exports (explicit
+# contract - nothing declared exports nothing)
+exposes:
+  - { name: outcome }
+  - { name: decision }
+  - { name: amount, type: number }
+  - { name: assetType, value: "${{ assetType[0] }}" }
+  - { name: remark }
 steps:
   - name: submit
     id: submit

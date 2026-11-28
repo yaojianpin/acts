@@ -153,9 +153,12 @@ fn return_inputs(
     snapshot: &crate::scheduler::core::commit::aggregate::ProcessSnapshot,
 ) -> Result<Vec<(String, String)>> {
     let root = root_task(snapshot).ok_or_else(|| runtime("a settled run has no root execution"))?;
-    let message = process_message(snapshot, &root);
+    // The hand-back payload is the child's whole user scope (the legacy
+    // `parent.update_data(&outputs)`), read straight off the root scope —
+    // not the settle message's `outputs`, which are the model's explicit
+    // `exposes` contract and export nothing when none is declared.
     let mut inputs = Vec::new();
-    for (name, value) in message.outputs.iter() {
+    for (name, value) in root_variables(snapshot, &root, |name| !is_error_fact(name)).iter() {
         if name == consts::ACT_USE_PARENT_PROC_ID
             || name == consts::ACT_USE_PARENT_TASK_ID
             || is_error_fact(name)

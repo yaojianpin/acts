@@ -486,10 +486,33 @@ pub(super) fn exposed_variables(
 ) -> crate::Vars {
     let scope = scope_vars(snapshot, root);
     let read = |name: &str| {
-        scope
-            .iter()
-            .find(|(key, _)| key == name)
-            .and_then(|(_, raw)| serde_json::from_str::<serde_json::Value>(raw).ok())
+        // The declaring root scope first; then the newest occurrence anywhere
+        // in the run — the fold that carries a decision input into the root
+        // scope commits after the cascade settles the root, so the settle
+        // record must not project null for a variable the run holds.
+        if let Some((_, raw)) = scope.iter().find(|(key, _)| key == name) {
+            return Some(
+                serde_json::from_str::<serde_json::Value>(raw)
+                    .unwrap_or_else(|_| serde_json::Value::String(raw.clone())),
+            );
+        }
+        let mut newest: Option<(&crate::scheduler::core::model::task_graph::TaskId, &String)> =
+            None;
+        for ((task, var), raw) in &snapshot.variables {
+            if var != name
+                || crate::utils::consts::is_private_key(var)
+                || newest
+                    .as_ref()
+                    .is_some_and(|(best, _)| task.generation <= best.generation)
+            {
+                continue;
+            }
+            newest = Some((task, raw));
+        }
+        newest.map(|(_, raw)| {
+            serde_json::from_str::<serde_json::Value>(raw)
+                .unwrap_or_else(|_| serde_json::Value::String(raw.clone()))
+        })
     };
     let mut outputs = crate::Vars::new();
     for expose in exposes {
@@ -535,27 +558,15 @@ pub(super) fn process_message(
 ) -> crate::Message {
     let model = model_of(snapshot).ok().flatten();
     let inputs = root_variables(snapshot, root, |_| true);
+    // The run's outputs are an explicit contract: the model's `exposes`
+    // projects the root scope (a variant's `value` may be a `${{ }}`
+    // expression). Nothing declared exports nothing — the run's internal
+    // variable space rides `inputs`, never `outputs`.
     let outputs = match &model {
         Some(model) if !model.exposes.is_empty() => {
-            eprintln!(
-                "DEBUG settle: exposes branch, {} exposes",
-                model.exposes.len()
-            );
             exposed_variables(snapshot, root, &model.exposes)
         }
-        // No `exposes`: the run's whole variable space is its output surface,
-        // minus the failure vocabulary the catch fan-out pins on a step
-        // ([`is_error_fact`]) — a run that recovered from a caught failure must
-        // not report its own error names as data.
-        _ => {
-            #[allow(clippy::let_and_return)]
-            let outputs = root_variables(snapshot, root, |name| !is_error_fact(name));
-            eprintln!(
-                "DEBUG settle: root branch, {} vars",
-                outputs.to_value().as_object().map(|m| m.len()).unwrap_or(0)
-            );
-            outputs
-        }
+        _ => crate::Vars::new(),
     };
     let mid = model.map(|model| model.id).unwrap_or_default();
     let state = snapshot
@@ -1154,6 +1165,30 @@ mod coverage_tests {
         assert_eq!(
             outputs.get::<serde_json::Value>("given").unwrap()["a"],
             serde_json::json!(1)
+        );
+    }
+
+    /// The settle record commits before the propagate folds a decision input
+    /// into the root scope: the projection must read the variable where the
+    /// run holds it (the submitting act's scope, newest generation), not
+    /// project null from the missing root-scope fold.
+    #[test]
+    fn exposed_variables_reads_the_newest_occurrence_when_the_fold_has_not_landed() {
+        let workflow = Workflow::new().with_step(|step| step.with_id("s1"));
+        let mut snapshot = seeded(&workflow);
+        let act = TaskId::new("5Qsds8zW", 0).unwrap();
+        snapshot
+            .variables
+            .insert((act, "answer".to_string()), "dev box".to_string());
+        let exposes = vec![crate::Variant {
+            name: "answer".to_string(),
+            ..crate::Variant::default()
+        }];
+        let outputs = exposed_variables(&snapshot, &root(), &exposes);
+        assert_eq!(
+            outputs.get::<String>("answer").as_deref(),
+            Some("dev box"),
+            "the projection reads the run's newest occurrence, not the missing fold"
         );
     }
 

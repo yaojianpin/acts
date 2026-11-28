@@ -2,6 +2,7 @@
 //! and its parent (a branch/step scope), and an explicit `next` jumps the
 //! chain. These are the data-flow half of the legacy `vars`/`step` cells.
 
+use crate::Variant;
 use serial_test::serial;
 
 use crate::{
@@ -52,6 +53,7 @@ async fn sch_outputs_flow_along_the_declared_next_chain() {
 async fn sch_inheritable_var_never_reaches_the_successor() {
     let workflow = Workflow::new()
         .with_id("flow-inheritable-stops")
+        .with_expose(Variant::new().name("a"))
         .with_step(|step| {
             step.with_id("s1")
                 .with_var("@answer", 42)
@@ -171,6 +173,7 @@ async fn sch_bare_step_id_reads_a_previous_steps_data() {
 async fn sch_outputs_flow_through_the_parent_to_the_next_node() {
     let workflow = Workflow::new()
         .with_id("flow-outputs-parent")
+        .with_expose(Variant::new().name("x"))
         .with_step(|step| {
             step.with_id("s1").with_branch(|branch| {
                 branch.with_id("b1").with_if("true").with_step(|inner| {

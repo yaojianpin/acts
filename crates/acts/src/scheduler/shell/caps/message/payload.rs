@@ -21,9 +21,8 @@ use crate::{
             caps::assign::{Assign, Assignment},
             errors::runtime,
             facts::{
-                ActFacts, act_facts, evaluate_expression, input_vars, is_error_fact,
-                message_outputs, msg_decision, node_facts, node_is_virtual, root_variables,
-                scope_vars,
+                ActFacts, act_facts, evaluate_expression, exposed_variables, input_vars,
+                message_outputs, msg_decision, node_facts, node_is_virtual, scope_vars,
             },
             find_step_in_model, model_of,
         },
@@ -290,15 +289,28 @@ fn task_message_payload(
     });
     if let Some((code, message)) = error {
         payload["error"] = serde_json::json!({ "code": code, "message": message });
+    } else if crate::scheduler::core::decision::root_task(snapshot).as_ref() == Some(task_id) {
+        // The run's settle record: `outputs` are the explicit `exposes`
+        // contract. Declared, the lifecycle projection of the root scope
+        // (a variant's `value` may be a `${{ }}` expression) — nothing
+        // declared exports nothing, and the run's internal variable space
+        // rides `inputs`.
+        if !model.exposes.is_empty() {
+            if std::env::var("ACTS_DEBUG").is_ok() {
+                eprintln!(
+                    "DEBUG root-record scope: {:?} root={task_id:?}",
+                    crate::scheduler::shell::facts::scope_vars(snapshot, task_id)
+                );
+                for ((scope, name), raw) in &snapshot.variables {
+                    if matches!(name.as_str(), "actor" | "answer" | "amount" | "auto") {
+                        eprintln!("DEBUG var {name} @ {scope:?} = {raw}");
+                    }
+                }
+            }
+            payload["outputs"] = exposed_variables(snapshot, task_id, &model.exposes).to_value();
+        }
     } else if let Some(outputs) = outputs {
         payload["outputs"] = message_outputs(outputs, task_id);
-    } else if crate::scheduler::core::decision::root_task(snapshot).as_ref() == Some(task_id) {
-        // The run's root records the run's variable surface: without a
-        // declared `exposes` (the lifecycle sink projects that), every public
-        // root-scope variable is the run's output — the settle message
-        // carries what the flow submitted, not an empty object.
-        payload["outputs"] =
-            root_variables(snapshot, task_id, |name| !is_error_fact(name)).to_value();
     }
     Ok(Some(payload))
 }

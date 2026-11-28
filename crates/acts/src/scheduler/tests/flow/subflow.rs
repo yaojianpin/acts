@@ -19,6 +19,7 @@ use crate::{
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_subflow_parks_until_the_child_returns_and_then_flows() {
     let mut parent = Workflow::new().with_id("flow-subflow");
+    parent.exposes = vec![crate::Variant::new().name("seen")];
     parent.steps = vec![
         Step::new().with_id("sub").with_uses(
             "acts.core.subflow",

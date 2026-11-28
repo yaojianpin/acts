@@ -17,11 +17,11 @@ fn completed(terminal: &Terminal) {
 
 /// A model's `exposes` is its output surface: an entry with a `value` is that
 /// expression, an entry without one reads the variable of its name, and a
-/// model without `exposes` reports its whole user scope (the legacy
-/// `sch_vars_workflow_outputs_*` and `sch_vars_workflow_default_expose`).
+/// model without `exposes` exports nothing (the run's internal variable
+/// space rides `inputs`, never `outputs` — the explicit contract).
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
-async fn sch_vars_workflow_outputs_follow_exposes_or_the_whole_scope() {
+async fn sch_vars_workflow_outputs_follow_exposes() {
     let workflow = Workflow::from_yml(
         r#"
 id: flow-vars-exposes
@@ -56,7 +56,7 @@ steps:
     );
     fixture.close().await;
 
-    // No exposes: every user variable is an output.
+    // No `exposes`: nothing exports — the run's variable space is internal.
     let workflow = Workflow::new()
         .with_id("flow-vars-default")
         .with_var("a", 5)
@@ -65,8 +65,10 @@ steps:
     let mut fixture = FlowFixture::deploy(&workflow).await;
     completed(&fixture.run(Vars::new()).await);
     let outputs = fixture.outputs();
-    assert_eq!(outputs.get::<i32>("a"), Some(5));
-    assert_eq!(outputs.get::<i32>("b"), Some(7));
+    assert!(
+        outputs.get::<i32>("a").is_none() && outputs.get::<i32>("b").is_none(),
+        "an undeclared output surface exports nothing: {outputs:?}"
+    );
     fixture.close().await;
 }
 
