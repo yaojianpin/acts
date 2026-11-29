@@ -166,6 +166,10 @@ fn act_message_payload(
         },
         "uses": uses,
         "mid": mid,
+        // The run model's resource name — the fact the subscription gate
+        // reads (`None` when the run has no model: a record without it is
+        // an `rn`-less model to the gate).
+        "rn": model.as_ref().map(|model| model.rn.clone()),
         // The commit's wall clock: the event time the record carries (the
         // delivery stamps its own, later), so consumers can order a node's
         // records.
@@ -283,6 +287,8 @@ fn task_message_payload(
         // The model id every legacy message carried — the act payload's
         // `mid` (the same `Message.mid` a subscriber reads).
         "mid": model.id,
+        // The run model's resource name (see the act payload's `rn`).
+        "rn": model.rn.clone(),
         // The commit's wall clock (see the act payload's `ts`).
         "ts": crate::utils::time::time_millis(),
         "inputs": serde_json::Value::Object(inputs),
@@ -296,17 +302,6 @@ fn task_message_payload(
         // declared exports nothing, and the run's internal variable space
         // rides `inputs`.
         if !model.exposes.is_empty() {
-            if std::env::var("ACTS_DEBUG").is_ok() {
-                eprintln!(
-                    "DEBUG root-record scope: {:?} root={task_id:?}",
-                    crate::scheduler::shell::facts::scope_vars(snapshot, task_id)
-                );
-                for ((scope, name), raw) in &snapshot.variables {
-                    if matches!(name.as_str(), "actor" | "answer" | "amount" | "auto") {
-                        eprintln!("DEBUG var {name} @ {scope:?} = {raw}");
-                    }
-                }
-            }
             payload["outputs"] = exposed_variables(snapshot, task_id, &model.exposes).to_value();
         }
     } else if let Some(outputs) = outputs {

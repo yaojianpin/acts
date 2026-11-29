@@ -568,7 +568,9 @@ pub(super) fn process_message(
         }
         _ => crate::Vars::new(),
     };
-    let mid = model.map(|model| model.id).unwrap_or_default();
+    let (mid, rn) = model
+        .map(|model| (model.id, Some(model.rn)))
+        .unwrap_or_default();
     let state = snapshot
         .tasks
         .get(root)
@@ -584,6 +586,7 @@ pub(super) fn process_message(
         pid: snapshot.process_id.clone(),
         nid: crate::utils::consts::TASK_ROOT_TID.to_string(),
         mid,
+        rn,
         inputs,
         outputs,
         timestamp: crate::utils::time::time_millis(),

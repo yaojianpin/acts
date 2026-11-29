@@ -48,6 +48,8 @@ pub enum StoreIden {
     Messages,
     #[strum(serialize = "deliveries")]
     Deliveries,
+    #[strum(serialize = "channels")]
+    Channels,
     #[strum(serialize = "events")]
     Events,
 }

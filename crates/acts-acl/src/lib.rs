@@ -1473,20 +1473,14 @@ impl AccessControl for UserAcl {
         .await
     }
 
-    /// The stored user's compiled principal (the fetch-request gate's
-    /// question): an enabled user answers with its grants, an unknown or
-    /// disabled one with `None`.
+    /// The stored user's compiled principal (the fetch-request and
+    /// message-delivery gates' question): an enabled user answers with its
+    /// grants, an unknown or disabled one with `None`. The same TTL-fresh
+    /// header every authentication reads (`user_of`), so a live
+    /// subscription stops within the header TTL of a disable or delete.
     async fn principal_of(&self, subject: &str) -> Option<Principal> {
-        let store = self
-            .store()
-            .ok_or_else(|| ActError::Store("the acl is not bound to a store".to_string()))
-            .ok()?;
-        let col = store.collection::<AclUser>();
-        let row = col.find(subject.trim()).await.ok()??;
-        if !row.enabled {
-            return None;
-        }
-        Principal::from_policy(&row.policy().ok()?).ok()
+        let user = self.user_of(subject.trim()).await?;
+        user.row.enabled.then(|| user.principal.clone())
     }
 
     async fn set_user(&self, spec: &UserSpec) -> Result<()> {

@@ -19,6 +19,10 @@ pub struct ActsOptions {
     pub r#type: Option<String>,
     pub state: Option<String>,
     pub uses: Option<String>,
+    /// resource name (`rn`) glob: narrows the subscription within the
+    /// subject's resource grants — it can only shrink what the server's
+    /// policy admits, never widen it
+    pub rn: Option<String>,
     /// custom key-value filtering options (e.g. {"tag": "xxx"})
     pub options: std::collections::HashMap<String, String>,
     /// auto ack message when receiving by client
@@ -459,6 +463,7 @@ impl ActsChannel {
             state: options.state.as_deref().unwrap_or("*").to_string(),
             options: options.options.clone(),
             uses: options.uses.as_deref().unwrap_or("*").to_string(),
+            rn: options.rn.as_deref().unwrap_or("*").to_string(),
         });
         // a failed handshake is the caller's error; the stream itself is read
         // by a task that reports every fault and its end

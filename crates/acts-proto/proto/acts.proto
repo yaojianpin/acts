@@ -12,6 +12,10 @@ message MessageOptions {
   map<string, string> options = 4;
   // message uses
   string uses = 5;
+  // resource name (`rn`) glob: narrows the subscription within the
+  // subject's resource grants — it can only ever shrink what the policy
+  // admits, never widen it
+  string rn = 6;
 }
 
 // grpc message with server or client

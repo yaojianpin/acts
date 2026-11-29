@@ -85,6 +85,13 @@ pub(crate) fn message_from_record(record: &OutboxRecord) -> Option<Message> {
         .and_then(|value| value.as_str())
         .unwrap_or_default()
         .to_string();
+    // The run model's resource name (see the payload writers' `rn`): the
+    // fact the subscription gate reads. Absent on records an earlier kernel
+    // wrote — the gate then treats the message like an `rn`-less model.
+    let rn = payload
+        .get("rn")
+        .and_then(|value| value.as_str())
+        .map(String::from);
     let text = |name: &str| {
         payload
             .get(name)
@@ -188,6 +195,7 @@ pub(crate) fn message_from_record(record: &OutboxRecord) -> Option<Message> {
         delegator: text("delegator"),
         rev,
         ref_msg_id: text("ref_msg_id"),
+        rn,
     })
 }
 

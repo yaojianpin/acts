@@ -531,8 +531,12 @@ port = 10082
 # max-output-bytes = 1048576
 
 # nats service — acts-plugin-nats. Only connected when this [nats] section
-# exists. Server actions are request/reply on "<subject>.cmd"; engine events
-# are forwarded per the [[nats.channels]] entries below.
+# exists. Server actions are request/reply on "<subject>.cmd"; every engine
+# event is published on "<subject>.evt.<rn>.<type>.<state>" (the model's `rn`
+# with `:` as the token separator — `orders:eu` publishes on
+# "<subject>.evt.orders.eu.<type>.<state>"; an rn-less model publishes under
+# "_"), so consumers layer their subscriptions with NATS wildcards on the
+# broker.
 # [nats]
 # broker url to connect to
 # url = "nats://localhost:4222"
@@ -548,19 +552,6 @@ port = 10082
 # deploys, starts, store writes and outbound calls they run grew with whatever
 # kept publishing.
 # max_in_flight = 256
-
-# [[nats.channels]]
-# forward engine events matching these filters to the given subject:
-#   id      channel name (for ack/redelivery bookkeeping)
-#   subject subject the events are published to
-#   type    event type filter  ("*" = all)
-#   state   task state filter  ("*" = all)
-#   uses    action/uses filter ("*" = all)
-# id = "c1"
-# subject = "acts.evt"
-# type = "*"
-# state = "*"
-# uses = "*"
 
 # security — the one posture knob that presets every budget below, so a
 # deployment states its posture once and still keeps every fine-grained key.

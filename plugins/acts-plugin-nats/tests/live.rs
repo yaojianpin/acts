@@ -283,22 +283,18 @@ async fn engine_events_forwarded_to_nats() {
         return;
     };
 
-    let (path, config) = temp_config(
-        "[nats]\nurl = \"nats://127.0.0.1:4222\"\nsubject = \"acts-events-test\"\n\n\
-         [[nats.channels]]\n\
-         id = \"t2\"\n\
-         subject = \"acts-events-test.evt.t2\"\n\
-         type = \"*\"\n\
-         state = \"*\"\n\
-         uses = \"*\"\n",
-    );
+    // no channel configuration: every message publishes to its
+    // resource-mapped subject, and a consumer layers with wildcards
+    let (path, config) =
+        temp_config("[nats]\nurl = \"nats://127.0.0.1:4222\"\nsubject = \"acts-events-test\"\n");
     let engine = engine_with_nats(&config).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    let mut sub = client.subscribe("acts-events-test.evt.t2").await.unwrap();
+    let mut sub = client.subscribe("acts-events-test.evt.>").await.unwrap();
     let executor = engine.executor(&acts::Principal::unrestricted());
     let workflow = Workflow::new()
         .with_id("nats_event_demo")
+        .with_rn("orders:eu")
         .with_step(|step| {
             step.with_id("step1")
                 .with_uses_code("acts.app.javascript", r#"return { output: "done" };"#)
@@ -310,14 +306,22 @@ async fn engine_events_forwarded_to_nats() {
         .await
         .unwrap();
 
-    // at least one engine message arrives on the channel subject
+    // at least one engine message arrives on the resource's subject
     let msg = tokio::time::timeout(Duration::from_secs(5), sub.next())
         .await
         .expect("timeout waiting for an engine event on nats")
         .expect("subscription ended");
+    assert!(
+        msg.subject.starts_with("acts-events-test.evt.orders.eu."),
+        "the subject maps the resource: {}",
+        msg.subject
+    );
     let envelope: JsonValue = serde_json::from_slice(&msg.payload).unwrap();
-    // event envelope: seq carries the message id, data the full payload
-    assert!(envelope["ack"].as_str().unwrap_or_default() != "");
+    // publish-only: no delivery row, so no ack id on the envelope
+    assert!(
+        envelope["ack"].is_null(),
+        "the event envelope carries no ack: {envelope}"
+    );
     let data = envelope["data"]
         .as_object()
         .expect("event payload must be an object");
@@ -620,38 +624,285 @@ async fn invalid_payload_is_answered() {
     std::fs::remove_file(&path).ok();
 }
 
-/// Each channel's subject and id are optional: the subject defaults to
-/// `<config.subject>.evt.<id>`, and the id to the subject. Both defaulted
-/// shapes register a live channel.
+/// A `msg:sub` over the command subject registers a channel the caller's
+/// own credentials answer: deliveries publish to the subject the caller
+/// named, filtered by its declared fields and authorized by its resource
+/// grants — and `msg:unsub` ends the coverage.
 #[tokio::test(flavor = "multi_thread")]
-async fn channel_subject_and_id_defaults() {
+async fn subscription_command_registers_a_channel() {
     let Some(client) = connect_or_skip().await else {
         return;
     };
 
-    let (path, config) = temp_config(
-        "[nats]\nurl = \"nats://127.0.0.1:4222\"\nsubject = \"acts-defaults-test\"\n\n\
-         [[nats.channels]]\n\
-         id = \"by-id\"\n\
-         type = \"*\"\n\
-         state = \"*\"\n\
-         uses = \"*\"\n\
-         [nats.channels.options]\n\
-         pid = \"*\"\n\n\
-         [[nats.channels]]\n\
-         subject = \"acts-defaults-test.evt.explicit\"\n",
-    );
+    let (path, config) =
+        temp_config("[nats]\nurl = \"nats://127.0.0.1:4222\"\nsubject = \"acts-sub-cmd-test\"\n");
     let engine = engine_with_nats_unrestricted(&config).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    let mut by_id = client
-        .subscribe("acts-defaults-test.evt.by-id")
+    // register: the caller names its inbox subject and the filters
+    let reply = request_action(
+        &client,
+        "acts-sub-cmd-test.cmd".to_string(),
+        json!({
+            "name": "msg:sub",
+            "seq": "sub-1",
+            "data": {
+                "client_id": "cli-1",
+                "subject": "consumer.sub.evt",
+                "rn": "orders:eu",
+                "type": "*",
+                "state": "*",
+                "uses": "*"
+            }
+        }),
+    )
+    .await;
+    assert!(reply["err"].is_null(), "msg:sub failed: {reply}");
+    assert_eq!(reply["data"], json!("system/cli-1"));
+
+    let mut sub = client.subscribe("consumer.sub.evt").await.unwrap();
+    client.flush().await.unwrap();
+
+    let executor = engine.executor(&acts::Principal::unrestricted());
+    let workflow = Workflow::new()
+        .with_id("nats_sub_cmd_demo")
+        .with_rn("orders:eu")
+        .with_step(|step| {
+            step.with_id("step1")
+                .with_uses_code("acts.app.javascript", r#"return { output: "done" };"#)
+        });
+    executor.model().deploy(&workflow, None).await.unwrap();
+    executor
+        .proc()
+        .start(&workflow.id, Vars::new())
         .await
         .unwrap();
-    let mut explicit = client
-        .subscribe("acts-defaults-test.evt.explicit")
+
+    let msg = tokio::time::timeout(Duration::from_secs(5), sub.next())
+        .await
+        .expect("the registered channel forwards a message")
+        .expect("the subscription is live");
+    let envelope: JsonValue = serde_json::from_slice(&msg.payload).unwrap();
+    assert!(envelope["data"].is_object(), "{envelope}");
+    assert_eq!(envelope["data"]["rn"], json!("orders:eu"));
+
+    // drain the rest of the run's deliveries (the run announces several
+    // messages) so the silence check below cannot mistake a queued
+    // pre-unsub delivery for a post-unsub one
+    while tokio::time::timeout(Duration::from_millis(300), sub.next())
+        .await
+        .is_ok()
+    {}
+
+    // unsub: the caller gives the coverage up, no further delivery follows
+    let reply = request_action(
+        &client,
+        "acts-sub-cmd-test.cmd".to_string(),
+        json!({
+            "name": "msg:unsub",
+            "seq": "unsub-1",
+            "data": { "client_id": "cli-1" }
+        }),
+    )
+    .await;
+    assert!(reply["err"].is_null(), "msg:unsub failed: {reply}");
+
+    let workflow = Workflow::new()
+        .with_id("nats_sub_cmd_demo2")
+        .with_rn("orders:eu")
+        .with_step(|step| {
+            step.with_id("step1")
+                .with_uses_code("acts.app.javascript", r#"return { output: "done" };"#)
+        });
+    executor.model().deploy(&workflow, None).await.unwrap();
+    executor
+        .proc()
+        .start(&workflow.id, Vars::new())
         .await
         .unwrap();
+    let nothing = tokio::time::timeout(Duration::from_millis(800), sub.next()).await;
+    if let Ok(Some(msg)) = nothing {
+        panic!("an unsubscribed channel must stay silent: {}", msg.subject);
+    }
+
+    engine.close().await;
+    std::fs::remove_file(&path).ok();
+}
+
+/// A subscription registered over the command subject belongs to the
+/// caller's own subject: two users naming the same client id get two
+/// channels, and each channel's deliveries answer its owner's resource
+/// grants — the scoped user's stream stays silent for a foreign-rn run.
+#[tokio::test(flavor = "multi_thread")]
+async fn subscription_subjects_are_gated_per_caller() {
+    let Some(client) = connect_or_skip().await else {
+        return;
+    };
+
+    let (path, config) =
+        temp_config("[nats]\nurl = \"nats://127.0.0.1:4222\"\nsubject = \"acts-subject-test\"\n");
+    let engine = engine_with_nats(&config).await;
+    for (name, password, patterns) in [
+        ("u1", "u1-pass", vec!["acts:test:*".to_string()]),
+        ("u2", "u2-pass", vec!["acts:test2".to_string()]),
+    ] {
+        engine
+            .acl()
+            .set_user(&acts::UserSpec {
+                name: name.to_string(),
+                add_passwords: vec![password.to_string()],
+                allow: Some(
+                    [
+                        "model:deploy",
+                        "proc:start",
+                        "msg:ack",
+                        "msg:sub",
+                        "msg:unsub",
+                    ]
+                    .iter()
+                    .map(|a| (*a).to_string())
+                    .collect(),
+                ),
+                patterns: Some(patterns),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    // each user logs in over the wire
+    let mut tokens = std::collections::HashMap::new();
+    for (user, pass) in [("u1", "u1-pass"), ("u2", "u2-pass")] {
+        let reply = request_action(
+            &client,
+            "acts-subject-test.cmd".to_string(),
+            json!({
+                "name": "acl:login",
+                "seq": format!("login-{user}"),
+                "data": { "user": user, "password": pass }
+            }),
+        )
+        .await;
+        let token = reply["data"]["token"]
+            .as_str()
+            .unwrap_or_else(|| panic!("acl:login must answer a token: {reply}"))
+            .to_string();
+        tokens.insert(user.to_string(), token);
+    }
+
+    // the SAME client id for both users: the subject prefixes keep the two
+    // channels apart
+    for (user, subject) in [("u1", "consumer.u1.evt"), ("u2", "consumer.u2.evt")] {
+        let reply = request_action(
+            &client,
+            "acts-subject-test.cmd".to_string(),
+            json!({
+                "name": "msg:sub",
+                "seq": format!("sub-{user}"),
+                "data": {
+                    "client_id": "shared",
+                    "subject": subject,
+                    "rn": "*",
+                    "type": "*",
+                    "state": "*",
+                    "uses": "*"
+                },
+                "token": tokens[user],
+            }),
+        )
+        .await;
+        assert!(reply["err"].is_null(), "{user} msg:sub failed: {reply}");
+        assert_eq!(reply["data"], json!(format!("{user}/shared")));
+    }
+
+    // u2 deploys and starts a resource only u2 owns
+    let model = Workflow::new()
+        .with_id("nats-subject-gate")
+        .with_rn("acts:test2")
+        .with_step(|step| {
+            step.with_id("step1")
+                .with_uses_code("acts.app.javascript", r#"return { output: "done" };"#)
+        });
+    let reply = request_action(
+        &client,
+        "acts-subject-test.cmd".to_string(),
+        json!({
+            "name": "model:deploy",
+            "seq": "deploy-1",
+            "data": { "model": model.to_yml().unwrap() },
+            "token": tokens["u2"],
+        }),
+    )
+    .await;
+    assert!(reply["err"].is_null(), "deploy failed: {reply}");
+
+    // the broker subscriptions must exist before the run emits: NATS core
+    // drops a published message with no subscriber
+    let mut u2_sub = client.subscribe("consumer.u2.evt").await.unwrap();
+    let mut u1_sub = client.subscribe("consumer.u1.evt").await.unwrap();
+    client.flush().await.unwrap();
+
+    let reply = request_action(
+        &client,
+        "acts-subject-test.cmd".to_string(),
+        json!({
+            "name": "proc:start",
+            "seq": "start-1",
+            "data": { "id": "nats-subject-gate" },
+            "token": tokens["u2"],
+        }),
+    )
+    .await;
+    assert!(reply["err"].is_null(), "start failed: {reply}");
+    let pid = reply["data"]
+        .as_str()
+        .unwrap_or_else(|| panic!("proc:start must answer the pid: {reply}"))
+        .to_string();
+
+    // the owner's channel carries the run
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut seen_u2 = false;
+    while !seen_u2 && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(500), u2_sub.next()).await
+        {
+            let envelope: JsonValue = serde_json::from_slice(&msg.payload).unwrap();
+            if envelope["data"]["pid"] == json!(pid) {
+                seen_u2 = true;
+            }
+        }
+    }
+    assert!(seen_u2, "the owning subject's channel must carry the run");
+
+    // the scoped caller's channel stays silent for the foreign resource
+    let leak = tokio::time::timeout(Duration::from_millis(800), u1_sub.next()).await;
+    if let Ok(Some(msg)) = leak {
+        let envelope: JsonValue = serde_json::from_slice(&msg.payload).unwrap();
+        panic!(
+            "a subscriber scoped to acts:test:* must not see acts:test2: {}",
+            envelope["data"]
+        );
+    }
+
+    engine.close().await;
+    std::fs::remove_file(&path).ok();
+}
+
+/// An `rn`-less model publishes under the anonymous token (`_`): a
+/// catch-all subscription still sees it, a resource-named one does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn rnless_events_publish_under_the_anonymous_token() {
+    let Some(client) = connect_or_skip().await else {
+        return;
+    };
+
+    let (path, config) =
+        temp_config("[nats]\nurl = \"nats://127.0.0.1:4222\"\nsubject = \"acts-defaults-test\"\n");
+    let engine = engine_with_nats_unrestricted(&config).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let mut catch_all = client.subscribe("acts-defaults-test.evt.>").await.unwrap();
+    // the SUB must reach the broker before the run's messages do
+    client.flush().await.unwrap();
 
     let executor = engine.executor(&acts::Principal::unrestricted());
     let workflow = Workflow::new()
@@ -667,20 +918,17 @@ async fn channel_subject_and_id_defaults() {
         .await
         .unwrap();
 
-    for (label, sub) in [
-        ("defaulted subject", &mut by_id),
-        ("defaulted id", &mut explicit),
-    ] {
-        let msg = tokio::time::timeout(Duration::from_secs(5), sub.next())
-            .await
-            .unwrap_or_else(|_| panic!("no event on the {label} channel"))
-            .expect("the subscription ended");
-        let envelope: JsonValue = serde_json::from_slice(&msg.payload).unwrap();
-        assert!(
-            envelope["ack"].as_str().unwrap_or_default() != "",
-            "the {label} channel carries the message id: {envelope}"
-        );
-    }
+    let msg = tokio::time::timeout(Duration::from_secs(5), catch_all.next())
+        .await
+        .expect("no event on the catch-all subscription")
+        .expect("the subscription ended");
+    assert!(
+        msg.subject.starts_with("acts-defaults-test.evt._."),
+        "an rn-less model publishes under _: {}",
+        msg.subject
+    );
+    let envelope: JsonValue = serde_json::from_slice(&msg.payload).unwrap();
+    assert!(envelope["data"].is_object(), "{envelope}");
 
     engine.close().await;
     std::fs::remove_file(&path).ok();

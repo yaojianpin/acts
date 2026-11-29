@@ -32,11 +32,14 @@ pub struct Workflow {
     pub vars: Vec<Variant>,
 
     /// resource name the workflow operates on (`rn`), a colon-separated
-    /// path such as `orders:eu` or `app:billing:invoices`. It is the name an
-    /// acl user's `patterns` match: a user may deploy and start only the
-    /// workflows whose `rn` falls within its grants. Empty means the model
-    /// claims no resource, and only an unrestricted user may deploy or run
-    /// it.
+    /// path such as `orders:eu` or `app:billing:invoices` — segments of
+    /// letters, digits, `_` and `-`, no globs, no whitespace (validated at
+    /// deploy and at an inline start; the format is what an event
+    /// publisher maps onto a broker subject, `:` being the token
+    /// separator). It is the name an acl user's `patterns` match: a user
+    /// may deploy and start only the workflows whose `rn` falls within its
+    /// grants. Empty means the model claims no resource, and only an
+    /// unrestricted user may deploy or run it.
     #[serde(default)]
     pub rn: String,
     /// input json schema
@@ -163,19 +166,23 @@ impl Workflow {
     }
 
     fn validate(&self) -> Result<()> {
-        // an `rn` is a literal resource name acl patterns match against, so
-        // it may not be a glob, contain spaces, or carry empty segments —
-        // a malformed one would silently match nothing
+        // an `rn` is a literal resource name acl patterns match against, and
+        // the token an event publisher maps onto a broker subject (`:` is
+        // the separator — `orders:eu` publishes as `orders.eu`): the
+        // contract is colon-separated segments of letters, digits, `_` and
+        // `-`. Anything else would silently match nothing, or split a
+        // subject token wrong — so it is refused at the deploy (and at an
+        // inline start), never repaired.
         if !self.rn.is_empty() {
-            let rn = self.rn.trim();
-            if rn.contains(|c: char| c.is_whitespace())
-                || rn
-                    .chars()
-                    .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}'))
-                || rn.split(':').any(str::is_empty)
-            {
+            let well_formed = self.rn.split(':').all(|segment| {
+                !segment.is_empty()
+                    && segment
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            });
+            if !well_formed {
                 return Err(ActError::Model(format!(
-                    "invalid rn '{}' in model '{}': colon-separated segments, no spaces, no glob",
+                    "invalid rn '{}' in model '{}': colon-separated segments of letters, digits, '_' and '-'",
                     self.rn, self.id
                 )));
             }

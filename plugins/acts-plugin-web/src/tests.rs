@@ -1124,6 +1124,7 @@ async fn sse_honors_explicit_filters() {
         id: "filtered".to_string(),
         r#type: Some("*".to_string()),
         uses: Some("*".to_string()),
+        rn: Some("*".to_string()),
         state: Some("*".to_string()),
         key: None,
         options: Vars::new().with("pid", "*"),

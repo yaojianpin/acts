@@ -412,6 +412,7 @@ async fn test_on_message_stream_drop_deregisters_channel() {
         r#type: "*".to_string(),
         state: "*".to_string(),
         uses: "*".to_string(),
+        rn: "*".to_string(),
         options: Default::default(),
     };
     let response = server
@@ -431,11 +432,14 @@ async fn test_on_message_stream_drop_deregisters_channel() {
     let alive_rows = stored_message_count(&engine).await;
     assert!(alive_rows >= 1, "live channel should store deliveries");
 
-    // client disconnects: tonic drops the response stream, which must
-    // deregister the channel handler
+    // client disconnects: tonic drops the response stream, which
+    // deregisters the channel handler — but the subscription persists: the
+    // durable publisher keeps covering the absent subscriber, so a
+    // reconnect with the same client id resumes the backlog
     drop(response);
 
-    // new messages must not be stored for the dead channel anymore
+    // messages of the second workflow keep being stored for the absent
+    // subscriber
     run_irq_workflow(&engine, "dropped").await;
     wait_until(
         || *received.lock().unwrap() >= 4,
@@ -443,10 +447,32 @@ async fn test_on_message_stream_drop_deregisters_channel() {
     )
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
+    let absent_rows = stored_message_count(&engine).await;
+    assert!(
+        absent_rows > alive_rows,
+        "a dropped stream keeps its persisted delivery coverage"
+    );
+
+    // the caller gives the subscription up: no further deliveries, ever
+    acts::actions::apply_as(
+        &engine,
+        &engine.acl().anonymous(),
+        "msg:unsub",
+        Vars::new().with("client_id", "leak-test-client"),
+    )
+    .await
+    .unwrap();
+    run_irq_workflow(&engine, "unsubscribed").await;
+    wait_until(
+        || *received.lock().unwrap() >= 6,
+        "messages of the third workflow to be dispatched",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         stored_message_count(&engine).await,
-        alive_rows,
-        "dropped gRPC channel must not store further deliveries"
+        absent_rows,
+        "an unsubscribed channel stores nothing further"
     );
 
     engine.close().await;
@@ -486,6 +512,7 @@ async fn test_on_message_slow_subscriber_is_disconnected() {
         r#type: "*".to_string(),
         state: "*".to_string(),
         uses: "*".to_string(),
+        rn: "*".to_string(),
         options: Default::default(),
     };
     let response = server
@@ -514,8 +541,10 @@ async fn test_on_message_slow_subscriber_is_disconnected() {
         }
     }
 
-    // and the channel is deregistered: later messages are not delivered to
-    // (and not stored for) the closed subscription
+    // and the stream is over — but the subscription persists: the absent
+    // subscriber keeps its delivery coverage, so the messages of the last
+    // workflow are stored for it (a reconnect with the same client id
+    // resumes the backlog)
     let rows = stored_message_count(&engine).await;
     run_irq_workflow(&engine, "after").await;
     wait_until(
@@ -524,10 +553,32 @@ async fn test_on_message_slow_subscriber_is_disconnected() {
     )
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
+    let absent_rows = stored_message_count(&engine).await;
+    assert!(
+        absent_rows > rows,
+        "a disconnected gRPC channel keeps its persisted delivery coverage"
+    );
+
+    // the caller gives the subscription up: no further deliveries, ever
+    acts::actions::apply_as(
+        &engine,
+        &engine.acl().anonymous(),
+        "msg:unsub",
+        Vars::new().with("client_id", "slow-reader"),
+    )
+    .await
+    .unwrap();
+    run_irq_workflow(&engine, "after-unsub").await;
+    wait_until(
+        || seen() >= 8,
+        "messages of the last workflow to be dispatched",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         stored_message_count(&engine).await,
-        rows,
-        "a disconnected gRPC channel must not store further deliveries"
+        absent_rows,
+        "an unsubscribed channel stores nothing further"
     );
 
     engine.close().await;
@@ -550,6 +601,26 @@ async fn engine_with_users(users: &[(&str, &str, &[&str])]) -> Engine {
                 // every case here deploys or starts a model, so the users own
                 // the `*` resource — the model's own `rn` must still be set
                 patterns: Some(vec!["*".to_string()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    engine
+}
+
+/// The same registry with each user's resource (`rn`) grants named: the
+/// isolation cases need subscribers whose policies disagree about the model.
+async fn engine_with_users_rn(users: &[(&str, &str, &[&str], &[&str])]) -> Engine {
+    let engine = Engine::builder().with_user_acl().start().await.unwrap();
+    for (name, password, allow, patterns) in users {
+        engine
+            .acl()
+            .set_user(&acts::UserSpec {
+                name: (*name).to_string(),
+                add_passwords: vec![(*password).to_string()],
+                allow: Some(allow.iter().map(|a| (*a).to_string()).collect()),
+                patterns: Some(patterns.iter().map(|p| (*p).to_string()).collect()),
                 ..Default::default()
             })
             .await
@@ -714,6 +785,7 @@ fn subscribe(client_id: &str, token: &str) -> tonic::Request<MessageOptions> {
         r#type: "*".to_string(),
         state: "*".to_string(),
         uses: "*".to_string(),
+        rn: "*".to_string(),
         options: Default::default(),
     });
     request
@@ -819,6 +891,136 @@ async fn test_subscriptions_are_namespaced_by_subject() {
             "{subject}'s stream never saw u2's run"
         );
     }
+
+    engine.close().await;
+}
+
+/// A run may only reach the subscribers its resource grants admit: a user
+/// scoped to `acts.test.*` whose declared filters are `*` must not receive a
+/// run of a model whose `rn` is `acts.test2`, while a subscriber owning that
+/// resource keeps seeing it. The resource check rides the delivery, not the
+/// declared filters — the filters narrow within what the policy admits.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_subscription_stays_within_the_resource_grants() {
+    let engine = engine_with_users_rn(&[
+        ("u1", "u1-pass", SUB_ALLOW, &["acts:test:*"]),
+        ("u2", "u2-pass", SUB_ALLOW, &["acts:test2"]),
+    ])
+    .await;
+    let server = GrpcServer::new(&engine);
+    let u1_token = login(&engine, "u1", "u1-pass").await;
+    let u2_token = login(&engine, "u2", "u2-pass").await;
+    let u2 = engine.acl().authenticate(Some(&u2_token)).unwrap();
+
+    // the model names a resource only u2 owns: u1 cannot even deploy it.
+    // (the rn contract is colon-separated segments — `acts.test2` would be
+    // refused at the deploy)
+    let model = Workflow::new()
+        .with_id("rn-iso")
+        .with_rn("acts:test2")
+        .with_step(|step| {
+            step.with_id("step1")
+                .with_uses("acts.core.irq", Vars::new().with("key", "rn-iso"))
+        });
+    acts::actions::apply_as(
+        &engine,
+        &u2,
+        "model:deploy",
+        Vars::new().with("model", model.to_yml().unwrap()),
+    )
+    .await
+    .unwrap();
+
+    let mut u1_stream = server
+        .on_message(subscribe("iso-client", &u1_token))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut u2_stream = server
+        .on_message(subscribe("owner-client", &u2_token))
+        .await
+        .unwrap()
+        .into_inner();
+
+    let pid = start_owned(&engine, &u2, "rn-iso").await;
+
+    let seen_u1 = drain(&mut u1_stream, 1_000).await;
+    let seen_u2 = drain(&mut u2_stream, 1_000).await;
+
+    assert!(
+        seen_u2.iter().any(|m| m.pid == pid),
+        "the resource owner's stream must carry the run"
+    );
+    assert!(
+        !seen_u1.iter().any(|m| m.pid == pid || m.mid == "rn-iso"),
+        "a subscriber scoped to acts.test.* must not see a run of acts.test2"
+    );
+
+    engine.close().await;
+}
+
+/// The declared `rn` filter layers on top of the policy: the same scoped
+/// user naming `acts:test:a` keeps only that resource's runs, even of
+/// resources its own policy would admit (`acts:test:b`) — the client
+/// narrows within its grants, it never widens them.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_subscription_rn_filter_layers_on_the_policy() {
+    let engine = engine_with_users_rn(&[
+        ("u1", "u1-pass", SUB_ALLOW, &["acts:test:*"]),
+        ("u2", "u2-pass", SUB_ALLOW, &["acts:test:*"]),
+    ])
+    .await;
+    let server = GrpcServer::new(&engine);
+    let u1_token = login(&engine, "u1", "u1-pass").await;
+    let u2_token = login(&engine, "u2", "u2-pass").await;
+    let u2 = engine.acl().authenticate(Some(&u2_token)).unwrap();
+
+    // two models inside every subscriber's grants: the declared filter, not
+    // the policy, is what separates them
+    for (mid, rn) in [("rn-layer-a", "acts:test:a"), ("rn-layer-b", "acts:test:b")] {
+        let model = Workflow::new().with_id(mid).with_rn(rn).with_step(|step| {
+            step.with_id("step1")
+                .with_uses("acts.core.irq", Vars::new().with("key", "rn-layer"))
+        });
+        acts::actions::apply_as(
+            &engine,
+            &u2,
+            "model:deploy",
+            Vars::new().with("model", model.to_yml().unwrap()),
+        )
+        .await
+        .unwrap();
+    }
+
+    let mut u1_request = subscribe("layer-client", &u1_token);
+    u1_request.get_mut().rn = "acts:test:a".to_string();
+    let mut u1_stream = server.on_message(u1_request).await.unwrap().into_inner();
+    let mut u2_stream = server
+        .on_message(subscribe("catch-all-client", &u2_token))
+        .await
+        .unwrap()
+        .into_inner();
+
+    let pid_a = start_owned(&engine, &u2, "rn-layer-a").await;
+    let pid_b = start_owned(&engine, &u2, "rn-layer-b").await;
+
+    let seen_u1 = drain(&mut u1_stream, 1_000).await;
+    let seen_u2 = drain(&mut u2_stream, 1_000).await;
+
+    assert!(
+        seen_u2.iter().any(|m| m.pid == pid_a) && seen_u2.iter().any(|m| m.pid == pid_b),
+        "the catch-all subscriber carries both runs"
+    );
+    assert!(
+        seen_u1.iter().any(|m| m.pid == pid_a),
+        "the layered subscription carries the declared resource's run"
+    );
+    assert!(
+        !seen_u1
+            .iter()
+            .any(|m| m.pid == pid_b || m.mid == "rn-layer-b"),
+        "the layered subscription must not carry acts:test:b"
+    );
 
     engine.close().await;
 }
@@ -1196,6 +1398,7 @@ async fn test_on_message_over_the_wire_tracks_the_remote_address() {
         r#type: "*".to_string(),
         state: "*".to_string(),
         uses: "*".to_string(),
+        rn: "*".to_string(),
         options: Default::default(),
     };
     let response = client
@@ -1564,6 +1767,7 @@ async fn test_subscription_field_bounds() {
         r#type: "*".to_string(),
         state: "*".to_string(),
         uses: "*".to_string(),
+        rn: "*".to_string(),
         options: Default::default(),
     };
     let status = server
@@ -1582,6 +1786,7 @@ async fn test_subscription_field_bounds() {
         r#type: "*".to_string(),
         state: "*".to_string(),
         uses: "*".to_string(),
+        rn: "*".to_string(),
         options: many_options,
     };
     let status = server
@@ -1597,6 +1802,7 @@ async fn test_subscription_field_bounds() {
         r#type: "*".to_string(),
         state: "*".to_string(),
         uses: "*".to_string(),
+        rn: "*".to_string(),
         options: [("k".to_string(), "v".repeat(1025))].into_iter().collect(),
     };
     let status = server
@@ -1885,6 +2091,7 @@ async fn test_subscription_quotas() {
         r#type: "*".to_string(),
         state: "*".to_string(),
         uses: "*".to_string(),
+        rn: "*".to_string(),
         options: Default::default(),
     };
 
@@ -2227,6 +2434,7 @@ fn subscription_field_bounds_reject_each_dimension() {
         r#type: "*".to_string(),
         state: "*".to_string(),
         uses: "*".to_string(),
+        rn: "*".to_string(),
         options: Default::default(),
     };
 

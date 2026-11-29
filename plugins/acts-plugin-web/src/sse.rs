@@ -23,6 +23,7 @@ pub struct MessageQuery {
     pub r#type: Option<String>,
     pub uses: Option<String>,
     pub state: Option<String>,
+    pub rn: Option<String>,
     #[allow(dead_code)]
     pub key: Option<String>,
     #[serde(default)]
@@ -124,14 +125,21 @@ pub async fn sse(
         .queue_size();
     let (tx, mut rx) = mpsc::channel::<Message>(queue_size);
 
-    let chan = state.channel_with_options(&ChannelOptions {
-        id: chan_id.clone(),
-        ack: true,
-        r#type: query.r#type.unwrap_or("*".to_string()),
-        state: query.state.unwrap_or("*".to_string()),
-        uses: query.uses.unwrap_or("*".to_string()),
-        options: query.options,
-    });
+    // The stream is one caller's subscription: the subject the token
+    // resolved is who its deliveries are authorized against (the resource
+    // gate answers the principal's grants per message).
+    let chan = state.subscription_channel(
+        principal.subject(),
+        &ChannelOptions {
+            id: chan_id.clone(),
+            ack: true,
+            r#type: query.r#type.unwrap_or("*".to_string()),
+            state: query.state.unwrap_or("*".to_string()),
+            uses: query.uses.unwrap_or("*".to_string()),
+            rn: query.rn.unwrap_or("*".to_string()),
+            options: query.options,
+        },
+    );
     // The handler hands a message to the stream and never waits for the client:
     // it writes into the bounded queue, and a message that does not fit means
     // the client stopped reading — the subscription is closed there and then.
@@ -301,6 +309,7 @@ mod tests {
             id: id.to_string(),
             r#type: None,
             uses: None,
+            rn: None,
             state: None,
             key: None,
             options,
@@ -357,6 +366,83 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string()
+    }
+
+    /// The same registry with each user's resource (`rn`) grants named: the
+    /// isolation cases need subscribers whose policies disagree about the
+    /// model.
+    async fn engine_with_users_rn(users: &[(&str, &str, &[&str], &[&str])]) -> Engine {
+        let engine = Engine::builder().with_user_acl().start().await.unwrap();
+        for (name, password, allow, patterns) in users {
+            engine
+                .acl()
+                .set_user(&acts::UserSpec {
+                    name: (*name).to_string(),
+                    add_passwords: vec![(*password).to_string()],
+                    allow: Some(allow.iter().map(|a| (*a).to_string()).collect()),
+                    patterns: Some(patterns.iter().map(|p| (*p).to_string()).collect()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        engine
+    }
+
+    /// A run may only reach the subscribers its resource grants admit: a
+    /// user scoped to `acts:test:*` whose declared filters are `*` must not
+    /// receive a run of a model whose `rn` is `acts:test2`, while the
+    /// subscriber owning that resource keeps seeing it — the same gate the
+    /// gRPC stream sits behind, answered per delivered message.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sse_subscription_stays_within_the_resource_grants() {
+        let engine = engine_with_users_rn(&[
+            ("u1", "u1-pass", SUB_ALLOW, &["acts:test:*"]),
+            ("u2", "u2-pass", SUB_ALLOW, &["acts:test2"]),
+        ])
+        .await;
+        let u1_token = login(&engine, "u1", "u1-pass").await;
+        let u2_token = login(&engine, "u2", "u2-pass").await;
+        let u1 = engine.acl().authenticate(Some(&u1_token)).unwrap();
+        let u2 = engine.acl().authenticate(Some(&u2_token)).unwrap();
+
+        // the model names a resource only u2 owns: u1 cannot even deploy it
+        let model = Workflow::new()
+            .with_id("sse-rn-iso")
+            .with_rn("acts:test2")
+            .with_step(|step| {
+                step.with_id("step1")
+                    .with_uses("acts.core.irq", Vars::new().with("key", "sse-rn-iso"))
+            });
+        actions::apply_as(
+            &engine,
+            &u2,
+            "model:deploy",
+            Vars::new().with("model", model.to_yml().unwrap()),
+        )
+        .await
+        .unwrap();
+
+        let mut u1_stream = subscribe(&engine, &u1, "iso-client").await;
+        let mut u2_stream = subscribe(&engine, &u2, "owner-client").await;
+
+        let pid = start_owned(&engine, &u2, "sse-rn-iso").await;
+
+        let seen_u1 = drain(&mut u1_stream, 1_000).await;
+        let seen_u2 = drain(&mut u2_stream, 1_000).await;
+
+        assert!(
+            seen_u2.iter().any(|m| m.pid == pid),
+            "the resource owner's stream must carry the run"
+        );
+        assert!(
+            !seen_u1
+                .iter()
+                .any(|m| m.pid == pid || m.mid == "sse-rn-iso"),
+            "a subscriber scoped to acts:test:* must not see a run of acts:test2"
+        );
+
+        engine.close().await;
     }
 
     async fn run_irq_workflow(engine: &Engine, key: &str) {
@@ -430,6 +516,7 @@ mod tests {
             id: "sse-leak-test".to_string(),
             r#type: None,
             uses: None,
+            rn: None,
             state: None,
             key: None,
             options: Vars::new(),
@@ -458,20 +545,47 @@ mod tests {
         let alive_rows = stored_message_count(&engine).await;
         assert!(alive_rows >= 1, "live channel should store deliveries");
 
-        // simulate the client disconnecting: axum drops the response body
+        // simulate the client disconnecting: axum drops the response body.
+        // The live handler is gone, but the subscription persists: the
+        // durable publisher keeps covering the absent subscriber (a
+        // reconnect with the same client id resumes the backlog)
         drop(response);
 
-        // new messages must not be stored for the dead channel anymore
+        // messages of the second workflow keep being stored for the absent
+        // subscriber
         run_irq_workflow(&engine, "dropped").await;
         wait_until(
             || async { received.load(Ordering::Relaxed) >= 4 },
             "messages of the second workflow to be dispatched",
         )
         .await;
+        let absent_rows = stored_message_count(&engine).await;
+        assert!(
+            absent_rows > alive_rows,
+            "a dropped SSE stream keeps its persisted delivery coverage"
+        );
+
+        // the caller gives the subscription up: no further deliveries, ever.
+        // The channel key is composed the way the transport composed it
+        // (`acts-flow-client-<query id>`)
+        acts::actions::apply_as(
+            &engine,
+            &engine.acl().anonymous(),
+            "msg:unsub",
+            Vars::new().with("client_id", format!("acts-flow-client-{}", "sse-leak-test")),
+        )
+        .await
+        .unwrap();
+        run_irq_workflow(&engine, "unsubscribed").await;
+        wait_until(
+            || async { received.load(Ordering::Relaxed) >= 6 },
+            "messages of the third workflow to be dispatched",
+        )
+        .await;
         assert_eq!(
             stored_message_count(&engine).await,
-            alive_rows,
-            "dropped SSE channel must not store further deliveries"
+            absent_rows,
+            "an unsubscribed SSE channel stores nothing further"
         );
 
         engine.close().await;
@@ -635,6 +749,7 @@ mod tests {
                 id: "reader-client".to_string(),
                 r#type: None,
                 uses: None,
+                rn: None,
                 state: None,
                 key: None,
                 options: Vars::new(),
@@ -658,6 +773,7 @@ mod tests {
                 id: "granted-client".to_string(),
                 r#type: None,
                 uses: None,
+                rn: None,
                 state: None,
                 key: None,
                 options: Vars::new(),
@@ -704,6 +820,7 @@ mod tests {
             id: "slow-reader".to_string(),
             r#type: None,
             uses: None,
+            rn: None,
             state: None,
             key: None,
             options: Vars::new(),
@@ -744,8 +861,9 @@ mod tests {
             }
         }
 
-        // and the channel is deregistered: later messages are not delivered to
-        // (and not stored for) the closed subscription
+        // and the stream is over — but the subscription persists: the absent
+        // subscriber keeps its delivery coverage, so the messages of the
+        // last workflow are stored for it
         let rows = stored_message_count(&engine).await;
         run_irq_workflow(&engine, "after").await;
         wait_until(
@@ -754,10 +872,10 @@ mod tests {
         )
         .await;
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(
-            stored_message_count(&engine).await,
-            rows,
-            "a disconnected SSE channel must not store further deliveries"
+        let absent_rows = stored_message_count(&engine).await;
+        assert!(
+            absent_rows > rows,
+            "a disconnected SSE channel keeps its persisted delivery coverage"
         );
 
         // the disconnect loses nothing: the deliveries it left unacked are
@@ -773,6 +891,30 @@ mod tests {
         assert!(
             !redelivered.is_empty(),
             "a disconnected subscriber must receive its unacked deliveries again after resubscribing"
+        );
+
+        // the caller gives the subscription up: no further deliveries, ever
+        drop(second);
+        acts::actions::apply_as(
+            &engine,
+            &unrestricted,
+            "msg:unsub",
+            Vars::new().with("client_id", "acts-flow-client-slow-reader"),
+        )
+        .await
+        .unwrap();
+        let frozen = stored_message_count(&engine).await;
+        run_irq_workflow(&engine, "after-unsub").await;
+        wait_until(
+            || async { seen() >= 8 },
+            "messages of the last workflow to be dispatched",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            stored_message_count(&engine).await,
+            frozen,
+            "an unsubscribed SSE channel stores nothing further"
         );
 
         engine.close().await;
@@ -811,6 +953,7 @@ mod lease_tests {
                         id: "dup-client".to_string(),
                         r#type: None,
                         uses: None,
+                        rn: None,
                         state: None,
                         key: None,
                         options: Vars::new(),
@@ -871,6 +1014,7 @@ mod lease_tests {
                 id: "gauged-client".to_string(),
                 r#type: None,
                 uses: None,
+                rn: None,
                 state: None,
                 key: None,
                 options: Vars::new(),

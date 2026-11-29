@@ -20,6 +20,11 @@ pub struct MessageOptions {
     /// message uses
     #[prost(string, tag = "5")]
     pub uses: ::prost::alloc::string::String,
+    /// resource name (`rn`) glob: narrows the subscription within the
+    /// subject's resource grants — it can only ever shrink what the policy
+    /// admits, never widen it
+    #[prost(string, tag = "6")]
+    pub rn: ::prost::alloc::string::String,
 }
 /// grpc message with server or client
 #[allow(clippy::all)]

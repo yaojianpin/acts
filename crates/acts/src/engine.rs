@@ -247,6 +247,15 @@ impl Engine {
         Arc::new(Channel::channel(&self.runtime, matcher))
     }
 
+    /// The channel of one caller's subscription: `subject` is the principal
+    /// the transport authenticated, and its deliveries answer the subject's
+    /// resource (`rn`) grants per message (see [`Channel::subscription`]).
+    /// A transport that serves callers must build its streams here — an
+    /// unmarked channel is an engine-side read and stays ungated.
+    pub fn subscription_channel(&self, subject: &str, options: &ChannelOptions) -> Arc<Channel> {
+        Arc::new(Channel::subscription(&self.runtime, subject, options))
+    }
+
     /// Snapshot manager for feeding snapshot-backed sealed data.
     pub fn snapshot(&self) -> Arc<SnapshotManager> {
         Arc::new(SnapshotManager::new(&self.runtime))
@@ -430,6 +439,13 @@ impl Engine {
         // users (and the builtin admin, if it has one) exist by the time the
         // first request arrives.
         self.acl.load(self.runtime.store()).await?;
+        // A caller's subscription survives the process: the store's rows are
+        // the absent subscribers the durable publisher keeps covering, so a
+        // message emitted while nobody is connected still lands in the
+        // channel's delivery rows, and the same channel key re-registering
+        // (a reconnecting client, a restarted server) hands the backlog
+        // over. Rows nobody resumed within the stale horizon are swept.
+        load_persisted_subscriptions(&self.runtime).await;
         tracing::info!(phase = "building");
 
         // A registry that manages users also gates the fetch requests: a
@@ -465,6 +481,51 @@ impl Engine {
                             }
                         }
                     }) as Pin<Box<dyn Future<Output = bool> + Send>>
+                },
+            )));
+
+            // A registry that manages users also gates the message
+            // deliveries: a workflow message is a read of the resource its
+            // run belongs to, so it reaches only the subscribing channels
+            // whose subject holds that resource (`rn`) — the same grants
+            // that decide deploy and start. The declared channel filters
+            // narrow within what the policy admits; they never widen it. A
+            // subject the registry no longer knows (deleted, disabled) is
+            // withheld: a live stream cannot outlive its user's grants.
+            // See `MsgGate` — the delivery paths consult it per message.
+            let acl = self.acl.clone();
+            self.runtime.emitter().set_msg_gate(Some(Arc::new(
+                move |subject: &str, msg: &crate::Message| {
+                    let acl = acl.clone();
+                    Box::pin(async move {
+                        // The act names its people: an owner and an active
+                        // assignee act on their message whatever the model's
+                        // resource is — the same authority `ui:fetch`
+                        // grants. Without this an assignment could never
+                        // cross a resource boundary, and the act would hang
+                        // on a decision its owner never hears about.
+                        if msg.owner.as_deref() == Some(subject)
+                            || msg.assignee.as_deref() == Some(subject)
+                        {
+                            return true;
+                        }
+                        // An unknown or disabled subject owns nothing: the
+                        // live stream it opened stops with its grants.
+                        let Some(principal) = acl.principal_of(subject).await else {
+                            return false;
+                        };
+                        // `None` (a record an earlier kernel wrote) is an
+                        // `rn`-less model: like deploy and start, only an
+                        // unrestricted subject may see it.
+                        let rn = msg.rn.as_deref().unwrap_or("");
+                        if principal.allows_rn(rn) {
+                            true
+                        } else {
+                            tracing::debug!(subject = %subject, "message withheld by the resource gate");
+                            false
+                        }
+                    })
+                        as Pin<Box<dyn Future<Output = bool> + Send + '_>>
                 },
             )));
         }
@@ -546,6 +607,68 @@ impl Engine {
         }
 
         Ok(())
+    }
+}
+
+/// The store's subscription rows, back into the delivery registry: the
+/// durable publisher matches an absent subscriber exactly like a live
+/// channel (the message-delivery gate answers its subject's grants), the
+/// retry timer keeps the delivery rows it owns, and a re-registration of
+/// the same channel key hands the backlog over. A row whose subscriber has
+/// not returned within [`crate::store::data::Channel::STALE_AFTER_MILLIS`]
+/// is swept instead — a client that never comes back must not accumulate
+/// delivery work forever.
+async fn load_persisted_subscriptions(runtime: &Arc<Runtime>) {
+    let store = runtime.store();
+    let subscriptions = store.collection::<crate::store::data::Channel>();
+    let rows = match subscriptions.query_all(&crate::query::Query::new()).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(error = %err, "persisted subscriptions failed to load");
+            return;
+        }
+    };
+    let now = crate::utils::time::time_millis();
+    let mut loaded = 0usize;
+    let mut swept = 0usize;
+    for row in rows {
+        if now.saturating_sub(row.update_time) > crate::store::data::Channel::STALE_AFTER_MILLIS {
+            tracing::info!(chan = %row.id, subject = %row.subject, "stale subscription swept");
+            let _ = subscriptions.delete(&row.id).await;
+            swept += 1;
+            continue;
+        }
+        // Rebuild the declared filters the reconnecting client would
+        // register — the persisted copy matches the same messages.
+        let options: Vars = serde_json::from_str(&row.options).unwrap_or_default();
+        let glob = crate::export::glob_set(&row.r#type, &row.state, &row.uses, &row.rn, &options);
+        runtime
+            .delivery_targets()
+            .register(crate::event::DeliveryTarget {
+                chan_id: row.id.clone(),
+                // The pattern rides every delivery row the target creates;
+                // rebuild it the way a live channel's `ChannelOptions`
+                // spells it, so a row written by either side reads the same.
+                pattern: crate::export::ChannelOptions {
+                    id: row.id.clone(),
+                    ack: row.ack,
+                    r#type: row.r#type.clone(),
+                    state: row.state.clone(),
+                    uses: row.uses.clone(),
+                    rn: row.rn.clone(),
+                    options,
+                }
+                .pattern(),
+                ack: row.ack,
+                subject: Some(row.subject.clone()),
+                matches: Arc::new(move |msg: &crate::Message| {
+                    crate::export::is_match(&glob, &crate::Event::from_inner(msg.clone()))
+                }),
+            });
+        loaded += 1;
+    }
+    if loaded > 0 || swept > 0 {
+        tracing::info!(loaded, swept, "persisted subscriptions restored");
     }
 }
 

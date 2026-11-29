@@ -105,6 +105,9 @@ impl ProcessExecutor {
                 "'{fmt}' is invalid, it must be one of 'yaml' and 'json'"
             ))),
         }?;
+        // The same shape a deploy is held to: an inline model cannot carry
+        // what the deploy would refuse (a malformed `rn` included).
+        workflow.valid()?;
         self.principal.check_rn(&workflow.rn)?;
         let pid = self.runtime.start(&workflow, options).await?;
         Ok(RunHandle::new(&self.runtime, pid))

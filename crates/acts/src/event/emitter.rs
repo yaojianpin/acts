@@ -322,6 +322,17 @@ async fn dispatch_req_event(
 pub(crate) type ReqGate =
     Arc<dyn Fn(String, Message) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
+/// The message-delivery admission gate: may the channel of subject `subject`
+/// see this workflow message? Wired by the engine when its ACL manages users
+/// — the gate answers the subject's resource (`rn`) grants against the
+/// message's model, so a stream of workflow messages stays a read of the
+/// resources its subject owns. See [`crate::acl::AccessControl::principal_of`].
+pub(crate) type MsgGate = Arc<
+    dyn for<'a> Fn(&'a str, &'a Message) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>
+        + Send
+        + Sync,
+>;
+
 pub struct Emitter {
     starts: ShareLock<HashMap<String, ActWorkflowMessageHandle>>,
     completes: ShareLock<HashMap<String, ActWorkflowMessageHandle>>,
@@ -334,6 +345,9 @@ pub struct Emitter {
     /// The `req` admission gate (see [`ReqGate`]); `None` — no user registry
     /// — delivers to every channel whose filters match.
     req_gate: ShareLock<Option<ReqGate>>,
+    /// The message-delivery admission gate (see [`MsgGate`]); `None` — no
+    /// user registry — delivers to every channel whose filters match.
+    msg_gate: ShareLock<Option<MsgGate>>,
 }
 
 impl std::fmt::Debug for Emitter {
@@ -362,6 +376,7 @@ impl Emitter {
             process_gate,
             workers: Arc::new(RwLock::new(HashMap::new())),
             req_gate: Arc::new(RwLock::new(None)),
+            msg_gate: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -369,6 +384,18 @@ impl Emitter {
     /// once at start when its ACL manages users (see [`ReqGate`]).
     pub(crate) fn set_req_gate(&self, gate: Option<ReqGate>) {
         *self.req_gate.write() = gate;
+    }
+
+    /// Wire (or unwire) the message-delivery admission gate; the engine sets
+    /// it once at start when its ACL manages users (see [`MsgGate`]).
+    pub(crate) fn set_msg_gate(&self, gate: Option<MsgGate>) {
+        *self.msg_gate.write() = gate;
+    }
+
+    /// The gate in force, if any — the delivery paths consult it per message
+    /// (an `Arc` clone per read keeps the map guard out of the await).
+    pub(crate) fn msg_gate(&self) -> Option<MsgGate> {
+        self.msg_gate.read().clone()
     }
 
     #[cfg(test)]

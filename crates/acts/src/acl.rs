@@ -451,9 +451,11 @@ pub fn action_catalog(action: &str) -> &'static str {
     match action {
         "sys:status" => "write",
         "model:ls" | "model:get" | "pack:ls" | "pack:get" | "proc:ls" | "proc:get"
-        | "proc:graph" | "task:ls" | "task:get" | "msg:ls" | "msg:get" | "evt:ls" | "evt:get"
-        | "snap:get" | "snap:ls" | ACTION_WHOAMI | ACTION_GETUSER | ACTION_USERS
-        | ACTION_SUBSCRIBE | ACTION_UI_FETCH | ACTION_UI_DATA => "read",
+        | "proc:graph" | "task:ls" | "task:get" | "msg:ls" | "msg:get" | "msg:channels"
+        | "msg:channel" | "evt:ls" | "evt:get" | "snap:get" | "snap:ls" | ACTION_WHOAMI
+        | ACTION_GETUSER | ACTION_USERS | ACTION_SUBSCRIBE | ACTION_UI_FETCH | ACTION_UI_DATA => {
+            "read"
+        }
         "model:deploy" | "pack:publish" => "deploy",
         "proc:start"
         | "proc:start_from_model"
@@ -752,13 +754,34 @@ impl Principal {
                 "a session token is required; login first (acl:login)".to_string(),
             ));
         }
-        if self.scope_policy().allows_rn(rn) {
+        if self.allows_rn(rn) {
             return Ok(());
         }
         Err(AclError::Denied(format!(
             "resource '{rn}' is not allowed for user '{}'",
             self.subject
         )))
+    }
+
+    /// The allocation-free form of [`Self::check_rn`]'s question: the
+    /// subscription gate asks it per delivered message, where a fresh
+    /// [`ScopePolicy`] per answer would allocate for every message a channel
+    /// receives. `false` for a principal nobody compiled (an
+    /// unauthenticated one grants nothing).
+    pub fn allows_rn(&self, rn: &str) -> bool {
+        if !self.authenticated {
+            return false;
+        }
+        if self.all {
+            return true;
+        }
+        if rn.is_empty() {
+            return false;
+        }
+        self.rn.iter().any(|pattern| {
+            substitute(pattern, &self.subject, &self.context)
+                .is_some_and(|pattern| scope_matches(&pattern, rn))
+        })
     }
 
     /// The scope authority to seal into a process started by this principal.
@@ -861,10 +884,14 @@ pub trait AccessControl: Send + Sync + fmt::Debug {
 
     /// The compiled principal of a stored user — **not** of a session: what
     /// a subscription under `subject` may read. `None` — unknown or disabled
-    /// user. Answered only by the fetch-request gate (`Emitter::emit_req`
-    /// withholds a request from channels whose subject may not read the
-    /// scope it names); a request carries no data, but its scope name need
-    /// not reach subjects that cannot read it.
+    /// user. Answered by two gates: the fetch-request gate
+    /// (`Emitter::emit_req` withholds a request from channels whose subject
+    /// may not read the scope it names — a request carries no data, but its
+    /// scope name need not reach subjects that cannot read it) and the
+    /// message-delivery gate (a workflow message reaches only the
+    /// subscriptions whose subject holds the resource its run declares, see
+    /// `Emitter::msg_gate` and `doc/design/message-rn-scope.md`). Both read
+    /// the current stored policy, so a revoke stops a live stream.
     async fn principal_of(&self, subject: &str) -> Option<Principal> {
         let _ = subject;
         None

@@ -1,3 +1,4 @@
+mod channel;
 mod delivery;
 mod event;
 mod message;
@@ -6,6 +7,7 @@ mod package;
 mod proc;
 mod task;
 
+pub use channel::Channel;
 pub use delivery::Delivery;
 pub use event::Event;
 pub use message::{DeliveryStatus, Message};

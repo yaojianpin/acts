@@ -1325,3 +1325,59 @@ async fn the_binary_runs_the_repl_against_a_live_server() {
     .await
     .expect("the binary must run the REPL against the server");
 }
+
+/// The persisted subscription channels are readable over the wire: a
+/// registered subscription lists with its subject and declared filters, and
+/// answers by its channel key — the read side of `msg sub`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_channel_commands_read_the_persisted_subscriptions() {
+    common::with_server("channels", true, |engine, url| async move {
+        let mut channel = client::connect(&url, None).await?;
+        let mut cli = CommandRunner::new(&mut channel);
+
+        // an empty server answers an empty page
+        let out = msg::chans(&mut cli, &None, &None, &vec![], &vec![]).await?;
+        assert!(out.contains("total 0"), "unexpected page: {out}");
+
+        // a registered subscription persists (the store write rides its own
+        // task), then reads back with its filters
+        engine
+            .subscription_channel(
+                "system",
+                &acts::ChannelOptions {
+                    id: "system/cli-1".to_string(),
+                    ack: true,
+                    rn: "orders:eu".to_string(),
+                    ..Default::default()
+                },
+            )
+            .on_message(|_| async {});
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let out = loop {
+            let out = msg::chans(&mut cli, &None, &None, &vec![], &vec![]).await?;
+            if page_total(&out) >= 1 || std::time::Instant::now() >= deadline {
+                break out;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(
+            page_total(&out),
+            1,
+            "the registered channel is one page row: {out}"
+        );
+
+        // the detail read carries the subscription's configuration
+        let out = msg::chan(&mut cli, "system/cli-1").await?;
+        assert!(
+            out.contains("\"rn\": \"orders:eu\""),
+            "the declared filters read back by key: {out}"
+        );
+        assert!(
+            out.contains("\"subject\": \"system\""),
+            "the subscribing subject reads back by key: {out}"
+        );
+        Ok(())
+    })
+    .await
+    .expect("the channel commands must read the persisted subscriptions");
+}

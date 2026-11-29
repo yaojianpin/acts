@@ -395,6 +395,7 @@ async fn subscription_forwards_its_selectors() {
                 r#type: Some("msg".to_string()),
                 state: Some("created".to_string()),
                 uses: Some("@act".to_string()),
+                rn: None,
                 options,
                 ack: Some(false),
             },

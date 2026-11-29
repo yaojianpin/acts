@@ -1549,7 +1549,10 @@ mod more_tests {
             .start()
             .await
             .unwrap();
-        let mut workflow = Workflow::new().with_id("http_exec");
+        let mut workflow = Workflow::new()
+            .with_id("http_exec")
+            // the run's output surface is the model's `exposes` contract
+            .with_expose(acts::Variant::new().name(DATA_KEY));
         workflow.steps.push(Step::new().with_id("s1").with_uses(
             "acts.core.http",
             json!({ "url": format!("http://{addr}/"), "method": "GET", "content-type": "json", "body": {} }).into(),

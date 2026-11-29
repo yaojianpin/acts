@@ -459,6 +459,20 @@ pub async fn apply_as(
             let id = pop(&mut options, "id")?;
             value(executor.msg().get(&id).await)
         }
+        // The persisted subscription channels: what a caller registered
+        // (`msg:sub`), the filters it carries and when it was last seen —
+        // the read side of the durable subscription (`msg chans`/`msg chan`
+        // over the CLI).
+        "msg:channels" => {
+            let query = options
+                .get::<crate::query::Query>("query")
+                .unwrap_or_else(|| crate::query::Query::new().limit(100));
+            value(executor.msg().channels(&query).await)
+        }
+        "msg:channel" => {
+            let id = pop(&mut options, "id")?;
+            value(executor.msg().channel(&id).await)
+        }
         // Opening a subscription is an action like any other: the transport
         // hands the client id it received to this arm and uses the key it
         // answers with, so the checked path and the channel key cannot drift
@@ -1435,6 +1449,88 @@ mod tests {
             after_foreign_unsub,
             "the subscriber's own unsub did not reach its channel"
         );
+    }
+
+    /// The persisted subscription channels are readable through the action
+    /// table: a `msg:channels`/`msg:channel` grant lists and gets them (the
+    /// channel key, subject, declared filters), and a caller without the
+    /// grant is refused — a subscription's configuration is a read, like
+    /// every catalogue row.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn persisted_channels_are_readable_through_the_action_table() {
+        let engine = acl_engine().await;
+        let reader = principal(&user("reader", &["msg:channels", "msg:channel"]));
+        let denied = principal(&user("denied", &["msg:ls"]));
+
+        // a marked subscription registers and persists (the store write
+        // rides its own task)
+        engine
+            .subscription_channel(
+                "reader",
+                &ChannelOptions {
+                    id: ChannelOptions::subscription_id("reader", "cli-1"),
+                    ack: true,
+                    r#type: "step".to_string(),
+                    rn: "orders:eu".to_string(),
+                    ..Default::default()
+                },
+            )
+            .on_message(|_| async {});
+        let rows = engine
+            .runtime()
+            .store()
+            .collection::<crate::store::data::Channel>();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if rows.find("reader/cli-1").await.unwrap().is_some() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the channel row never landed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // the list carries the channel with its filters
+        let listed = apply_as(&engine, &reader, "msg:channels", Vars::new())
+            .await
+            .unwrap();
+        let row = listed["rows"]
+            .as_array()
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["id"] == serde_json::json!("reader/cli-1"))
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("the registered channel must be listed: {listed}"));
+        assert_eq!(row["subject"], serde_json::json!("reader"));
+        assert_eq!(row["rn"], serde_json::json!("orders:eu"));
+        assert_eq!(row["ack"], serde_json::json!(true));
+
+        // one channel by key
+        let one = apply_as(
+            &engine,
+            &reader,
+            "msg:channel",
+            Vars::new().with("id", "reader/cli-1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(one["type"], serde_json::json!("step"));
+        assert_eq!(one["rn"], serde_json::json!("orders:eu"));
+
+        // a caller without the grant is refused
+        for (action, options) in [
+            ("msg:channels", Vars::new()),
+            ("msg:channel", Vars::new().with("id", "reader/cli-1")),
+        ] {
+            let err = apply_as(&engine, &denied, action, options)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::Denied(_)), "{action}: got {err}");
+        }
     }
 
     /// The `snap:reply` answer: the replying subject must own the scope it

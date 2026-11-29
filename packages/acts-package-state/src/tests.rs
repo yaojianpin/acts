@@ -260,7 +260,10 @@ fn state_store() -> Arc<Mutex<FakeRedis>> {
 #[tokio::test(flavor = "multi_thread")]
 async fn set_then_get_reads_the_value_back() {
     let uri = start_fake_redis(state_store()).await;
-    let mut workflow = Workflow::new().with_id("state_roundtrip");
+    let mut workflow = Workflow::new()
+        .with_id("state_roundtrip")
+        // the run's output surface is the model's `exposes` contract
+        .with_expose(acts::Variant::new().name("greeting"));
     workflow.steps.push(Step::new().with_id("set").with_uses(
         "acts.app.state",
         json!({ "op": "SET", "key": "greeting", "value": { "hello": "world" }, "params": { "key": "greeting", "value": { "hello": "world" } } }).into(),

@@ -7854,6 +7854,7 @@ async fn durable_forwarder_stores_the_message_before_confirming() {
         store.clone(),
         writer.clone(),
         Arc::new(crate::event::DeliveryTargets::new()),
+        Arc::new(crate::event::Emitter::new()),
     ));
     let collected: Arc<parking_lot::Mutex<Vec<crate::Message>>> =
         Arc::new(parking_lot::Mutex::new(Vec::new()));

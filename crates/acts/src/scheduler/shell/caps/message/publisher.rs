@@ -10,7 +10,7 @@
 
 use crate::{
     Message, Result,
-    event::DeliveryTargets,
+    event::{DeliveryTargets, Emitter},
     scheduler::core::outbox::records::{DurableMessageReceipt, OutboxReceipt},
     store::{Store, writebehind::StoreWriter},
 };
@@ -38,6 +38,11 @@ pub(crate) struct DurableMessagePublisher {
     store: Arc<Store>,
     writer: StoreWriter,
     targets: Arc<DeliveryTargets>,
+    /// The emitter, for the message-delivery gate (see
+    /// [`crate::event::MsgGate`]): a delivery row is a responsibility to
+    /// hand the message over, so one is only created for a channel whose
+    /// subject may see the message.
+    emitter: Arc<Emitter>,
 }
 
 impl DurableMessagePublisher {
@@ -45,11 +50,13 @@ impl DurableMessagePublisher {
         store: Arc<Store>,
         writer: StoreWriter,
         targets: Arc<DeliveryTargets>,
+        emitter: Arc<Emitter>,
     ) -> Self {
         Self {
             store,
             writer,
             targets,
+            emitter,
         }
     }
 
@@ -67,8 +74,22 @@ impl DurableMessagePublisher {
         self.hydrate_timing(message).await?;
         let row = message.clone().into_message();
         let targets = self.targets.matching(message);
+        let gate = self.emitter.msg_gate();
         let mut delivery_ids = Vec::with_capacity(targets.len());
         for target in targets {
+            // The delivery row is the channel's responsibility to hand the
+            // message over: a channel whose subject does not own the
+            // message's resource gets no row, so the retry timer never
+            // re-sends a message a subject must not read. A channel without
+            // a subject is an engine-side channel — the online dispatch's
+            // rule admits it (and `None` — no user registry — admits every
+            // matching channel).
+            if let Some(subject) = &target.subject
+                && let Some(gate) = &gate
+                && !gate(subject, message).await
+            {
+                continue;
+            }
             let delivery = message.into_delivery(&target.chan_id, &target.pattern);
             match crate::store::writebehind::store_delivery(&self.writer, &row, &delivery).await {
                 Ok(true) => delivery_ids.push(delivery.id),
@@ -169,15 +190,24 @@ mod tests {
 
     fn publisher(
         targets: Arc<DeliveryTargets>,
+        emitter: Arc<Emitter>,
     ) -> (DurableMessagePublisher, Arc<Store>, StoreWriter) {
         let store = Arc::new(Store::new(Arc::new(MemoryStore::new())));
         let router = Arc::new(crate::utils::LaneRouter::new(1));
         let writer = StoreWriter::spawn(store.clone(), 1, 8, router);
         (
-            DurableMessagePublisher::new(store.clone(), writer.clone(), targets),
+            DurableMessagePublisher::new(store.clone(), writer.clone(), targets, emitter),
             store,
             writer,
         )
+    }
+
+    /// The same helper with an ungated emitter: the delivery paths admit
+    /// every matching channel when no registry manages users.
+    fn ungated_publisher(
+        targets: Arc<DeliveryTargets>,
+    ) -> (DurableMessagePublisher, Arc<Store>, StoreWriter) {
+        publisher(targets, Arc::new(Emitter::new()))
     }
 
     /// A delivery row is only created for a live process; the publisher's
@@ -209,7 +239,7 @@ mod tests {
     #[tokio::test]
     async fn publish_is_idempotent_and_reports_the_stored_content() {
         let targets = Arc::new(DeliveryTargets::new());
-        let (publisher, store, writer) = publisher(targets);
+        let (publisher, store, writer) = ungated_publisher(targets);
         let mut first = message("m1");
         let receipt = publisher.publish(&mut first).await.unwrap();
         let OutboxReceipt::DurableMessage(receipt) = receipt else {
@@ -243,21 +273,24 @@ mod tests {
             chan_id: "alice/c1".into(),
             pattern: "{}".into(),
             ack: true,
+            subject: None,
             matches: Arc::new(|_| true),
         });
         targets.register(DeliveryTarget {
             chan_id: "bob/c2".into(),
             pattern: "{}".into(),
             ack: true,
+            subject: None,
             matches: Arc::new(|_| true),
         });
         targets.register(DeliveryTarget {
             chan_id: "bob/nonack".into(),
             pattern: "{}".into(),
             ack: false,
+            subject: None,
             matches: Arc::new(|_| true),
         });
-        let (publisher, store, writer) = publisher(targets);
+        let (publisher, store, writer) = ungated_publisher(targets);
         live_proc(&store).await;
         let mut msg = message("m1");
         let OutboxReceipt::DurableMessage(receipt) = publisher.publish(&mut msg).await.unwrap()
@@ -297,10 +330,76 @@ mod tests {
         writer.close().await;
     }
 
+    /// A delivery row is the channel's responsibility to hand the message
+    /// over: the gate answers the subject's resource grants before the row
+    /// exists, so the retry timer never resurrects a message a subject must
+    /// not read — and an act's own owner keeps their row across a resource
+    /// boundary, exactly like the online dispatch.
+    #[tokio::test]
+    async fn the_gate_scopes_delivery_rows_to_the_subjects_resource() {
+        let targets = Arc::new(DeliveryTargets::new());
+        targets.register(DeliveryTarget {
+            chan_id: "u1/c1".into(),
+            pattern: "{}".into(),
+            ack: true,
+            subject: Some("u1".into()),
+            matches: Arc::new(|_| true),
+        });
+        // the gate a user registry installs: the subject's `rn` grants, with
+        // the act-named owner exempt (see the engine's wiring)
+        let emitter = Arc::new(Emitter::new());
+        emitter.set_msg_gate(Some(Arc::new(|subject: &str, msg: &Message| {
+            Box::pin(async move {
+                msg.owner.as_deref() == Some(subject)
+                    || msg.rn.as_deref().unwrap_or("") == "orders:eu"
+            })
+        })));
+        let (publisher, store, writer) = publisher(targets, emitter);
+        live_proc(&store).await;
+
+        let mut foreign = message("m1");
+        foreign.rn = Some("billing:eu".to_string());
+        let OutboxReceipt::DurableMessage(receipt) = publisher.publish(&mut foreign).await.unwrap()
+        else {
+            panic!("durable");
+        };
+        assert_eq!(
+            receipt.delivery_count, 0,
+            "a foreign resource creates no delivery row for the scoped subject"
+        );
+        assert!(
+            store
+                .deliveries()
+                .find(&foreign.into_delivery("u1/c1", "{}").id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the withheld delivery must not exist"
+        );
+
+        let mut owned = message("m2");
+        owned.rn = Some("orders:eu".to_string());
+        let OutboxReceipt::DurableMessage(receipt) = publisher.publish(&mut owned).await.unwrap()
+        else {
+            panic!("durable");
+        };
+        assert_eq!(receipt.delivery_count, 1);
+        assert!(
+            store
+                .deliveries()
+                .find(&owned.into_delivery("u1/c1", "{}").id)
+                .await
+                .unwrap()
+                .is_some(),
+            "an owned resource's delivery row exists"
+        );
+        writer.close().await;
+    }
+
     #[tokio::test]
     async fn publish_rejects_same_id_different_content() {
         let targets = Arc::new(DeliveryTargets::new());
-        let (publisher, _store, writer) = publisher(targets);
+        let (publisher, _store, writer) = ungated_publisher(targets);
         let mut first = message("m1");
         publisher.publish(&mut first).await.unwrap();
         let mut different = message("m1");
@@ -342,6 +441,7 @@ mod tests {
             store.clone(),
             writer.clone(),
             Arc::new(DeliveryTargets::new()),
+            Arc::new(crate::event::Emitter::new()),
         );
         let mut msg = message("m1");
         publisher.publish(&mut msg).await.unwrap();
@@ -356,9 +456,10 @@ mod tests {
             chan_id: "alice/c1".into(),
             pattern: "{}".into(),
             ack: true,
+            subject: None,
             matches: Arc::new(|_| true),
         });
-        let (publisher, store, writer) = publisher(targets);
+        let (publisher, store, writer) = ungated_publisher(targets);
         live_proc(&store).await;
         let publisher = Arc::new(publisher);
         let mut tasks = Vec::new();

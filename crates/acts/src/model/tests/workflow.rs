@@ -504,11 +504,35 @@ fn model_workflow_with_env_updates_existing() {
 fn model_workflow_rn_accepts_colon_segments() {
     let m = Workflow::new().with_id("m1").with_rn("orders:eu");
     assert!(m.valid().is_ok());
+    let m = Workflow::new()
+        .with_id("m1")
+        .with_rn("app:billing:invoices");
+    assert!(m.valid().is_ok());
+    let m = Workflow::new().with_id("m1").with_rn("m-1_2");
+    assert!(m.valid().is_ok(), "letters, digits, '_' and '-' are tokens");
 }
 
 #[test]
 fn model_workflow_rn_rejects_malformed_names() {
-    for rn in ["a b", "a*", "a?", "a[b]", "a{b}", "a::b", ":a", "a:"] {
+    for rn in [
+        "a b",
+        "a*",
+        "a?",
+        "a[b]",
+        "a{b}",
+        "a::b",
+        ":a",
+        "a:",
+        // the token contract: a segment is letters, digits, `_` and `-` —
+        // a dot (the legacy `acts.test2` shape) and the rest of the
+        // punctuation are subject-separator material, never an rn
+        "acts.test2",
+        "a.b",
+        "a/b",
+        "a+b",
+        " orders:eu",
+        "orders:eu ",
+    ] {
         let m = Workflow::new().with_id("m1").with_rn(rn);
         let err = m.valid().unwrap_err();
         assert!(err.to_string().contains("invalid rn"), "{rn}: {err}");

@@ -800,6 +800,7 @@ impl Runtime {
                 runtime.store(),
                 runtime.writer().clone(),
                 runtime.delivery_targets.clone(),
+                emitter.clone(),
             ),
         );
         host.attach_outbox_transport(Arc::new(

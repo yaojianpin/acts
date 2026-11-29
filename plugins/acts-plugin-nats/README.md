@@ -33,16 +33,6 @@ url = "nats://127.0.0.1:4222"          # optional, default nats://127.0.0.1:4222
 subject = "acts"                        # optional subject prefix, default "acts"
 max_in_flight = 256                     # actions running at once (default 256)
                                         # 0 selects the default
-
-# one entry per remote event subscriber — the filter fields mirror the gRPC
-# `OnMessage` `MessageOptions`
-[[nats.channels]]
-id = "ops"                              # engine delivery/ack key (default: subject)
-subject = "acts.evt.ops"                # events subject (default: <prefix>.evt.<id>)
-type = "*"                              # globs: message type, state, uses
-state = "*"
-uses = "*"
-# options = { tag = "deploy" }          # custom option glob filters
 ```
 
 `max_in_flight` bounds the actions running at once. Every message on the actions
@@ -63,8 +53,8 @@ the engine itself is never entered for it.
 The default subject prefix is `acts`:
 
 - actions are received on `acts.cmd`
-- a configured channel publishes its engine events on its own subject
-  (default `acts.evt.<id>`)
+- every workflow message is published on its resource-mapped event subject
+  (see Events)
 
 ## Actions — request/reply
 
@@ -118,26 +108,93 @@ Snapshot deletion uses `snap:remove` with `{ name, scope }`.
 
 ## Events
 
-Each configured channel subscribes to engine messages matching its filters
-and forwards every one to its NATS subject with the envelope
+Every workflow message is published to a subject mapped from the message
+itself — no per-subscriber configuration. The subject is
+`<prefix>.evt.<rn>.<type>.<state>`: the resource name is the `rn` contract
+(colon-separated segments, `orders:eu`), read as NATS tokens
+(`orders.eu`); the level (`step`, `workflow`, `branch`, `notice`,
+`assignment`) and the state (`created`, `completed`, `error`, …) are the
+last two tokens. A model without an `rn` publishes under `_`.
+
+```text
+acts.evt.orders.eu.step.created        a step's created message of orders:eu
+acts.evt.orders.eu.workflow.completed  the run's completion
+acts.evt._.step.none                   an intermediate state of an rn-less model
+```
+
+A consumer layers its subscription on the broker with NATS wildcards —
+no server-side configuration:
+
+```rust,ignore
+client.subscribe("acts.evt.orders.>").await?;        // one resource subtree
+client.subscribe("acts.evt.*.step.*").await?;        // a level, everywhere
+client.subscribe("acts.evt.*.*.completed").await?;   // a state, everywhere
+client.subscribe("acts.evt.>").await?;               // everything
+```
+
+The envelope is
 
 ```json
 {
-  "name": "<message type>",
-  "seq": "<message/delivery id>",
-  "data": { "...full message payload, e.g. type/state/pid/tid/uses..." }
+  "name": "<message name>",
+  "seq": "<message id>",
+  "data": { "...full message payload, e.g. type/state/pid/tid/rn/uses..." }
 }
 ```
 
-Ack semantics equal the gRPC flow: the engine stores each delivery for the
-channel and its retry timer re-sends deliveries that were not acked. A remote
-that handled a message acks it with the standard `msg:ack` action:
+Publishing is fire-and-forget: NATS core is at-most-once, and no delivery
+rows are created (the envelope carries no `ack`). A deployment that needs
+persistence or redelivery builds a JetStream source on the event subjects.
+
+### Registered subscriptions (`msg:sub` / `msg:unsub`)
+
+A remote can also register a **caller's own subscription** over the command
+subject — the credential-carrying, resource-gated counterpart of a gRPC
+`OnMessage` stream. The request carries the same filter fields and names
+the subject its deliveries publish to:
 
 ```json
-{ "name": "msg:ack", "seq": "ack-1", "data": { "id": "<seq of the event>" } }
+{
+  "name": "msg:sub",
+  "seq": "sub-1",
+  "data": {
+    "client_id": "cli-1",
+    "subject": "consumer.sub.evt",
+    "rn": "orders:eu",
+    "type": "*", "state": "*", "uses": "*"
+  }
+}
 ```
 
-Sending the ack stops redelivery of that event.
+The reply answers the channel key (`"<principal>/<client_id>"`). From then
+on every matching workflow message publishes to `consumer.sub.evt` as
+
+```json
+{ "name": "<message name>", "ack": "<delivery id>", "data": { "...message..." } }
+```
+
+- the deliveries answer **the caller's own resource (`rn`) grants per
+  message** — the same gate a gRPC subscription sits behind; a revoke
+  (disable, delete, narrowed grants) stops them within the header TTL;
+- the subscription is ack-backed: the engine stores deliveries and its
+  retry timer re-sends unacked ones; the remote settles each with
+  `msg:ack {id: <ack>}`;
+- it persists across restarts and client absence (`msg:unsub` is the only
+  way to drop it; rows unresumed for 30 days are swept);
+- the subscription counts against the shared subscription quota
+  (`[ingress] subscriptions`), and a re-registration of the same client id
+  replaces its filters and delivery subject.
+
+`msg:unsub` takes the `client_id` alone:
+
+```json
+{ "name": "msg:unsub", "seq": "unsub-1", "data": { "client_id": "cli-1" } }
+```
+
+An invalid or expired token is refused `unauthenticated` like every other
+command; `msg:sub` also requires the caller to hold the `msg:sub` grant
+(`@read`), and the subject field must be a publish target — dot-separated
+tokens of letters, digits, `_` and `-`, no wildcards.
 
 ## Tests
 

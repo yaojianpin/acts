@@ -86,6 +86,12 @@ pub struct Message {
     #[serde(default)]
     pub ref_msg_id: Option<String>,
 
+    /// The run model's resource name (`rn`) — the subscription gate's fact
+    /// (see [`crate::Message::rn`]). Additive: rows an earlier schema wrote
+    /// read back as `None`.
+    #[serde(default)]
+    pub rn: Option<String>,
+
     pub v: i32,
 }
 

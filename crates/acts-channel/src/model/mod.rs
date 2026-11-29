@@ -8,8 +8,8 @@ use serde_json::Value;
 
 pub type ActValue = Value;
 pub use info::{
-    EventInfo, GraphNode, GraphVar, MessageInfo, ModelInfo, PackageInfo, PageData, ProcInfo,
-    ProcessGraph, TaskInfo,
+    ChannelInfo, EventInfo, GraphNode, GraphVar, MessageInfo, ModelInfo, PackageInfo, PageData,
+    ProcInfo, ProcessGraph, TaskInfo,
 };
 pub use message::Message;
 pub use package::Package;

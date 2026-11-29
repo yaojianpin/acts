@@ -38,6 +38,7 @@ fn sample_options() -> MessageOptions {
             ("tier".to_owned(), "gold".to_owned()),
         ]),
         uses: "uses-1".to_owned(),
+        rn: "orders:*".to_owned(),
     }
 }
 

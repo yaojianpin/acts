@@ -8,13 +8,35 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 
-/// channel match filters: (type, state, uses, options) globs
+/// channel match filters: (type, state, uses, rn, options) globs
 type GlobSet = (
+    globset::GlobMatcher,
     globset::GlobMatcher,
     globset::GlobMatcher,
     globset::GlobMatcher,
     Vec<(String, globset::GlobMatcher)>,
 );
+
+/// Compile one channel's declared filters. Shared by the live channel
+/// ([`Channel::channel`]) and the persisted-subscription loader, which
+/// rebuilds the same match a reconnecting client would register.
+pub(crate) fn glob_set(r#type: &str, state: &str, uses: &str, rn: &str, options: &Vars) -> GlobSet {
+    let opt_globs: Vec<(String, globset::GlobMatcher)> = options
+        .iter()
+        .filter_map(|(k, v)| {
+            v.as_str()
+                .and_then(|pattern| globset::Glob::new(pattern).ok())
+                .map(|g| (k.clone(), g.compile_matcher()))
+        })
+        .collect();
+    (
+        compile_glob(r#type, "type"),
+        compile_glob(state, "state"),
+        compile_glob(uses, "uses"),
+        compile_glob(rn, "rn"),
+        opt_globs,
+    )
+}
 
 #[derive(Debug, Clone)]
 pub struct ChannelOptions {
@@ -39,6 +61,12 @@ pub struct ChannelOptions {
     /// use the glob pattern to match the message uses
     pub uses: String,
 
+    /// use the glob pattern to match the message's resource name (`rn`) —
+    /// the layered subscription a client narrows to within its own grants:
+    /// the delivery gate answers the subject's policy first, this filter
+    /// then narrows what it keeps (see `doc/design/message-rn-scope.md`)
+    pub rn: String,
+
     /// use the custom glob pattern
     pub options: Vars,
 }
@@ -51,6 +79,7 @@ impl Default for ChannelOptions {
             r#type: "*".to_string(),
             state: "*".to_string(),
             uses: "*".to_string(),
+            rn: "*".to_string(),
             options: Vars::new(),
         }
     }
@@ -74,7 +103,8 @@ impl ChannelOptions {
             .with("ack", self.ack)
             .with("type", self.r#type.clone())
             .with("state", self.state.clone())
-            .with("uses", self.uses.clone());
+            .with("uses", self.uses.clone())
+            .with("rn", self.rn.clone());
 
         for (key, value) in self.options.iter() {
             options.set(key, value);
@@ -91,6 +121,13 @@ pub struct Channel {
     chan_id: String,
     pattern: String,
     glob: GlobSet,
+    /// The declared filters the channel was built with — the persisted
+    /// subscription row's content (the compiled `glob` is its match).
+    options: ChannelOptions,
+    /// The subscribing principal's subject, set by the transport that
+    /// authenticated it ([`Self::subscription`]). `None` — an engine-side
+    /// channel — stays outside the message-delivery gate.
+    subject: Option<String>,
 }
 
 impl Channel {
@@ -103,25 +140,32 @@ impl Channel {
     #[allow(clippy::self_named_constructors)]
     pub fn channel(rt: &Arc<Runtime>, options: &ChannelOptions) -> Self {
         debug!("channel created");
-        let pat_type = compile_glob(&options.r#type, "type");
-        let pat_state = compile_glob(&options.state, "state");
-        let pat_uses = compile_glob(&options.uses, "uses");
-        let opt_globs: Vec<(String, globset::GlobMatcher)> = options
-            .options
-            .iter()
-            .filter_map(|(k, v)| {
-                v.as_str()
-                    .and_then(|pattern| globset::Glob::new(pattern).ok())
-                    .map(|g| (k.clone(), g.compile_matcher()))
-            })
-            .collect();
         Self {
             runtime: rt.clone(),
             ack: options.ack,
             chan_id: options.id.clone(),
             pattern: options.pattern(),
-            glob: (pat_type, pat_state, pat_uses, opt_globs),
+            glob: glob_set(
+                &options.r#type,
+                &options.state,
+                &options.uses,
+                &options.rn,
+                &options.options,
+            ),
+            options: options.clone(),
+            subject: None,
         }
+    }
+
+    /// The channel of one caller's subscription: the transport builds it from
+    /// the principal it authenticated, so the delivery gate can answer the
+    /// subject's resource grants per message. Engine-side channels
+    /// ([`Self::channel`], [`Self::new`]) carry no subject — they are the
+    /// engine's own reads, not a caller's, and stay ungated.
+    pub fn subscription(rt: &Arc<Runtime>, subject: &str, options: &ChannelOptions) -> Self {
+        let mut channel = Self::channel(rt, options);
+        channel.subject = Some(subject.to_string());
+        channel
     }
 
     ///  Receive act message
@@ -160,6 +204,7 @@ impl Channel {
         let ack = self.ack;
         let chan_id = self.chan_id.clone();
         let pattern = self.pattern.clone();
+        let subject = self.subject.clone();
         let handle: ActWorkflowMessageHandle =
             Arc::new(move |e| -> Pin<Box<dyn Future<Output = ()> + Send>> { Box::pin(f(e)) });
         let chan = chan_id.clone();
@@ -170,8 +215,17 @@ impl Channel {
             let handle = handle.clone();
             let chan_id = chan_id.clone();
             let pattern = pattern.clone();
+            let subject = subject.clone();
             async move {
-                deliver(&glob, &runtime, ack, &chan_id, &pattern, &handle, e).await;
+                let ctx = DeliveryContext {
+                    glob: &glob,
+                    runtime: &runtime,
+                    ack,
+                    chan_id: &chan_id,
+                    pattern: &pattern,
+                    subject: subject.as_deref(),
+                };
+                deliver(&ctx, &handle, e).await;
             }
         });
         // The outbox publisher creates this channel's delivery row before the
@@ -183,10 +237,50 @@ impl Channel {
             chan_id: self.chan_id.clone(),
             pattern: self.pattern.clone(),
             ack: self.ack,
+            subject: self.subject.clone(),
             matches: Arc::new(move |msg: &Message| {
                 is_match(&target_glob, &Event::from_inner(msg.clone()))
             }),
         });
+        // A caller's subscription outlives the stream that opened it: its
+        // store row is the absence record (a restart or a client away from
+        // the keyboard keeps its delivery coverage, and the same channel key
+        // re-registering hands the backlog over). The target registered
+        // above IS that coverage — the registry does not care whether a
+        // handler is attached. An engine-side channel is not persisted.
+        if let Some(subject) = &self.subject {
+            // The store write rides its own task: registration must not wait
+            // on a disk round trip, and a store failure costs only the
+            // restart-coverage (the in-memory registry already covers this
+            // process) — logged, not fatal.
+            let runtime = self.runtime.clone();
+            let o = &self.options;
+            let now = utils::time::time_millis();
+            let row = crate::store::data::Channel {
+                id: self.chan_id.clone(),
+                subject: subject.clone(),
+                r#type: o.r#type.clone(),
+                state: o.state.clone(),
+                uses: o.uses.clone(),
+                rn: o.rn.clone(),
+                options: o.options.to_string(),
+                ack: self.ack,
+                create_time: now,
+                update_time: now,
+                timestamp: now,
+                v: <crate::store::data::Channel as crate::store::DbCollectionIden>::version(),
+            };
+            tokio::spawn(async move {
+                let store = runtime.store();
+                if let Err(err) = store
+                    .collection::<crate::store::data::Channel>()
+                    .upsert(&row)
+                    .await
+                {
+                    tracing::warn!(error = %err, "subscription persistence failed");
+                }
+            });
+        }
     }
 
     pub fn on_start<F, Fut>(self: &Arc<Self>, f: F)
@@ -199,6 +293,7 @@ impl Channel {
         let ack = self.ack;
         let chan_id = self.chan_id.clone();
         let pattern = self.pattern.clone();
+        let subject = self.subject.clone();
         let handle: ActWorkflowMessageHandle =
             Arc::new(move |e| -> Pin<Box<dyn Future<Output = ()> + Send>> { Box::pin(f(e)) });
         self.runtime.emitter().on_start(&self.chan_id, move |e| {
@@ -207,8 +302,17 @@ impl Channel {
             let handle = handle.clone();
             let chan_id = chan_id.clone();
             let pattern = pattern.clone();
+            let subject = subject.clone();
             async move {
-                deliver(&glob, &runtime, ack, &chan_id, &pattern, &handle, e).await;
+                let ctx = DeliveryContext {
+                    glob: &glob,
+                    runtime: &runtime,
+                    ack,
+                    chan_id: &chan_id,
+                    pattern: &pattern,
+                    subject: subject.as_deref(),
+                };
+                deliver(&ctx, &handle, e).await;
             }
         });
     }
@@ -223,6 +327,7 @@ impl Channel {
         let ack = self.ack;
         let chan_id = self.chan_id.clone();
         let pattern = self.pattern.clone();
+        let subject = self.subject.clone();
         let handle: ActWorkflowMessageHandle =
             Arc::new(move |e| -> Pin<Box<dyn Future<Output = ()> + Send>> { Box::pin(f(e)) });
         let chan = chan_id.clone();
@@ -233,8 +338,17 @@ impl Channel {
             let handle = handle.clone();
             let chan_id = chan_id.clone();
             let pattern = pattern.clone();
+            let subject = subject.clone();
             async move {
-                deliver(&glob, &runtime, ack, &chan_id, &pattern, &handle, e).await;
+                let ctx = DeliveryContext {
+                    glob: &glob,
+                    runtime: &runtime,
+                    ack,
+                    chan_id: &chan_id,
+                    pattern: &pattern,
+                    subject: subject.as_deref(),
+                };
+                deliver(&ctx, &handle, e).await;
             }
         });
     }
@@ -249,6 +363,7 @@ impl Channel {
         let ack = self.ack;
         let chan_id = self.chan_id.clone();
         let pattern = self.pattern.clone();
+        let subject = self.subject.clone();
         let handle: ActWorkflowMessageHandle =
             Arc::new(move |e| -> Pin<Box<dyn Future<Output = ()> + Send>> { Box::pin(f(e)) });
         self.runtime.emitter().on_error(&self.chan_id, move |e| {
@@ -257,8 +372,17 @@ impl Channel {
             let handle = handle.clone();
             let chan_id = chan_id.clone();
             let pattern = pattern.clone();
+            let subject = subject.clone();
             async move {
-                deliver(&glob, &runtime, ack, &chan_id, &pattern, &handle, e).await;
+                let ctx = DeliveryContext {
+                    glob: &glob,
+                    runtime: &runtime,
+                    ack,
+                    chan_id: &chan_id,
+                    pattern: &pattern,
+                    subject: subject.as_deref(),
+                };
+                deliver(&ctx, &handle, e).await;
             }
         });
     }
@@ -268,33 +392,59 @@ impl Channel {
     /// Transport layers (SSE, gRPC, ...) must call this when a client
     /// disconnects, otherwise dead handlers accumulate in the emitter map:
     /// every future message pays glob matching plus ack-delivery store
-    /// writes for channels nobody listens on anymore.
+    /// writes for channels nobody listens on anymore. A caller's
+    /// subscription keeps its delivery target after the handler is gone —
+    /// that is the absent subscriber's coverage, and only `msg:unsub` ends
+    /// it; an engine-side channel has no such coverage and is removed whole.
     pub fn close(&self) {
         self.runtime.emitter().remove(&self.chan_id);
-        self.runtime.delivery_targets().unregister(&self.chan_id);
+        if self.subject.is_none() {
+            self.runtime.delivery_targets().unregister(&self.chan_id);
+        }
     }
+}
+
+/// The delivery seam one channel registered: the compiled filters, the
+/// runtime facilities, the channel identity and its ack contract — the
+/// arguments `deliver` reads on every event, bundled so the registration
+/// closures capture one value.
+struct DeliveryContext<'a> {
+    glob: &'a GlobSet,
+    runtime: &'a Arc<Runtime>,
+    ack: bool,
+    chan_id: &'a str,
+    pattern: &'a str,
+    /// The subscribing principal's subject (`None` — an engine-side
+    /// channel): the message-delivery gate answers it per message.
+    subject: Option<&'a str>,
 }
 
 /// Deliver a message event to a channel handler. When the channel requires
 /// acks and the event is a fresh emission (not a redelivery), it is first
 /// stored as a delivery row of this channel — the handler event is then
-/// tagged with the new delivery id so the client can ack this exact delivery.
-/// Redeliveries already carry their delivery id and pass through untouched.
-/// If a required store fails the message is not delivered.
-async fn deliver(
-    glob: &GlobSet,
-    runtime: &Arc<Runtime>,
-    ack: bool,
-    chan_id: &str,
-    pattern: &str,
-    f: &ActWorkflowMessageHandle,
-    e: Event<Message>,
-) {
-    if !is_match(glob, &e) {
+/// tagged with the new delivery id so the client can ack this exact
+/// delivery. Redeliveries already carry their delivery id and pass through
+/// untouched. If a required store fails the message is not delivered.
+async fn deliver(ctx: &DeliveryContext<'_>, f: &ActWorkflowMessageHandle, e: Event<Message>) {
+    if !is_match(ctx.glob, &e) {
+        return;
+    }
+    // The subscribing subject's resource grants decide before any delivery
+    // is stored or handed over: a channel whose subject does not own the
+    // message's resource never sees it, in the online dispatch and on a
+    // redelivery alike. A row is then only created for a channel that may
+    // see the message, so no retry ever re-sends one a subject must not
+    // read. `None` — an engine-side channel, no user registry — delivers to
+    // every matching channel.
+    if let Some(subject) = ctx.subject
+        && let Some(gate) = ctx.runtime.emitter().msg_gate()
+        && !gate(subject, e.inner()).await
+    {
+        debug!(chan = %ctx.chan_id, "message withheld by the resource gate");
         return;
     }
 
-    match store_if(runtime, ack, chan_id, pattern, &e).await {
+    match store_if(ctx.runtime, ctx.ack, ctx.chan_id, ctx.pattern, &e).await {
         Ok(Some(delivery_id)) => {
             let mut msg = e.inner().clone();
             msg.delivery_id = Some(delivery_id.clone());
@@ -306,14 +456,16 @@ async fn deliver(
             // never successfully handed over (no handler / crash
             // mid-dispatch) and still needs a (re-)dispatch; `Delivered` ones
             // only wait for an ack or the task close.
-            if let Err(err) = runtime.store().mark_delivered(&delivery_id).await {
+            if let Err(err) = ctx.runtime.store().mark_delivered(&delivery_id).await {
                 error!(error = %err, delivery_id = %delivery_id, "mark delivery succeeded failed");
             }
         }
         Ok(None) => {
             f(e).await;
         }
-        Err(err) => error!(error = %err, chan = %chan_id, "delivery store failed, message dropped"),
+        Err(err) => {
+            error!(error = %err, chan = %ctx.chan_id, "delivery store failed, message dropped")
+        }
     }
 }
 
@@ -363,11 +515,15 @@ async fn store_if(
     }
 }
 
-fn is_match(glob: &GlobSet, e: &Event<Message>) -> bool {
-    let (pat_type, pat_state, pat_uses, pat_options) = glob;
+pub(crate) fn is_match(glob: &GlobSet, e: &Event<Message>) -> bool {
+    let (pat_type, pat_state, pat_uses, pat_rn, pat_options) = glob;
     if !pat_type.is_match(&e.r#type)
         || !pat_state.is_match(e.state.as_ref())
         || !pat_uses.is_match(e.uses.as_deref().unwrap_or_default())
+        // A message an earlier kernel emitted carries no `rn`: the declared
+        // filter reads it as the empty string, so only a `*` (or `""`)
+        // pattern keeps it.
+        || !pat_rn.is_match(e.inner().rn.as_deref().unwrap_or_default())
     {
         return false;
     }
@@ -399,7 +555,9 @@ fn compile_glob(pattern: &str, field: &str) -> globset::GlobMatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     #[test]
     fn invalid_glob_falls_back_to_match_all() {
@@ -408,11 +566,299 @@ mod tests {
         assert!(matcher.is_match(""));
     }
 
+    /// A user registry that knows two subjects and nothing else — enough for
+    /// the engine to install the message-delivery gate (`manages_users`),
+    /// whose `principal_of` answers `u1`'s `orders:*` resource policy and an
+    /// unrestricted principal for `admin`. Any other name is unknown: its
+    /// live streams stopped with its grants.
+    #[derive(Debug)]
+    struct RnGateAcl;
+
+    fn rn_policy(name: &str, patterns: &[&str]) -> crate::Principal {
+        crate::Principal::from_policy(&crate::UserPolicy {
+            name: name.to_string(),
+            enabled: true,
+            allow: vec!["@read".to_string()],
+            deny: Vec::new(),
+            patterns: patterns.iter().map(|p| (*p).to_string()).collect(),
+            snapshot: HashMap::new(),
+            context: Default::default(),
+        })
+        .unwrap()
+    }
+
+    #[async_trait::async_trait]
+    impl crate::AccessControl for RnGateAcl {
+        async fn load(&self, _store: Arc<crate::Store>) -> crate::Result<()> {
+            Ok(())
+        }
+
+        fn enabled(&self) -> bool {
+            true
+        }
+
+        fn manages_users(&self) -> bool {
+            true
+        }
+
+        async fn principal_of(&self, subject: &str) -> Option<crate::Principal> {
+            match subject {
+                "u1" => Some(rn_policy("u1", &["orders:*"])),
+                "admin" => Some(rn_policy("admin", &["*"])),
+                _ => None,
+            }
+        }
+
+        fn authenticate(
+            &self,
+            _token: Option<&str>,
+        ) -> std::result::Result<crate::Principal, crate::AclError> {
+            Err(crate::AclError::Unauthenticated(
+                "the test registry holds no sessions".to_string(),
+            ))
+        }
+
+        async fn login(
+            &self,
+            _user: &str,
+            _password: &str,
+        ) -> std::result::Result<crate::LoginTokens, crate::AclError> {
+            Err(crate::AclError::Denied(
+                "no logins in the test registry".to_string(),
+            ))
+        }
+
+        async fn refresh(
+            &self,
+            _refresh_token: &str,
+        ) -> std::result::Result<crate::LoginTokens, crate::AclError> {
+            Err(crate::AclError::Unauthenticated(
+                "no logins in the test registry".to_string(),
+            ))
+        }
+
+        async fn logout(&self, _token: &str) -> crate::Result<bool> {
+            Ok(false)
+        }
+
+        async fn set_user(&self, _spec: &crate::UserSpec) -> crate::Result<()> {
+            Ok(())
+        }
+
+        async fn del_user(&self, _name: &str) -> crate::Result<()> {
+            Ok(())
+        }
+
+        async fn user_names(&self) -> Vec<String> {
+            vec!["u1".to_string(), "admin".to_string()]
+        }
+
+        async fn get_user(&self, _name: &str) -> Option<serde_json::Value> {
+            None
+        }
+    }
+
+    /// A subscription channel fed straight from the emitter: the answers are
+    /// the gate matrix — delivered when the subject holds the resource (or
+    /// the act names it), withheld otherwise, and engine-side channels are
+    /// outside the gate altogether.
+    async fn subscription_sees(subject: Option<&str>, message: &Message) -> bool {
+        let engine = crate::Engine::builder()
+            .set_acl(Arc::new(RnGateAcl))
+            .start()
+            .await
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<Message>();
+        let chan = match subject {
+            Some(subject) => engine.subscription_channel(subject, &ChannelOptions::default()),
+            None => engine.channel(),
+        };
+        chan.on_message(move |e| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(e.inner().clone());
+            }
+        });
+        engine.runtime().emitter().emit_message(message);
+
+        let seen = rx
+            .recv_timeout(Duration::from_millis(1_000))
+            .map(|_| true)
+            .unwrap_or(false);
+        engine.close().await;
+        seen
+    }
+
+    /// The subject's resource grants decide what its subscription carries:
+    /// an owned `rn` delivers, a foreign one and an `rn`-less model do not —
+    /// whatever the channel's declared filters say (`*` matches, the policy
+    /// does not).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_resource_gate_scopes_a_subscription_to_its_subject() {
+        let message = |rn: &str| Message {
+            id: "m1".to_string(),
+            pid: "p1".to_string(),
+            tid: "t1".to_string(),
+            mid: "m".to_string(),
+            rn: (!rn.is_empty()).then(|| rn.to_string()),
+            ..Default::default()
+        };
+
+        assert!(
+            subscription_sees(Some("u1"), &message("orders:eu")).await,
+            "an owned resource delivers"
+        );
+        assert!(
+            !subscription_sees(Some("u1"), &message("billing:eu")).await,
+            "a foreign resource is withheld"
+        );
+        assert!(
+            !subscription_sees(Some("u1"), &message("")).await,
+            "an rn-less model is withheld from a scoped subject"
+        );
+    }
+
+    /// The act names its people: an owner or active assignee sees their act's
+    /// messages across a resource boundary — the same authority `ui:fetch`
+    /// grants — or an assignment could never reach the one who must decide
+    /// it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_act_reaches_its_owner_across_a_resource_boundary() {
+        let mut act = Message {
+            id: "m1".to_string(),
+            pid: "p1".to_string(),
+            tid: "t1".to_string(),
+            mid: "m".to_string(),
+            rn: Some("billing:eu".to_string()),
+            ..Default::default()
+        };
+        act.owner = Some("u1".to_string());
+        assert!(
+            subscription_sees(Some("u1"), &act).await,
+            "the act's owner is delivered its message"
+        );
+
+        let mut delegated = act.clone();
+        delegated.owner = Some("boss".to_string());
+        delegated.assignee = Some("u1".to_string());
+        assert!(
+            subscription_sees(Some("u1"), &delegated).await,
+            "the act's active assignee is delivered the message"
+        );
+    }
+
+    /// A subject the registry no longer knows owns nothing: the live stream
+    /// it opened stops with its grants.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unknown_subjects_stream_is_withheld() {
+        let message = Message {
+            id: "m1".to_string(),
+            pid: "p1".to_string(),
+            tid: "t1".to_string(),
+            rn: Some("orders:eu".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            !subscription_sees(Some("gone"), &message).await,
+            "an unknown subject is withheld even for an owned-looking rn"
+        );
+    }
+
+    /// An engine-side channel is not a caller's read: the gate decides only
+    /// subscriptions, so the engine's own subscriptions (packages, plugins,
+    /// embedders) keep seeing the stream — and an unrestricted subject does
+    /// too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn engine_side_channels_stay_outside_the_gate() {
+        let message = Message {
+            id: "m1".to_string(),
+            pid: "p1".to_string(),
+            tid: "t1".to_string(),
+            rn: Some("billing:eu".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            subscription_sees(None, &message).await,
+            "an unmarked channel is an engine-side read"
+        );
+        assert!(
+            subscription_sees(Some("admin"), &message).await,
+            "an unrestricted subject sees every resource"
+        );
+    }
+
+    /// A caller's subscription survives the process: the row written at
+    /// registration is what a restarted engine loads back into the delivery
+    /// registry — the absent subscriber keeps its coverage, with the subject
+    /// the delivery gate answers it by.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_subscription_is_persisted_and_restored_on_restart() {
+        let kv: Arc<dyn crate::store::KvStore> = Arc::new(crate::store::MemoryStore::new());
+        let engine = crate::Engine::builder()
+            .set_store(kv.clone())
+            .start()
+            .await
+            .unwrap();
+        let chan_id = ChannelOptions::subscription_id("u1", "c1");
+        engine
+            .subscription_channel(
+                "u1",
+                &ChannelOptions {
+                    id: chan_id.clone(),
+                    ack: true,
+                    ..Default::default()
+                },
+            )
+            .on_message(|_| async {});
+        // the store write rides its own task: wait until the row exists
+        let rows = engine
+            .runtime()
+            .store()
+            .collection::<crate::store::data::Channel>();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if rows.find(&chan_id).await.unwrap().is_some() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the subscription row never landed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        engine.close().await;
+
+        // the restarted engine restores the subscription as an absent
+        // subscriber: the durable publisher covers it, naming the subject
+        // whose grants the delivery gate answers per message
+        let reloaded = crate::Engine::builder()
+            .set_store(kv)
+            .start()
+            .await
+            .unwrap();
+        let matched = reloaded
+            .runtime()
+            .delivery_targets()
+            .matching(&crate::Message::default());
+        assert!(
+            matched
+                .iter()
+                .any(|t| t.chan_id == chan_id && t.subject.as_deref() == Some("u1")),
+            "the restored subscription must cover its channel: {:?}",
+            matched
+                .iter()
+                .map(|t| (t.chan_id.clone(), t.subject.clone()))
+                .collect::<Vec<_>>()
+        );
+        reloaded.close().await;
+    }
+
     fn glob_all() -> GlobSet {
         (
             compile_glob("*", "type"),
             compile_glob("*", "state"),
             compile_glob("*", "uses"),
+            compile_glob("*", "rn"),
             Vec::new(),
         )
     }
@@ -456,16 +902,15 @@ mod tests {
             pid: "p1".to_string(),
             ..Default::default()
         };
-        deliver(
-            &glob_all(),
-            &runtime,
-            true,
-            "chan",
-            "{}",
-            &handle,
-            Event::from_inner(msg),
-        )
-        .await;
+        let ctx = DeliveryContext {
+            glob: &glob_all(),
+            runtime: &runtime,
+            ack: true,
+            chan_id: "chan",
+            pattern: "{}",
+            subject: None,
+        };
+        deliver(&ctx, &handle, Event::from_inner(msg)).await;
         assert!(
             !called.load(Ordering::SeqCst),
             "an unstored delivery must not reach the handler"
@@ -482,6 +927,7 @@ mod tests {
             compile_glob("*", "type"),
             compile_glob("completed", "state"),
             compile_glob("*", "uses"),
+            compile_glob("*", "rn"),
             Vec::new(),
         );
         assert!(!is_match(&by_state, &event));
@@ -490,9 +936,55 @@ mod tests {
             compile_glob("*", "type"),
             compile_glob("*", "state"),
             compile_glob("pkg.act", "uses"),
+            compile_glob("*", "rn"),
             Vec::new(),
         );
         assert!(!is_match(&by_uses, &event));
+    }
+
+    /// The declared `rn` filter narrows the subscription by the message's
+    /// resource: an owned-but-undeclared resource drops, a matching one
+    /// keeps — and a message without an `rn` (an old record) only passes a
+    /// catch-all pattern.
+    #[test]
+    fn is_match_rejects_and_keeps_by_the_declared_rn() {
+        let owned = Event::from_inner(Message {
+            rn: Some("orders:eu".to_string()),
+            ..Default::default()
+        });
+        let rnless = Event::from_inner(Message::default());
+
+        let any_rn = (
+            compile_glob("*", "type"),
+            compile_glob("*", "state"),
+            compile_glob("*", "uses"),
+            compile_glob("*", "rn"),
+            Vec::new(),
+        );
+        assert!(is_match(&any_rn, &owned));
+        assert!(is_match(&any_rn, &rnless), "a catch-all keeps rn-less rows");
+
+        let declared = (
+            compile_glob("*", "type"),
+            compile_glob("*", "state"),
+            compile_glob("*", "uses"),
+            compile_glob("orders:*", "rn"),
+            Vec::new(),
+        );
+        assert!(is_match(&declared, &owned));
+        assert!(
+            !is_match(&declared, &rnless),
+            "a declared rn filter drops rn-less messages"
+        );
+
+        let foreign = (
+            compile_glob("*", "type"),
+            compile_glob("*", "state"),
+            compile_glob("*", "uses"),
+            compile_glob("billing:*", "rn"),
+            Vec::new(),
+        );
+        assert!(!is_match(&foreign, &owned));
     }
 
     /// The assignment projection in `inputs.options` is what the existing
@@ -512,6 +1004,7 @@ mod tests {
             compile_glob("*", "type"),
             compile_glob("*", "state"),
             compile_glob("*", "uses"),
+            compile_glob("*", "rn"),
             vec![("owner".to_string(), compile_glob("alice", "owner"))],
         );
         assert!(is_match(&owner, &event));
@@ -520,6 +1013,7 @@ mod tests {
             compile_glob("*", "type"),
             compile_glob("*", "state"),
             compile_glob("*", "uses"),
+            compile_glob("*", "rn"),
             vec![("owner".to_string(), compile_glob("bob", "owner"))],
         );
         assert!(!is_match(&other, &event));
@@ -572,16 +1066,15 @@ mod tests {
                 *sink.lock() = true;
             })
         });
-        deliver(
-            &glob_all(),
-            &runtime,
-            false,
-            "chan",
-            "{}",
-            &handle,
-            Event::from_inner(Message::default()),
-        )
-        .await;
+        let ctx = DeliveryContext {
+            glob: &glob_all(),
+            runtime: &runtime,
+            ack: false,
+            chan_id: "chan",
+            pattern: "{}",
+            subject: None,
+        };
+        deliver(&ctx, &handle, Event::from_inner(Message::default())).await;
         assert!(*seen.lock());
     }
 }

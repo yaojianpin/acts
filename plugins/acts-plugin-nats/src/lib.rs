@@ -9,14 +9,17 @@
 //!   the gRPC plugin uses — and publishes the result back to the request's
 //!   reply subject as `{name, ack, data, err}`. Snapshot updates work the
 //!   same way (`snap:upsert` / `snap:remove`).
-//! - **events**: each configured [`NatsChannelConfig`] registers an engine
-//!   channel (its `type`/`state`/`uses`/`options` filters mirror the gRPC
-//!   `MessageOptions`) and forwards every matched message to its subject as
-//!   `{name, seq, data}` where `data` is the message payload and `seq` its
-//!   id. Ack semantics equal the gRPC flow: the engine stores deliveries for
-//!   the channel and re-sends unacked ones on its retry timer; a remote that
-//!   handled a message acks it with the `msg:ack` action (`{id: seq}`) so
-//!   redelivery stops.
+//! - **events**: every workflow message is published to the broker on a
+//!   subject mapped from the message itself — `{subject}.evt.<rn>.<type>`
+//!   (the resource name with `:` read as a token separator; `_` for a model
+//!   without an `rn`) — as `{name, seq, data}` where `data` is the message
+//!   payload and `seq` its id. There is no per-subscriber server
+//!   configuration: a remote layers its subscription with NATS wildcards on
+//!   the broker (`<subject>.evt.orders.>` for one resource subtree,
+//!   `<subject>.evt.*.step` for a level everywhere). Publishing is
+//!   fire-and-forget (NATS core is at-most-once; no delivery rows, nothing
+//!   to ack) — a deployment that needs persistence/redelivery builds a
+//!   JetStream source on the event subjects.
 //!
 //! ```toml
 //! [nats]
@@ -28,12 +31,6 @@
 //! # tls_required = false
 //! # refuse to start while a JetStream stream captures `<subject>.cmd`
 //! # reject_jetstream_capture = false
-//!
-//! [[nats.channels]]
-//! id = "ops"
-//! type = "*"
-//! state = "*"
-//! uses = "*"
 //! ```
 //!
 //! An inbound action passes a fixed admission order (ingress-security §4.3):
@@ -48,21 +45,21 @@
 //! `Engine::builder().add_plugin(&acts_plugin_nats::NatsPlugin::new())`.
 
 use acts::{
-    ActPlugin, CancellationToken, ChannelOptions, Engine, ParsePermit, Principal, TRANSPORT_NATS,
-    Vars,
+    ActPlugin, CancellationToken, Engine, Message, ParsePermit, Principal, TRANSPORT_NATS, Vars,
 };
 use async_nats::Client;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use serde_json::value::RawValue;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::Instrument;
 
-pub use config::{DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_PAYLOAD_BYTES, NatsChannelConfig, NatsConfig};
+pub use config::{DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_PAYLOAD_BYTES, NatsConfig};
 mod config;
 
 /// The counters this transport feeds into the shared
@@ -258,36 +255,96 @@ impl ActionsInFlight {
     }
 }
 
-/// One engine channel forwarded to its NATS subject.
-fn register_channel(engine: &Engine, client: Client, channel: &NatsChannelConfig, base: &str) {
-    let subject = channel
-        .subject
-        .clone()
-        .unwrap_or_else(|| format!("{base}.evt.{}", channel.id.clone().unwrap_or_default()));
-    let id = channel.id.clone().unwrap_or_else(|| subject.clone());
-    let mut options = Vars::new();
-    for (k, v) in &channel.options {
-        options.set(k, v.clone());
-    }
-    let chan = engine.channel_with_options(&ChannelOptions {
-        id: id.clone(),
-        ack: true,
-        r#type: channel.r#type.clone(),
-        state: channel.state.clone(),
-        uses: channel.uses.clone(),
-        options,
-    });
+/// The subscriptions NATS callers registered over the command surface: the
+/// quota lease and the publish subject, keyed by the channel the action
+/// table answered (`{subject}/{client_id}`). `msg:unsub` removes the entry —
+/// dropping the lease gives the quota buckets back, and the engine-side
+/// removal (the table's own answer) stopped the deliveries.
+#[derive(Default)]
+struct NatsSubscriptions {
+    entries: std::sync::Mutex<HashMap<String, (acts::SubscriptionLease, String)>>,
+}
 
-    let chan = Arc::new(chan);
-    let subject_pub = subject.clone();
+impl NatsSubscriptions {
+    /// A re-registration of the same channel replaces its entry (and its
+    /// lease): the caller may re-subscribe with different filters or move
+    /// the delivery subject.
+    fn release(&self, chan_id: &str) {
+        let _ = self
+            .entries
+            .lock()
+            .expect("subscription map")
+            .remove(chan_id);
+    }
+
+    fn admit(&self, chan_id: &str, lease: acts::SubscriptionLease, subject: String) {
+        self.entries
+            .lock()
+            .expect("subscription map")
+            .insert(chan_id.to_string(), (lease, subject));
+    }
+}
+
+/// Whether `subject` is a publish target a caller may register: dot-separated
+/// tokens of letters, digits, `_` and `-`, no wildcards (a wildcard is
+/// subscription syntax, not a publish target), bounded length.
+fn valid_publish_subject(subject: &str) -> bool {
+    !subject.is_empty()
+        && subject.len() <= 255
+        && subject.split('.').all(|token| {
+            !token.is_empty()
+                && !matches!(token, "*" | ">")
+                && token
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        })
+}
+
+/// The subject one workflow message publishes to: the resource name mapped
+/// onto subject tokens (the `rn` contract is `:`-separated segments, so
+/// `orders:eu` publishes as `orders.eu`), the message level, then the
+/// message state as the leaf — a subscriber layers with NATS wildcards on
+/// the broker (`acts.evt.orders.>` for a resource subtree,
+/// `acts.evt.*.step.*` for a level everywhere, `acts.evt.*.*.completed`
+/// for a state everywhere). A model without an `rn` publishes under `_`: a
+/// catch-all still sees it, a resource-named subscription does not.
+fn event_subject(base: &str, message: &Message) -> String {
+    let rn = message
+        .rn
+        .as_deref()
+        .filter(|rn| !rn.is_empty())
+        .unwrap_or("_")
+        .replace(':', ".");
+    format!(
+        "{base}.evt.{rn}.{}.{}",
+        message.r#type,
+        message.state.as_ref()
+    )
+}
+
+/// Publish every workflow message to its resource-mapped subject.
+///
+/// The bridge is the engine's own read (an unmarked channel — outside the
+/// message-delivery gate): who receives what on the broker is the broker's
+/// account model, not the engine's — a NATS deployment trusts its broker
+/// side by construction (see `doc/design/message-rn-scope.md` §5). Publish
+/// is fire-and-forget (no delivery rows, nothing to ack — NATS core is
+/// at-most-once); persistence and redelivery are JetStream's job, sourced
+/// on the event subjects.
+fn publish_events(engine: &Engine, client: Client, base: String) {
+    tracing::info!(base = %base, "nats event publishing wired");
+    let chan = Arc::new(engine.channel());
     chan.on_message(move |e| {
         let client = client.clone();
-        let subject = subject_pub.clone();
+        let subject = event_subject(&base, e.inner());
         async move {
             let data = serde_json::to_value(e.inner()).unwrap_or_default();
             let reply = WireReply {
                 name: e.name.clone(),
-                ack: Some(e.id.clone()),
+                // No `ack`: publish-only — a redelivery would need a
+                // delivery row and a consumer protocol, which is what a
+                // JetStream source over these subjects is for.
+                ack: None,
                 data,
                 err: None,
                 ecode: None,
@@ -302,7 +359,6 @@ fn register_channel(engine: &Engine, client: Client, channel: &NatsChannelConfig
             }
         }
     });
-    tracing::info!(id = %id, subject = %subject, "nats channel registered");
 }
 
 /// Handle the inbound action subject: apply each command and reply to its
@@ -335,6 +391,7 @@ async fn serve_actions(
     shutdown: CancellationToken,
     payload_cap: usize,
     max_in_flight: usize,
+    subscriptions: Arc<NatsSubscriptions>,
 ) {
     let mut sub = match client.subscribe(subject.clone()).await {
         Ok(sub) => sub,
@@ -520,11 +577,13 @@ async fn serve_actions(
         };
         let task_client = client.clone();
         let task_engine = engine.clone();
+        let task_subscriptions = subscriptions.clone();
         tokio::spawn(
             async move {
                 handle_action(
                     task_client,
                     task_engine,
+                    task_subscriptions,
                     envelope,
                     local_permit,
                     correlation_id,
@@ -562,6 +621,7 @@ struct Envelope {
 async fn handle_action(
     client: Client,
     engine: Engine,
+    subscriptions: Arc<NatsSubscriptions>,
     envelope: Envelope,
     local_permit: OwnedSemaphorePermit,
     correlation_id: String,
@@ -738,6 +798,30 @@ async fn handle_action(
         }
     };
 
+    // The subscription commands carry transport-side effects: the action
+    // table answers the authorization and the channel key, and this surface
+    // registers (or tears down) what it answered — the checked path and the
+    // live channel cannot drift. A registered channel is a caller's
+    // subscription like a gRPC stream: it rides the quota, its deliveries
+    // answer the subject's resource grants per message, and `msg:unsub` is
+    // how it ends.
+    if cmd.name == acts::ACTION_SUBSCRIBE || cmd.name == "msg:unsub" {
+        nats_subscription_command(
+            client,
+            engine,
+            subscriptions,
+            principal,
+            name,
+            cmd.seq.clone(),
+            options,
+            reply_subject,
+            correlation_id,
+            count_request,
+        )
+        .await;
+        return;
+    }
+
     // (e) dispatch under the profile deadline
     let budget = Duration::from_millis(profile.deadline_ms);
     match dispatch_in_budget(
@@ -792,6 +876,210 @@ fn parse_envelope<'a>(
     _permit: ParsePermit,
 ) -> std::result::Result<WireMessage<'a>, serde_json::Error> {
     serde_json::from_slice(payload)
+}
+
+/// The `msg:sub` / `msg:unsub` surface over the command subject: the caller
+/// names a client id and the subject its deliveries publish to, with the
+/// filter fields a gRPC `MessageOptions` carries (`type`/`state`/`uses`/
+/// `rn`/`options`). The action table authorizes `msg:sub` and answers the
+/// channel key (`{principal}/{client_id}`), the quota admits the subscriber,
+/// and the channel's deliveries answer the subject's resource grants per
+/// message — a NATS subscription is then exactly the caller's own read, not
+/// an engine-side bridge. `msg:unsub` ends it: the engine-side removal (the
+/// live handler, the persisted coverage, the store row) plus the lease and
+/// the forwarding entry here.
+#[allow(clippy::too_many_arguments)]
+async fn nats_subscription_command(
+    client: Client,
+    engine: Engine,
+    subscriptions: Arc<NatsSubscriptions>,
+    principal: acts::Principal,
+    name: String,
+    seq: Option<String>,
+    options: Vars,
+    reply_subject: Option<async_nats::Subject>,
+    correlation_id: String,
+    count_request: impl Fn(&str, &str),
+) {
+    let unauthorized = |err: acts::actions::Error| {
+        count_request(&name, "error");
+        let error = acts::export::ExternalError::from_action(&err, &correlation_id);
+        publish_reply(
+            &client,
+            reply_subject.clone(),
+            reply_with_error(name.clone(), seq.clone(), &error),
+        )
+    };
+    let refused = |message: String| {
+        count_request(&name, "rejected");
+        let error = acts::export::ExternalError::new(
+            acts::export::ExternalCode::Invalid,
+            message,
+            correlation_id.clone(),
+        );
+        publish_reply(
+            &client,
+            reply_subject.clone(),
+            reply_with_error(name.clone(), seq.clone(), &error),
+        )
+    };
+
+    let client_id = options.get::<String>("client_id").unwrap_or_default();
+    if client_id.is_empty() {
+        return refused("client_id is required".to_string()).await;
+    }
+    let chan_id = acts::ChannelOptions::subscription_id(principal.subject(), &client_id);
+
+    if name == "msg:unsub" {
+        // the table's answer is the engine-side removal; the lease and the
+        // forwarding entry are this surface's own bookkeeping
+        match dispatch_in_budget(
+            Duration::from_millis(engine.ingress().profile(&name).deadline_ms),
+            acts::actions::apply_as(&engine, &principal, &name, options),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {
+                subscriptions.release(&chan_id);
+                count_request(&name, "ok");
+                publish_reply(
+                    &client,
+                    reply_subject,
+                    reply_success(name, seq, JsonValue::Bool(true)),
+                )
+                .await;
+            }
+            Ok(Err(err)) => return unauthorized(err).await,
+            Err(elapsed) => {
+                count_request(&name, "error");
+                let error = deadline_exceeded_error(&correlation_id, elapsed.budget_ms);
+                publish_reply(&client, reply_subject, reply_with_error(name, seq, &error)).await;
+            }
+        }
+        return;
+    }
+
+    // `msg:sub`: the delivery subject is required — where the caller
+    // receives is its own declaration, validated as a publish target (no
+    // wildcards: that is subscription syntax, not an address).
+    let publish_subject = options.get::<String>("subject").unwrap_or_default();
+    if !valid_publish_subject(&publish_subject) {
+        return refused(
+            "subject is required as a publish target: dot-separated tokens of \
+             letters, digits, '_' and '-', no wildcards, at most 255 bytes"
+                .to_string(),
+        )
+        .await;
+    }
+
+    // the action table authorizes (`msg:sub` is in the caller's grants) and
+    // answers the channel key; nothing is registered on a refusal
+    let authorized = match dispatch_in_budget(
+        Duration::from_millis(engine.ingress().profile(&name).deadline_ms),
+        acts::actions::apply_as(&engine, &principal, &name, {
+            let mut vars = Vars::new();
+            vars.set("client_id", client_id.clone());
+            vars
+        }),
+    )
+    .await
+    {
+        Ok(Ok(chan)) => chan
+            .as_str()
+            .map(String::from)
+            .unwrap_or_else(|| chan_id.clone()),
+        Ok(Err(err)) => return unauthorized(err).await,
+        Err(elapsed) => {
+            count_request(&name, "error");
+            let error = deadline_exceeded_error(&correlation_id, elapsed.budget_ms);
+            publish_reply(&client, reply_subject, reply_with_error(name, seq, &error)).await;
+            return;
+        }
+    };
+    let chan_id = authorized;
+
+    // a re-registration of the same channel replaces its entry (new filters,
+    // a new delivery subject) instead of refusing the caller
+    subscriptions.release(&chan_id);
+    let lease = engine
+        .ingress()
+        .subscriptions
+        .try_acquire(acts::SubscriptionKey {
+            transport: acts::TRANSPORT_NATS,
+            subject: principal.subject().to_string(),
+            client_id: client_id.clone(),
+            ip: None,
+        })
+        .map_err(|reject| {
+            tracing::info!(
+                chan = %chan_id,
+                reason = reject.reason(),
+                "nats subscription refused"
+            );
+            count_request(&name, "rejected");
+            let error = acts::export::ExternalError::new(
+                acts::export::ExternalCode::ResourceExhausted,
+                format!("subscription refused: {}", reject.reason()),
+                correlation_id.clone(),
+            );
+            publish_reply(
+                &client,
+                reply_subject.clone(),
+                reply_with_error(name.clone(), seq.clone(), &error),
+            )
+        });
+    let lease = match lease {
+        Ok(lease) => lease,
+        Err(reply) => return reply.await,
+    };
+
+    let chan = engine.subscription_channel(
+        principal.subject(),
+        &acts::ChannelOptions {
+            id: chan_id.clone(),
+            ack: true,
+            r#type: options.get::<String>("type").unwrap_or_else(|| "*".into()),
+            state: options.get::<String>("state").unwrap_or_else(|| "*".into()),
+            uses: options.get::<String>("uses").unwrap_or_else(|| "*".into()),
+            rn: options.get::<String>("rn").unwrap_or_else(|| "*".into()),
+            options: options.get::<Vars>("options").unwrap_or_default(),
+        },
+    );
+    let event_client = client.clone();
+    let event_subject = publish_subject.clone();
+    chan.on_message(move |e| {
+        let client = event_client.clone();
+        let subject = event_subject.clone();
+        async move {
+            // an ack channel's event carries the delivery id: the remote
+            // settles it with `msg:ack {id}` and the engine stops retrying
+            let data = serde_json::to_value(e.inner()).unwrap_or_default();
+            let reply = WireReply {
+                name: e.name.clone(),
+                ack: e.delivery_id.clone(),
+                data,
+                err: None,
+                ecode: None,
+                correlation_id: None,
+                retryable: None,
+            };
+            if let Err(err) = client
+                .publish(subject.clone(), reply_bytes(&reply).into())
+                .await
+            {
+                tracing::error!(subject = %subject, error = %err, "nats subscription publish failed");
+            }
+        }
+    });
+    subscriptions.admit(&chan_id, lease, publish_subject.clone());
+    count_request(&name, "ok");
+    tracing::info!(chan = %chan_id, subject = %publish_subject, "nats subscription registered");
+    publish_reply(
+        &client,
+        reply_subject,
+        reply_success(name, seq, JsonValue::String(chan_id)),
+    )
+    .await;
 }
 
 /// The principal one inbound action acts as: `Err(())` is an invalid
@@ -1008,6 +1296,7 @@ impl ActPlugin for NatsPlugin {
         let cmd_subject = format!("{base}.cmd");
         let payload_cap = config.max_payload_bytes();
         let max_in_flight = config.max_in_flight();
+        let subscriptions = Arc::new(NatsSubscriptions::default());
         {
             let client = client.clone();
             let engine = engine.clone();
@@ -1020,15 +1309,14 @@ impl ActPlugin for NatsPlugin {
                     shutdown,
                     payload_cap,
                     max_in_flight,
+                    subscriptions,
                 )
                 .await;
             });
             self.tasks.lock().await.push(handle);
         }
 
-        for channel in &config.channels {
-            register_channel(engine, client.clone(), channel, &base);
-        }
+        publish_events(engine, client.clone(), base);
 
         // One task owns the connection's lifetime: it drops the client after
         // the shutdown token fires, which closes the subscriptions.
@@ -1064,8 +1352,74 @@ impl ActPlugin for NatsPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use acts::MessageState;
     use acts_acl::AclUsers;
     use serde_json::json;
+
+    /// The subject maps the message onto the broker's own token hierarchy:
+    /// the resource's tokens, the level, then the state — so a wildcard
+    /// subscription layers on any of the three without any server-side
+    /// configuration.
+    #[test]
+    fn event_subjects_map_the_resource_and_the_level() {
+        let message = |rn: Option<&str>, r#type: &str, state: MessageState| Message {
+            rn: rn.map(String::from),
+            r#type: r#type.to_string(),
+            state,
+            ..Default::default()
+        };
+        assert_eq!(
+            event_subject(
+                "acts",
+                &message(Some("orders:eu"), "step", MessageState::Created)
+            ),
+            "acts.evt.orders.eu.step.created"
+        );
+        assert_eq!(
+            event_subject(
+                "acts",
+                &message(Some("acts:test2"), "workflow", MessageState::Completed)
+            ),
+            "acts.evt.acts.test2.workflow.completed"
+        );
+        assert_eq!(
+            event_subject("acts", &message(None, "step", MessageState::None)),
+            "acts.evt._.step.none",
+            "an rn-less model publishes under the anonymous token"
+        );
+        assert_eq!(
+            event_subject("acts", &message(Some(""), "step", MessageState::None)),
+            "acts.evt._.step.none",
+            "an empty rn (stamped from an rn-less model) is the same anonymous token — never an empty subject token"
+        );
+    }
+
+    /// A publish target a caller registers is an address, not a filter:
+    /// well-formed tokens only, no wildcards — subscription syntax (`*`,
+    /// `>`) belongs on the subscribing side of the broker.
+    #[test]
+    fn publish_subjects_are_validated_addresses() {
+        assert!(valid_publish_subject("svc.ui.render"));
+        assert!(valid_publish_subject("tenant-1_events"));
+        assert!(valid_publish_subject("a"));
+
+        for subject in [
+            "",
+            "double..dot",
+            ".leading",
+            "trailing.",
+            "with space",
+            "wild.*",
+            "wild.>",
+            "a:b",
+            &"x".repeat(256),
+        ] {
+            assert!(
+                !valid_publish_subject(subject),
+                "'{subject}' must not register as a publish target"
+            );
+        }
+    }
 
     /// The in-flight bound is admission, not advice: an action beyond it is
     /// refused (its caller answers `busy`), and a finished action frees its
@@ -1649,25 +2003,19 @@ mod tests {
         engine.close().await;
     }
 
-    /// A configured channel forwards the engine's workflow messages to its
-    /// subject, carrying the ack id the remote uses to ack.
+    /// Every workflow message is published to its resource-mapped subject:
+    /// a wildcard subscription layers on the broker, no server config.
     #[tokio::test(flavor = "multi_thread")]
-    async fn event_channel_forwards_to_its_subject() {
+    async fn events_publish_to_the_resource_subject() {
         let Some(client) = broker().await else { return };
         let subject = unique_subject("events");
-        let evt = format!("{subject}.evt");
-        let engine = broker_engine(
-            &subject,
-            &format!(
-                "[[nats.channels]]\nid = \"c1\"\nsubject = \"{evt}\"\ntype = \"*\"\nstate = \"*\"\nuses = \"*\"\n"
-            ),
-        )
-        .await;
-        let mut sub = client.subscribe(evt.clone()).await.unwrap();
+        let engine = broker_engine(&subject, "").await;
+        let mut sub = client.subscribe(format!("{subject}.evt.>")).await.unwrap();
         client.flush().await.unwrap();
 
         let model = acts::Workflow::new()
             .with_id(&format!("m-{subject}"))
+            .with_rn("orders:eu")
             .with_step(|step| {
                 step.with_id("s1")
                     .with_uses("acts.core.irq", Vars::new().with("key", "nats-event"))
@@ -1678,11 +2026,17 @@ mod tests {
 
         let message = tokio::time::timeout(std::time::Duration::from_secs(10), sub.next())
             .await
-            .expect("the channel forwards a workflow message")
+            .expect("the run's messages are published")
             .expect("the subscription is live");
+        assert!(
+            message
+                .subject
+                .starts_with(&format!("{subject}.evt.orders.eu.")),
+            "the subject maps the resource: {}",
+            message.subject
+        );
         let value: serde_json::Value = serde_json::from_slice(&message.payload).unwrap();
         assert!(value["name"].is_string(), "{value}");
-        assert!(value["ack"].is_string(), "{value}");
         engine.close().await;
     }
 

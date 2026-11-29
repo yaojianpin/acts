@@ -111,6 +111,15 @@ pub struct Message {
     /// The message this one relates to (a transfer/delegation notice).
     #[serde(default)]
     pub ref_msg_id: Option<String>,
+
+    /// The resource name (`rn`) the run's model declares — the fact the
+    /// subscription gate reads to decide whether the channel's subject may
+    /// see the message (a stream of workflow messages is a read of the
+    /// resources they belong to; see `doc/design/acl-security.md`). `None`
+    /// for a record an earlier kernel wrote: the gate then treats it like an
+    /// `rn`-less model — visible only to an unrestricted subject.
+    #[serde(default)]
+    pub rn: Option<String>,
 }
 
 impl Message {
@@ -214,6 +223,7 @@ impl Message {
             delegator: self.delegator.clone(),
             rev: self.rev,
             ref_msg_id: self.ref_msg_id.clone(),
+            rn: self.rn.clone(),
             v: data::Message::version(),
         }
     }
@@ -312,6 +322,7 @@ impl From<data::Message> for Message {
             delegator: v.delegator,
             rev: v.rev,
             ref_msg_id: v.ref_msg_id,
+            rn: v.rn,
         }
     }
 }

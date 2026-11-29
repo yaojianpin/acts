@@ -18,6 +18,10 @@ pub(crate) const REDO: &str = "msg:redo";
 pub(crate) const REDO_ALL: &str = "msg:redo_all";
 /// `msg:unsub` — unsubscribe a channel.
 pub(crate) const UNSUB: &str = "msg:unsub";
+/// `msg:channels` — list the persisted subscription channels.
+pub(crate) const CHANNELS: &str = "msg:channels";
+/// `msg:channel` — read one persisted subscription's configuration.
+pub(crate) const CHANNEL: &str = "msg:channel";
 
 #[derive(Clone)]
 pub struct MessageExecutor {
@@ -185,10 +189,51 @@ impl MessageExecutor {
         Ok(())
     }
 
-    /// Unsubscribe a channel: no message is delivered to it any more.
+    /// The persisted subscription channels, paged: the channel key
+    /// (`{subject}/{client_id}`), the subject, the declared filters, the ack
+    /// contract and the registration times — what a caller (or an operator
+    /// over the CLI) reads to see which subscriptions exist and how they are
+    /// scoped.
+    #[instrument(skip(self))]
+    pub async fn channels(&self, q: &Query) -> Result<PageData<crate::store::data::Channel>> {
+        self.principal.check(CHANNELS)?;
+        self.runtime
+            .store()
+            .collection::<crate::store::data::Channel>()
+            .query(q)
+            .await
+    }
+
+    /// One persisted subscription by its channel key.
+    #[instrument(skip(self))]
+    pub async fn channel(&self, id: &str) -> Result<crate::store::data::Channel> {
+        self.principal.check(CHANNEL)?;
+        self.runtime
+            .store()
+            .collection::<crate::store::data::Channel>()
+            .find(id)
+            .await?
+            .ok_or_else(|| crate::ActError::NotFound(format!("cannot find channel by '{id}'")))
+    }
+
+    /// Unsubscribe a channel: no message is delivered to it any more — the
+    /// live handler goes now, and the persisted subscription (an absent
+    /// subscriber's delivery coverage) goes with it. Unlike a dropped
+    /// stream, this is the caller giving the subscription up for good.
     pub async fn unsub(&self, chan_id: &str) -> Result<()> {
         self.principal.check(UNSUB)?;
         self.runtime.emitter().remove(chan_id);
+        self.runtime.delivery_targets().unregister(chan_id);
+        let deleted = self
+            .runtime
+            .store()
+            .collection::<crate::store::data::Channel>()
+            .delete(chan_id)
+            .await
+            .unwrap_or(false);
+        if !deleted {
+            tracing::debug!(chan = %chan_id, "unsub removed no persisted subscription");
+        }
         Ok(())
     }
 }

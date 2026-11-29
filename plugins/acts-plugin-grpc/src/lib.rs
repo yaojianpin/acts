@@ -631,6 +631,7 @@ impl ActsService for GrpcServer {
             r#type: options.r#type.clone(),
             state: options.state.clone(),
             uses: options.uses.clone(),
+            rn: options.rn.clone(),
             id: chan_id.clone(),
             ack: true,
             options: {
@@ -641,7 +642,12 @@ impl ActsService for GrpcServer {
                 vars
             },
         };
-        let chan = self.engine.channel_with_options(&chan_options);
+        // The stream is one caller's subscription: the subject the token
+        // resolved is who its deliveries are authorized against (the
+        // resource gate answers the principal's grants per message).
+        let chan = self
+            .engine
+            .subscription_channel(principal.subject(), &chan_options);
         // one shared client: the handler clones the `Arc`, not the client (its
         // channel options carry strings and vars a delivery never reads)
         let client = Arc::new(MessageClient {

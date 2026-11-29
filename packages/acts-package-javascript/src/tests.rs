@@ -104,11 +104,16 @@ async fn run_code(workflow: &Workflow) -> Vars {
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn pack_code_outputs() {
-    let workflow = Workflow::new().with_id("code_outputs").with_step(|step| {
-        step.with_id("step1")
-            .with_expose(Variant::create("my_output", json!(null)))
-            .with_uses_code("acts.app.javascript", r#"return { "my_output": "abc" };"#)
-    });
+    let workflow = Workflow::new()
+        .with_id("code_outputs")
+        // the run's output surface is the model's `exposes` contract: the
+        // settle message exports what is declared, nothing else
+        .with_expose(Variant::new().name("my_output"))
+        .with_step(|step| {
+            step.with_id("step1")
+                .with_expose(Variant::create("my_output", json!(null)))
+                .with_uses_code("acts.app.javascript", r#"return { "my_output": "abc" };"#)
+        });
 
     let outputs = run_code(&workflow).await;
     assert_eq!(outputs.get::<String>("my_output").unwrap(), "abc");
@@ -117,12 +122,16 @@ async fn pack_code_outputs() {
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn pack_code_computes_and_returns() {
-    let workflow = Workflow::new().with_id("code_compute").with_step(|step| {
-        step.with_id("step1").with_uses_code(
-            "acts.app.javascript",
-            r#"return { sum: 2 + 3, msg: "hi".toUpperCase() };"#,
-        )
-    });
+    let workflow = Workflow::new()
+        .with_id("code_compute")
+        .with_expose(Variant::new().name("sum"))
+        .with_expose(Variant::new().name("msg"))
+        .with_step(|step| {
+            step.with_id("step1").with_uses_code(
+                "acts.app.javascript",
+                r#"return { sum: 2 + 3, msg: "hi".toUpperCase() };"#,
+            )
+        });
 
     let outputs = run_code(&workflow).await;
     assert_eq!(outputs.get::<i32>("sum").unwrap(), 5);
@@ -137,6 +146,7 @@ async fn pack_code_reads_injected_value() {
     let workflow = Workflow::new()
         .with_id("w1")
         .with_var("value", 21)
+        .with_expose(Variant::new().name("doubled"))
         .with_step(|step| {
             step.with_id("step1").with_uses_code(
                 "acts.app.javascript",

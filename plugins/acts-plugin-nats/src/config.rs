@@ -1,5 +1,4 @@
 use serde::Deserialize;
-use std::collections::HashMap;
 
 /// How many inbound actions may execute at once when `[nats].max_in_flight`
 /// does not say otherwise.
@@ -71,11 +70,6 @@ pub struct NatsConfig {
     /// "clean" for the start to pass.
     #[serde(default)]
     pub reject_jetstream_capture: bool,
-    /// Engine message subscriptions forwarded to NATS. Empty by default —
-    /// add one entry per remote subscriber, mirroring a gRPC `OnMessage`
-    /// client whose `MessageOptions` are the filter fields below.
-    #[serde(default)]
-    pub channels: Vec<NatsChannelConfig>,
 }
 
 impl Default for NatsConfig {
@@ -90,7 +84,6 @@ impl Default for NatsConfig {
             max_payload_bytes: None,
             tls_required: false,
             reject_jetstream_capture: false,
-            channels: Vec::new(),
         }
     }
 }
@@ -127,37 +120,6 @@ fn default_subject() -> String {
     "acts".to_string()
 }
 
-fn default_star() -> String {
-    "*".to_string()
-}
-
-/// One engine event subscription, equivalent to the `MessageOptions` of a
-/// gRPC `OnMessage` client: `type`/`state`/`uses`/`options` are the glob
-/// filters of the engine channel.
-#[derive(Debug, Clone, Deserialize)]
-pub struct NatsChannelConfig {
-    /// Subject this channel's events are published to. Defaults to
-    /// `<config.subject>.evt.<id>` when unset.
-    #[serde(default)]
-    pub subject: Option<String>,
-    /// Channel client id — engine delivery rows and acks are keyed by it.
-    /// Defaults to the subject when unset.
-    #[serde(default)]
-    pub id: Option<String>,
-    /// Glob pattern for the message type, e.g. `*` or `{act,msg}`.
-    #[serde(default = "default_star")]
-    pub r#type: String,
-    /// Glob pattern for the message state, e.g. `*` or `{created,completed}`.
-    #[serde(default = "default_star")]
-    pub state: String,
-    /// Glob pattern for the message uses, e.g. `acts.core.irq`.
-    #[serde(default = "default_star")]
-    pub uses: String,
-    /// Custom key-glob filters applied to the message options.
-    #[serde(default)]
-    pub options: HashMap<String, String>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,7 +130,6 @@ mod tests {
         let cfg = NatsConfig::default();
         assert_eq!(cfg.url, "nats://127.0.0.1:4222");
         assert_eq!(cfg.subject, "acts");
-        assert!(cfg.channels.is_empty());
         assert_eq!(cfg.max_payload_bytes(), DEFAULT_MAX_PAYLOAD_BYTES);
         assert!(
             !cfg.tls_required,
@@ -232,33 +193,15 @@ mod tests {
         assert_eq!(cfg.max_in_flight(), MAX_IN_FLIGHT);
     }
 
-    /// A channel's filters default to `*` and its subject/id stay optional: a
-    /// channel entry names only what it wants to override.
+    /// Broker credentials, url and subject are read from the section.
     #[test]
-    fn channel_filters_default_to_star() {
-        let channel: NatsChannelConfig = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(channel.r#type, "*");
-        assert_eq!(channel.state, "*");
-        assert_eq!(channel.uses, "*");
-        assert_eq!(channel.subject, None);
-        assert_eq!(channel.id, None);
-        assert!(channel.options.is_empty());
-    }
-
-    /// Broker credentials, url and subject are read from the section; a
-    /// channel's options are the engine channel's key filters.
-    #[test]
-    fn credentials_and_channels_deserialize() {
+    fn credentials_deserialize() {
         let cfg: NatsConfig = serde_json::from_value(json!({
             "url": "nats://broker:4222",
             "token": "secret",
             "username": "u",
             "password": "p",
             "subject": "prefix",
-            "channels": [
-                {"subject": "prefix.evt.a", "id": "a", "options": {"pid": "*"}},
-                {},
-            ],
         }))
         .unwrap();
         assert_eq!(cfg.url, "nats://broker:4222");
@@ -266,14 +209,5 @@ mod tests {
         assert_eq!(cfg.username.as_deref(), Some("u"));
         assert_eq!(cfg.password.as_deref(), Some("p"));
         assert_eq!(cfg.subject, "prefix");
-        assert_eq!(cfg.channels.len(), 2);
-        assert_eq!(cfg.channels[0].subject.as_deref(), Some("prefix.evt.a"));
-        assert_eq!(cfg.channels[0].id.as_deref(), Some("a"));
-        assert_eq!(
-            cfg.channels[0].options.get("pid").map(String::as_str),
-            Some("*")
-        );
-        assert_eq!(cfg.channels[1].subject, None);
-        assert_eq!(cfg.channels[1].id, None);
     }
 }
