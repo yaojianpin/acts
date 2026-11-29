@@ -8,7 +8,7 @@ use acts::{
 };
 use serde_json::{Value as JsonValue, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -222,6 +222,11 @@ fn scope_pairs(ctx: &UiContext) -> Vec<(String, String)> {
 ///   option values (the single-select string list the component writes),
 /// - a `@path` into a `TextField` becomes `number` for the `number`
 ///   variant, `string` otherwise,
+/// - a `TextField`/`ChoicePicker` declaring a `required` check (`@checks`
+///   or the legacy `checks` mixin with `@call: required`) adds the matching
+///   non-empty rule — `minLength: 1` for text, `minItems: 1` for a picker —
+///   so the same check the renderer shows is enforced before the decision is
+///   stored,
 /// - a key bound by every button is `required`; a key bound by no button
 ///   is client-local and rejected (`additionalProperties: false`),
 /// - `sendDataModel: true` adds the optional `dataModel` key the client
@@ -239,8 +244,12 @@ pub(crate) fn derive_decision_schema(declaration: &JsonValue) -> Option<JsonValu
 
     // the field components bound to a data-model path: the type source for
     // whatever a button's context binds
-    let mut pickers: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut pickers: HashMap<&str, (Vec<&str>, bool)> = HashMap::new();
     let mut fields: HashMap<&str, &str> = HashMap::new();
+    // a field whose component declares a `required` check: its submitted
+    // value must also satisfy the type's non-empty rule (`minLength` /
+    // `minItems`), not just be present
+    let mut required_paths: HashSet<&str> = HashSet::new();
     for component in components {
         let kind = component.get("component").and_then(JsonValue::as_str);
         let path = component
@@ -250,6 +259,9 @@ pub(crate) fn derive_decision_schema(declaration: &JsonValue) -> Option<JsonValu
         let Some((kind, path)) = kind.zip(path) else {
             continue;
         };
+        if declares_required_check(component) {
+            required_paths.insert(path);
+        }
         match kind {
             "ChoicePicker" => {
                 let values: Vec<&str> = component
@@ -261,7 +273,9 @@ pub(crate) fn derive_decision_schema(declaration: &JsonValue) -> Option<JsonValu
                     .filter_map(JsonValue::as_str)
                     .collect();
                 if !values.is_empty() {
-                    pickers.insert(path, values);
+                    let single = component.get("variant").and_then(JsonValue::as_str)
+                        == Some("mutuallyExclusive");
+                    pickers.insert(path, (values, single));
                 }
             }
             "TextField" => {
@@ -330,7 +344,7 @@ pub(crate) fn derive_decision_schema(declaration: &JsonValue) -> Option<JsonValu
                     .map(|(_, binding)| *binding)
             })
             .collect();
-        let property = derive_property(&sources, &pickers, &fields);
+        let property = derive_property(&sources, &pickers, &fields, &required_paths);
         properties.insert(key.to_string(), property);
     }
     if send_data_model {
@@ -344,14 +358,36 @@ pub(crate) fn derive_decision_schema(declaration: &JsonValue) -> Option<JsonValu
     }))
 }
 
+/// Whether a component declares an A2UI `required` check (the `@checks`
+/// mixin or its legacy bare `checks` name). The renderer shows the check's
+/// message; the derived decision schema enforces the same non-empty rule
+/// server-side.
+fn declares_required_check(component: &JsonValue) -> bool {
+    ["@checks", "checks"].iter().any(|key| {
+        component
+            .get(*key)
+            .and_then(JsonValue::as_array)
+            .is_some_and(|checks| {
+                checks.iter().any(|check| {
+                    check
+                        .get("condition")
+                        .and_then(|condition| condition.get("@call"))
+                        .and_then(JsonValue::as_str)
+                        == Some("required")
+                })
+            })
+    })
+}
+
 /// The property schema for one submitted key, from the distinct bindings its
 /// buttons declare. Bindings that disagree (a literal here, a path there, two
 /// different fields) leave the key unconstrained — the layout is ambiguous,
 /// so the kernel enforces only what the layout states unambiguously.
 fn derive_property(
     sources: &[&JsonValue],
-    pickers: &HashMap<&str, Vec<&str>>,
+    pickers: &HashMap<&str, (Vec<&str>, bool)>,
     fields: &HashMap<&str, &str>,
+    required_paths: &HashSet<&str>,
 ) -> JsonValue {
     let mut literals: Vec<&str> = Vec::new();
     let mut paths: Vec<&str> = Vec::new();
@@ -374,15 +410,28 @@ fn derive_property(
     }
     if literals.is_empty() && paths.iter().all(|path| *path == paths[0]) {
         let path = paths[0];
-        if let Some(values) = pickers.get(path) {
-            let values: Vec<&str> = values.to_vec();
-            return json!({
+        if let Some((values, single)) = pickers.get(path) {
+            let mut property = json!({
                 "type": "array",
                 "items": { "type": "string", "enum": values },
             });
+            // a mutually-exclusive picker submits exactly one string list;
+            // an empty selection is not a decision the layout declares. A
+            // required check makes even a multi-select non-empty.
+            if *single || required_paths.contains(path) {
+                property["minItems"] = json!(1);
+            }
+            return property;
         }
         if let Some(variant) = fields.get(path) {
-            return json!({ "type": if *variant == "number" { "number" } else { "string" } });
+            let mut property =
+                json!({ "type": if *variant == "number" { "number" } else { "string" } });
+            // text fields are strings; a required check additionally means
+            // the string cannot be empty
+            if *variant != "number" && required_paths.contains(path) {
+                property["minLength"] = json!(1);
+            }
+            return property;
         }
     }
     json!({})

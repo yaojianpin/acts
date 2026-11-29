@@ -24,7 +24,13 @@ acts-plugin-ui = { workspace = true }
 axum = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+# `model:ls` rows carry the deployed model as YAML; the catalog lifts its rn
+serde_yaml = { workspace = true }
 tokio = { workspace = true }
+# the engine host installs the tracing subscriber (the acts-server does the
+# same for its file log); the engine crate only emits events
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 # the SSE fan-out reads the broadcast channel through a `BroadcastStream`
 tokio-stream = { workspace = true, features = ["sync"] }
 tonic = { workspace = true }

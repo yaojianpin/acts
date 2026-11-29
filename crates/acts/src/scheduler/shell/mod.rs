@@ -2611,7 +2611,21 @@ impl Workers {
                 } else {
                     let _ = self.release_claim(&claimed, 1).await;
                 }
-                Err(ActError::Runtime(format!("action re-plan failed: {error}")))
+                // A refusal the caller can act on — the declared-UI decision
+                // schema, a denied/stale decision — keeps its kind through the
+                // async re-plan; only engine faults carry the re-plan context
+                // as an internal failure.
+                match error {
+                    ActError::Action(_)
+                    | ActError::Unauthenticated(_)
+                    | ActError::Denied(_)
+                    | ActError::NotFound(_)
+                    | ActError::Conflict(_)
+                    | ActError::QueueFull
+                    | ActError::Shutdown
+                    | ActError::LeaseLost => Err(error),
+                    error => Err(ActError::Runtime(format!("action re-plan failed: {error}"))),
+                }
             }
         }
     }

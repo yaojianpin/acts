@@ -18,6 +18,12 @@ use std::str::FromStr;
 #[derive(Clone)]
 pub struct Event<T> {
     inner: T,
+    /// Whether this event rode the synthetic request path
+    /// (`Emitter::emit_req`). Such an event is transient — the ack/redelivery
+    /// store never sees it. Authorization is its fetch-request gate; the
+    /// delivery path additionally applies the resource gate to the `ui`
+    /// envelope stream, whose messages carry the act's `rn`/owner/assignee.
+    req: bool,
 }
 
 #[derive(
@@ -89,7 +95,20 @@ where
     }
 
     pub fn from_inner(inner: T) -> Self {
-        Self { inner }
+        Self { inner, req: false }
+    }
+
+    /// Wrap an event emitted through `Emitter::emit_req`: its fetch-request
+    /// gate answered admission, and the delivery path keeps it out of the
+    /// ack/redelivery store (a request is transient). The `ui` envelope
+    /// stream is still resource-gated there by its `rn`/owner/assignee.
+    pub(crate) fn from_req(inner: T) -> Self {
+        Self { inner, req: true }
+    }
+
+    /// Whether the event rode the synthetic request path.
+    pub(crate) fn is_req(&self) -> bool {
+        self.req
     }
 }
 

@@ -394,9 +394,13 @@ The simple sequence for §2.1/§2.2 renders as:
   messages): **no delivery rows, no lifecycle accounting** — `ui` is a
   transient render payload outside the ack/redelivery system; subscriptions
   are advised `ack=false`. The user-ACL fetch-request gate admits `type:
-  "ui"` up front: the render was already admitted by `ui:fetch`'s
-  task-level check and the message names no snapshot scope, so a scoped
-  subject receives the envelopes it asked for.
+  "ui"` up front (the render was already admitted by `ui:fetch`'s
+  task-level check and the message names no snapshot scope), and the
+  resource gate then decides **per subscriber** from the message's
+  `rn`/owner/assignee: the act's people and subjects holding the run's
+  resource grant receive the envelopes; a subscriber the run's resource
+  policy does not admit is withheld. A render is a read of its run, never a
+  broadcast around the ACL.
 - Request/receipt separation: the `ui:fetch` reply only confirms "N
   envelopes emitted"; the client reads the entities from its subscription.
   A plain HTTP client without a subscription gets nothing to render — by
@@ -652,32 +656,60 @@ Crate `acts-example-plugin-a2ui`:
 
 Crate `acts-example-plugin-a2ui-web`, two bins = two roles:
 
-- `a2ui-web-server` (the engine): gRPC plugin (127.0.0.1:10080) + the
-  `alice` user (`alice-pass`, `@read` + `@execute`); deploys `m-a2ui` and
-  idles — runs start from the web UI.
-- `a2ui-web` (the customer web server, 127.0.0.1:9900): logs in over
-  `acts-channel`, subscribes once, and
+- `a2ui-web-server` (the engine): gRPC plugin (127.0.0.1:10080) + **one
+  acts account** `a2ui` (`a2ui-pass`, `@read` + `@execute` + `msg:unsub`,
+  resource pattern `acts:form:*`); deploys `m-a2ui` and `m-a2ui-wizard` and
+  idles — runs start from the web page. Both models assign their human acts
+  to `a2ui`; the UI plugin runs with the demo's loopback data-source posture
+  (`allowed_hosts = 127.0.0.1`, `allow_private_addresses`).
+- `a2ui-web` (the customer web server, 127.0.0.1:9900): owns the page's
+  **web users** (`alice`, `bob`) and opens one `acts-channel` session per
+  browser login as the `a2ui` service account:
   - **static**: serves the vite build in `web/dist` as the fallback of
     everything that is not `/api/*` or `/events` (`tower-http` `ServeDir`);
-  - **inbound**: re-broadcasts `type=step` (act parked), `type=ui`
-    (envelope) and the settle notices over SSE `/events`, with per-browser
-    pid/tid filtering;
-  - **outbound**: `/api/agent` maps the renderer's action onto the engine —
-    `submit` (the first step's form) and `approve`/`reject` (the second
-    step's decision) → `act:complete` with the action context as outputs
-    (`approve`/`reject` add `decision`), `refresh` → `ui:fetch`.
+  - **auth/catalog**: `/api/login` (web user table), `/api/logout`,
+    `/api/models` (`model:ls` + the web user's model allowlist; every row
+    carries the model's `rn`) and `/api/start` (an allowed model →
+    `proc:start`, seeding `applicant` = web user and `a2ui_session` = the
+    login);
+  - **inbound**: routes `type=step` (act parked), `type=ui` (envelope) and
+    the settle notices over SSE `/events?session=…`, scoped to the runs
+    that login started — the parked act's message carries `a2ui_session`
+    back, so another tab or web user never sees or drives the run;
+  - **outbound**: `/api/agent` maps every renderer action onto `act:complete`
+    with the action context as outputs (`approve`/`reject` add `decision`);
+    `refresh` → `ui:fetch`. The action's `surfaceId` (`{pid}/{tid}`) routes
+    it to its own parked act, so several runs may be active;
+  - **data sources**: `/api/data/profile` and `/api/data/limits` are the
+    wizard's `dataSource` feeds — the **engine** fetches them while
+    rendering, with the web user's `applicant` value in the profile URL.
 
-The model is a two-act asset flow: **submit** (ChoicePicker asset type,
-number TextField amount, longText TextField description, a Submit button
-whose context binds the three dataModel paths) and **approve** (the
-submitted content shown from `${{ ... }}` templates resolved at
-`ui:fetch` time, a remark TextField, Approve/Reject buttons whose context
-carries `decision`), routed on `outputs.decision` into an `outcome` var.
+The asset model (`m-a2ui`) is a two-act flow: **submit** (ChoicePicker
+asset type, number TextField amount, longText TextField description, a
+Submit button whose context binds the three dataModel paths) and
+**approve** (the submitted content and the web user shown from
+`${{ ... }}` templates resolved at `ui:fetch` time, a remark TextField,
+Approve/Reject buttons whose context carries `decision`), routed on
+`outputs.decision` into an `outcome` var. The wizard (`m-a2ui-wizard`)
+adds the `dataSource` path: **details** fetches `profile` (templated with
+`${{ applicant }}`) and `limits`, merges them into the surface data model
+at `/profile` and `/limits`, and submits a department (`OPS`/`ENG`/`HR`
+ChoicePicker), amount and description; **review** shows the submitted
+values and takes a budget code through an `OPS`/`ENG` ChoicePicker (the
+derived decision schema admits only those values); **gate** then
+auto-approves orders under 5000 (the `auto` branch records
+`decision = auto` and settles without a parked act) and parks the manual
+approval act at 5000+, whose remark/decision route records the outcome.
+The approval remark declares A2UI's `@checks` `required` function; the
+provider mirrors that check into the derived schema (`minLength: 1`), so
+the renderer shows the error and the engine refuses an empty remark.
 
 `web/` is a vite + React + TypeScript workspace managed with **bun**
 (`bun install`, `bun run build` → `web/dist`, `bun run dev` with `/api` +
-`/events` proxied to the customer server). The page mounts the official
-`@a2ui/react` renderer, but not its stock basic-catalog web components:
+`/events` proxied to the customer server). The page starts on a login card,
+then shows the web user's model catalog (Start per allowed model) around the
+parked acts' rendered surfaces. It mounts the official `@a2ui/react`
+renderer, but not its stock basic-catalog web components:
 `web/src/a2ui/catalog.tsx` takes the basic catalog's **component APIs**
 (`TextApi`, `TextFieldApi`, `ChoicePickerApi`, `ButtonApi`, `CardApi`,
 `RowApi`, `ColumnApi` — so the declarations still validate against the
@@ -687,7 +719,7 @@ catalog claims the basic catalog's id — the `catalogId` the provider puts
 on every `createSurface` — so the envelope stream needs no change to render
 through shadcn. The protocol contract with the server is unchanged: SSE
 envelopes in, `{version: "1.0", action}` wire messages out. The page chrome
-(header, start button, phase badge, event log) is shadcn/ui as well.
+(login card, model catalog, phase badge, event log) is shadcn/ui as well.
 
 ## 9. Tests and acceptance
 
@@ -707,7 +739,7 @@ envelopes in, `{version: "1.0", action}` wire messages out. The page chrome
 | list/tree | a ChildList template fans out over `/items`, template `@path` relative to the entry, `@index` for the position; trees land verbatim, cascading picker or pre-flattening renders them |
 | subscription filter | `options={"pid":"p*","tid":"t1"}` receives exactly the matching `type=ui` |
 | terminal | after the act completes, `state=completed` `deleteSurface` arrives |
-| emitter gate | a scoped subject receives the `type=ui` envelopes of a `ui:fetch` it was authorized for |
+| emitter gate | a scoped subject receives the `type: "ui"` envelopes of a `ui:fetch` it was authorized for; a subject without the run's `rn` grant (and not the act's person) is withheld |
 | e2e | engine + acts-plugin-ui + channel client: render → interact → `act:complete` (outputs with context+dataModel) → the workflow routes on `decision` and completes; the a2ui-web demo additionally proves the built page in a browser (two-step submit → approve flow over SSE) |
 
 Regression gates: the AGENTS.md four gates (clippy/fmt/deny/audit) plus the

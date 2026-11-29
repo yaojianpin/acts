@@ -125,10 +125,15 @@ Engine start (manages_users) ──► Emitter.msg_gate: MsgGate(subject, messag
   and plugins' own subscriptions, the NATS bridge — are engine-side reads
   and stay outside the gate. A transport that serves callers must build its
   streams here; the shipped gRPC and web transports do.
-- The fetch-request path (`emit_req`) keeps its own gate: a request is
-  authorized by the **scope** it names, not by the resource of the run that
-  asks — a subject may answer for a scope it owns from a run it cannot run.
-  UI envelopes ride that path and were already admitted at `ui:fetch`.
+- The fetch-request path (`emit_req`) keeps its own gate: a snapshot
+  request is authorized by the **scope** it names, not by the resource of
+  the run that asks — a subject may answer for a scope it owns from a run it
+  cannot run. UI envelopes ride that path to stay transient (no ack rows),
+  but they are not scope requests: `envelope_messages` stamps the act's
+  `rn` and its owner/assignee, and `Channel::deliver` applies the resource
+  gate to `type: "ui"` exactly as to a workflow message. The owner/assignee
+  rule keeps the act's decision-maker's render flowing; any other subscriber
+  needs the run's `rn` grant.
 
 ## 4. Cost
 

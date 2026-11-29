@@ -6,7 +6,7 @@
  * Inbound: the SSE stream carries the engine's `type: "ui"` messages; every
  * `inputs.a2ui` envelope goes into the processor. Outbound: the renderer's
  * action (`{ version, action }` wire message) is posted to `/api/agent`,
- * which maps it onto the engine's actions.
+ * which maps it onto the engine's actions under the logged-in session.
  */
 import { MessageProcessor, type ActionPayload, type SurfaceModel } from "@a2ui/web_core";
 import type { ReactCatalogComponent } from "@a2ui/react";
@@ -34,39 +34,111 @@ export type ServerReply = {
   envelope?: unknown;
 };
 
+/** A logged-in browser session (`/api/login`). */
+export type Auth = { session: string; user: string };
+
+/** One row of the model catalog (`/api/models`). */
+export type ModelRow = {
+  id: string;
+  name: string;
+  desc: string;
+  /** the model's resource name (display) */
+  rn: string;
+  /** whether this web user may start it (the server's allowlist) */
+  allowed: boolean;
+};
+
+export type LoginReply = {
+  ok?: boolean;
+  error?: string;
+  session?: string;
+  user?: string;
+};
+
+export type ModelsReply = {
+  ok?: boolean;
+  error?: string;
+  user?: string;
+  models?: ModelRow[];
+};
+
 export function createProcessor(
   onAction: (action: ActionPayload) => void,
 ): UiProcessor {
   return new MessageProcessor([shadcnCatalog], onAction);
 }
 
-export async function post(url: string, body: unknown): Promise<ServerReply> {
+export async function post<T = ServerReply>(
+  url: string,
+  body: unknown,
+): Promise<T> {
   const response = await fetch(url, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
-  const reply = (await response.json().catch(() => ({}))) as ServerReply;
+  const reply = (await response.json().catch(() => ({}))) as {
+    error?: string;
+  };
+  if (!response.ok) {
+    throw new Error(reply.error ?? String(response.status));
+  }
+  return reply as T;
+}
+
+export async function login(
+  user: string,
+  password: string,
+): Promise<LoginReply> {
+  return post<LoginReply>("/api/login", { user, password });
+}
+
+export async function logout(session: string): Promise<ServerReply> {
+  return post("/api/logout", { session });
+}
+
+/** The logged-in user's patterns plus every deployed model. */
+export async function loadModels(session: string): Promise<ModelsReply> {
+  const response = await fetch(
+    `/api/models?session=${encodeURIComponent(session)}`,
+  );
+  const reply = (await response.json().catch(() => ({}))) as ModelsReply;
   if (!response.ok) {
     throw new Error(reply.error ?? String(response.status));
   }
   return reply;
 }
 
-export async function startRun(): Promise<ServerReply> {
-  return post("/api/start", {});
+/** Start one deployed model as the logged-in user. */
+export async function startModel(
+  session: string,
+  model: string,
+): Promise<ServerReply> {
+  return post("/api/start", { session, model });
 }
 
-/** Ask the agent side for the declared UI of the act that just parked. */
-export async function fetchUi(pid: string, tid: string): Promise<ServerReply> {
-  return post("/api/agent", { message: { name: "ui:fetch" }, pid, tid });
+/** Ask the engine for the declared UI of the act that just parked. */
+export async function fetchUi(
+  session: string,
+  pid: string,
+  tid: string,
+): Promise<ServerReply> {
+  return post("/api/agent", {
+    session,
+    message: { name: "ui:fetch" },
+    pid,
+    tid,
+  });
 }
 
 export function connectEvents(
+  session: string,
   onMessage: (message: Record<string, unknown>) => void,
   onError: (error: Event) => void,
 ): EventSource {
-  const source = new EventSource("/events");
+  const source = new EventSource(
+    `/events?session=${encodeURIComponent(session)}`,
+  );
   source.onmessage = (event) => onMessage(JSON.parse(event.data));
   source.onerror = onError;
   return source;

@@ -1,0 +1,250 @@
+# The multi-step, data-source-backed flow the a2ui-web page can start (as
+# web user bob; the acts principal is always the `a2ui` service account).
+# The a2ui provider fetches the two static sources engine-side at `ui:fetch`
+# and merges them into the surface data model:
+#   - `profile` is user-templated (`${{ applicant }}`, the browser user the
+#     web server seeded), so the same declaration renders bob's profile for
+#     bob's run;
+#   - `limits` is a fixed policy fragment.
+# The three forms submit in sequence (details → review); the `gate` branch
+# then auto-approves orders under 5000 and parks the manual approval for the
+# rest. The review's budget is a ChoicePicker, so the derived decision
+# schema admits only OPS or ENG (the engine refuses anything else before the
+# decision is stored).
+id: m-a2ui-wizard
+name: Order intake wizard
+desc: Three-step data-source form with auto/manual approval
+ver: 0.1.0
+rn: acts:form:wizard
+exposes:
+  - { name: outcome }
+  - { name: decision }
+  - { name: department, value: "${{ department[0] }}" }
+  - { name: amount, type: number }
+  - { name: budget, value: "${{ budget[0] }}" }
+steps:
+  - name: details
+    id: details
+    uses: acts.ui.a2ui
+    ui:
+      sendDataModel: true
+      # static sources: fetched at render, merged at `path` into the surface
+      # data model. `allow_private_addresses` is on for this demo engine
+      # (main.rs), which is what admits the customer server's loopback.
+      dataSource:
+        profile:
+          url: "http://127.0.0.1:9900/api/data/profile?user=${{ applicant }}"
+          path: /profile
+        limits:
+          url: "http://127.0.0.1:9900/api/data/limits"
+          path: /limits
+      dataModel:
+        department: ["OPS"]
+        amount: 0
+        description: ""
+      components:
+        - { id: root, component: Column, children: [title, subtitle, profile_row, limit_text, department_field, amount_field, desc_field, button_row] }
+        - { id: title, component: Text, text: "Order intake — step 1 of 3" }
+        - { id: subtitle, component: Text, text: "Review your profile, then describe the request." }
+        - id: profile_row
+          component: Row
+          children: [profile_name, profile_email]
+        - { id: profile_name, component: Text, text: { "@path": "/profile/name" } }
+        - { id: profile_email, component: Text, text: { "@path": "/profile/email" } }
+        - { id: limit_text, component: Text, text: { "@path": "/limits/hint" } }
+        - id: department_field
+          component: ChoicePicker
+          label: Department
+          variant: mutuallyExclusive
+          displayStyle: chips
+          options:
+            - { label: OPS, value: OPS }
+            - { label: ENG, value: ENG }
+            - { label: HR, value: HR }
+          value: { "@path": "/department" }
+          "@checks":
+            - condition:
+                "@call": required
+                args:
+                  value: { "@path": "/department" }
+              message: Choose a department
+        - id: amount_field
+          component: TextField
+          label: Amount
+          value: { "@path": "/amount" }
+          variant: number
+          placeholder: "0.00"
+        - id: desc_field
+          component: TextField
+          label: Description
+          value: { "@path": "/description" }
+          variant: longText
+          placeholder: What is this order for?
+        - { id: button_row, component: Row, children: [details_button], justify: end }
+        - { id: details_label, component: Text, text: "Continue" }
+        - id: details_button
+          component: Button
+          child: details_label
+          variant: primary
+          action:
+            event:
+              name: details
+              context:
+                department: { "@path": "/department" }
+                amount: { "@path": "/amount" }
+                description: { "@path": "/description" }
+
+  - name: review
+    id: review
+    uses: acts.ui.a2ui
+    ui:
+      sendDataModel: true
+      dataModel:
+        applicant: "Applicant: ${{ applicant }}"
+        department_text: "Department: ${{ department[0] }}"
+        amount_text: "Amount: ${{ amount }}"
+        description_text: "Description: ${{ description }}"
+        # the ChoicePicker writes a single-element string list; the picker's
+        # option values are the budget enum the decision schema enforces
+        budget: ["OPS"]
+      components:
+        - { id: root, component: Column, children: [title, applicant_text, department_text, amount_text, description_text, budget_picker, button_row] }
+        - { id: title, component: Text, text: "Order intake — step 2 of 3" }
+        - { id: applicant_text, component: Text, text: { "@path": "/applicant" } }
+        - { id: department_text, component: Text, text: { "@path": "/department_text" } }
+        - { id: amount_text, component: Text, text: { "@path": "/amount_text" } }
+        - { id: description_text, component: Text, text: { "@path": "/description_text" } }
+        - id: budget_picker
+          component: ChoicePicker
+          label: Budget code (OPS or ENG)
+          variant: mutuallyExclusive
+          displayStyle: chips
+          options:
+            - { label: OPS, value: OPS }
+            - { label: ENG, value: ENG }
+          value: { "@path": "/budget" }
+          "@checks":
+            - condition:
+                "@call": required
+                args:
+                  value: { "@path": "/budget" }
+              message: Choose OPS or ENG
+        - { id: button_row, component: Row, children: [review_button], justify: end }
+        - { id: review_label, component: Text, text: "Submit for approval" }
+        - id: review_button
+          component: Button
+          child: review_label
+          variant: primary
+          action:
+            event:
+              name: review
+              context:
+                budget: { "@path": "/budget" }
+
+  - name: gate
+    id: gate
+    branches:
+      # under 5000: no parked act, the record step writes the decision and
+      # outcome directly and the run settles
+      - name: auto
+        id: auto
+        if: "amount < 5000"
+        steps:
+          - name: auto_approve
+            id: auto_approve
+            uses: acts.transform.set
+            params:
+              decision: auto
+              outcome: "auto-approved: ${{ department[0] }} / ${{ amount }} (budget ${{ budget[0] }})"
+      # 5000 and up: the human approval act, then the decision route
+      - name: manual
+        id: manual
+        if: "amount >= 5000"
+        steps:
+          - name: approve
+            id: approve
+            uses: acts.ui.a2ui
+            assign:
+              owner: a2ui
+            ui:
+              sendDataModel: true
+              dataModel:
+                applicant: "Applicant: ${{ applicant }}"
+                department_text: "Department: ${{ department[0] }}"
+                amount_text: "Amount: ${{ amount }}"
+                description_text: "Description: ${{ description }}"
+                budget_text: "Budget: ${{ budget[0] }}"
+                remark: ""
+              components:
+                - { id: root, component: Column, children: [title, info_card, remark_field, button_row] }
+                - { id: title, component: Text, text: "Order intake — step 3 of 3 (manual approval)" }
+                - id: info_card
+                  component: Card
+                  child: info_column
+                - id: info_column
+                  component: Column
+                  children: [applicant_text, department_text, amount_text, description_text, budget_text]
+                - { id: applicant_text, component: Text, text: { "@path": "/applicant" } }
+                - { id: department_text, component: Text, text: { "@path": "/department_text" } }
+                - { id: amount_text, component: Text, text: { "@path": "/amount_text" } }
+                - { id: description_text, component: Text, text: { "@path": "/description_text" } }
+                - { id: budget_text, component: Text, text: { "@path": "/budget_text" } }
+                - id: remark_field
+                  component: TextField
+                  label: Approval remark
+                  value: { "@path": "/remark" }
+                  variant: longText
+                  placeholder: Why?
+                  "@checks":
+                    - condition:
+                        "@call": required
+                        args:
+                          value: { "@path": "/remark" }
+                      message: Approval remark is required
+                - id: button_row
+                  component: Row
+                  children: [approve_button, reject_button]
+                  justify: end
+                - id: approve_button
+                  component: Button
+                  child: approve_label
+                  variant: primary
+                  action:
+                    event:
+                      name: approve
+                      context:
+                        decision: approve
+                        remark: { "@path": "/remark" }
+                - { id: approve_label, component: Text, text: "Approve" }
+                - id: reject_button
+                  component: Button
+                  child: reject_label
+                  action:
+                    event:
+                      name: reject
+                      context:
+                        decision: reject
+                        remark: { "@path": "/remark" }
+                - { id: reject_label, component: Text, text: "Reject" }
+
+          - name: route
+            id: route
+            branches:
+              - name: approved
+                id: approved
+                if: "decision == 'approve'"
+                steps:
+                  - name: record
+                    id: record_approved
+                    uses: acts.transform.set
+                    params:
+                      outcome: "approved: ${{ department[0] }} / ${{ amount }} (budget ${{ budget[0] }})"
+              - name: rejected
+                id: rejected
+                if: "decision != 'approve'"
+                steps:
+                  - name: record
+                    id: record_rejected
+                    uses: acts.transform.set
+                    params:
+                      outcome: "rejected: ${{ remark }}"

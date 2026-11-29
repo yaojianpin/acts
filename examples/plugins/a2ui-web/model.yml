@@ -3,6 +3,8 @@
 # (doc/design/ui.md), then a human approve act that shows the submitted
 # content and takes the approver's remark, then a route on the decision.
 id: m-a2ui
+name: Asset approval
+desc: Two-step asset submission and approval
 ver: 0.1.0
 rn: acts:form:asset
 # the run's output surface: what the settle message exports (explicit
@@ -52,7 +54,7 @@ steps:
           placeholder: What is this asset for?
         - id: button_row
           component: Row
-          children: [submit_label, submit_button]
+          children: [submit_button]
           justify: end
         - { id: submit_label, component: Text, text: "Submit" }
         - id: submit_button
@@ -71,13 +73,13 @@ steps:
     id: approve
     uses: acts.ui.a2ui
     assign:
-      owner: alice
+      owner: a2ui
     # The submitted content rides the process vars (`submit`'s outputs) into
     # this act's scope; the templates resolve at `ui:fetch` time.
     ui:
       sendDataModel: true
       dataModel:
-        applicant: "Applicant: ${{ actor }}"
+        applicant: "Applicant: ${{ applicant }}"
         assetType: "Asset type: ${{ assetType[0] }}"
         amount: "Amount: ${{ amount }}"
         description: "Description: ${{ description }}"
@@ -101,6 +103,12 @@ steps:
           value: { "@path": "/remark" }
           variant: longText
           placeholder: Why?
+          "@checks":
+            - condition:
+                "@call": required
+                args:
+                  value: { "@path": "/remark" }
+              message: Approval remark is required
         - id: button_row
           component: Row
           children: [approve_button, reject_button]

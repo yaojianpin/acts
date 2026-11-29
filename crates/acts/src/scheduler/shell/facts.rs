@@ -2,7 +2,7 @@ use super::*;
 
 /// The declaring model of a snapshot, read from the durable root-scope
 /// variable. `None` only for aggregates seeded before the nested import.
-pub(super) fn model_of(
+pub(crate) fn model_of(
     snapshot: &crate::scheduler::core::commit::aggregate::ProcessSnapshot,
 ) -> Result<Option<crate::model::Workflow>> {
     let Some(raw) = root_variable(snapshot, model::MODEL_VAR)? else {

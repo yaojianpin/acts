@@ -27,6 +27,17 @@ use serde::de::DeserializeOwned;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+/// Decode one aggregate variable's stored text the way every scope reader
+/// reads run data: JSON when it parses, the literal text otherwise. A
+/// client's completion stores a string input bare (`kernel_inputs` keeps
+/// strings as-is), and a strict decode here would drop that name from the
+/// scope chain — the next step's params/guards would answer null.
+fn decode_scope_var<T: DeserializeOwned>(raw: &str) -> Option<T> {
+    serde_json::from_str::<T>(raw)
+        .or_else(|_| serde_json::from_value::<T>(serde_json::Value::String(raw.to_string())))
+        .ok()
+}
+
 /// The variable space one headless scope sees.
 ///
 /// This is part of the runtime read surface: a port implementation receives
@@ -155,7 +166,7 @@ impl Scope {
         while let Some(id) = cursor {
             if let Some(raw) = snapshot.variables.get(&(id.clone(), name.to_string()))
                 && scope_name_visible(name)
-                && let Ok(value) = serde_json::from_str::<T>(raw)
+                && let Some(value) = decode_scope_var::<T>(raw)
             {
                 return Some(value);
             }
@@ -173,7 +184,7 @@ impl Scope {
         for ((scope, name), raw) in &snapshot.variables {
             if scope == &task
                 && !super::facts::is_engine_fact(name)
-                && let Ok(value) = serde_json::from_str::<serde_json::Value>(raw)
+                && let Some(value) = decode_scope_var::<serde_json::Value>(raw)
             {
                 data.set(name, value);
             }
@@ -301,7 +312,7 @@ impl Scope {
         )
         .ok()?;
         let raw = snapshot.variables.get(&(root, name.to_string()))?;
-        serde_json::from_str(raw).ok()
+        decode_scope_var(raw)
     }
 
     /// `$assign`: the read-only assignment projection of one execution (see

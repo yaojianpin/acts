@@ -436,7 +436,14 @@ async fn deliver(ctx: &DeliveryContext<'_>, f: &ActWorkflowMessageHandle, e: Eve
     // see the message, so no retry ever re-sends one a subject must not
     // read. `None` — an engine-side channel, no user registry — delivers to
     // every matching channel.
-    if let Some(subject) = ctx.subject
+    //
+    // A request is transient: it never enters the ack/redelivery store (the
+    // render stream would otherwise replay `createSurface` on every retry).
+    // Only a *snapshot* request bypasses the resource gate — its fetch gate
+    // answered the scope question. A `ui` envelope is a read of the run.
+    let snapshot_request = e.is_req() && e.inner().r#type != crate::ui::MESSAGE_TYPE;
+    if !snapshot_request
+        && let Some(subject) = ctx.subject
         && let Some(gate) = ctx.runtime.emitter().msg_gate()
         && !gate(subject, e.inner()).await
     {
@@ -444,7 +451,12 @@ async fn deliver(ctx: &DeliveryContext<'_>, f: &ActWorkflowMessageHandle, e: Eve
         return;
     }
 
-    match store_if(ctx.runtime, ctx.ack, ctx.chan_id, ctx.pattern, &e).await {
+    let store = if e.is_req() {
+        Ok(None)
+    } else {
+        store_if(ctx.runtime, ctx.ack, ctx.chan_id, ctx.pattern, &e).await
+    };
+    match store {
         Ok(Some(delivery_id)) => {
             let mut msg = e.inner().clone();
             msg.delivery_id = Some(delivery_id.clone());
@@ -556,7 +568,7 @@ fn compile_glob(pattern: &str, field: &str) -> globset::GlobMatcher {
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     #[test]
@@ -1076,5 +1088,88 @@ mod tests {
         };
         deliver(&ctx, &handle, Event::from_inner(Message::default())).await;
         assert!(*seen.lock());
+    }
+
+    /// A snapshot request is authorized by its fetch-request gate, not the
+    /// workflow resource gate: it names a scope rather than a run resource,
+    /// so the resource gate must not withhold it, and an ack channel must
+    /// not store it for redelivery. The `ui` envelope stream is *not*
+    /// exempt: it carries the act's `rn` and is gated like any workflow
+    /// message, so a denied subject never sees a render.
+    #[tokio::test]
+    async fn requests_bypass_the_resource_gate_but_ui_envelopes_do_not() {
+        let engine = crate::Engine::builder().start().await.unwrap();
+        let runtime = engine.runtime();
+        runtime
+            .emitter()
+            .set_msg_gate(Some(Arc::new(|_subject: &str, _msg: &Message| {
+                Box::pin(async { false }) as Pin<Box<dyn Future<Output = bool> + Send + '_>>
+            })));
+
+        let seen = Arc::new(AtomicUsize::new(0));
+        let sink = seen.clone();
+        let handle: ActWorkflowMessageHandle = Arc::new(move |e| {
+            let sink = sink.clone();
+            Box::pin(async move {
+                assert!(
+                    e.delivery_id.is_none(),
+                    "a request must not acquire a delivery row"
+                );
+                sink.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+        let ctx = DeliveryContext {
+            glob: &glob_all(),
+            runtime: &runtime,
+            ack: true,
+            chan_id: "u1/c1",
+            pattern: "{}",
+            subject: Some("u1"),
+        };
+
+        // a workflow event is withheld by the resource gate
+        let workflow = Message {
+            id: "w1".to_string(),
+            pid: "p1".to_string(),
+            ..Default::default()
+        };
+        deliver(&ctx, &handle, Event::from_inner(workflow)).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 0);
+
+        // a snapshot request is handed over, unstored
+        let request = Message {
+            id: "r1".to_string(),
+            pid: "p1".to_string(),
+            ..Default::default()
+        };
+        deliver(&ctx, &handle, Event::from_req(request)).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        assert!(
+            runtime
+                .store()
+                .messages()
+                .find("r1")
+                .await
+                .unwrap()
+                .is_none(),
+            "a request must not be written to the message store"
+        );
+
+        // the ui envelope stream rides the request path but is still a read
+        // of the act's resource: the denied subject is withheld
+        let render = Message {
+            id: "ui1".to_string(),
+            r#type: crate::ui::MESSAGE_TYPE.to_string(),
+            pid: "p1".to_string(),
+            rn: Some("orders:eu".to_string()),
+            owner: Some("bob".to_string()),
+            ..Default::default()
+        };
+        deliver(&ctx, &handle, Event::from_req(render)).await;
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            1,
+            "a ui envelope must pass the resource gate"
+        );
     }
 }

@@ -661,7 +661,16 @@ impl ActsService for GrpcServer {
             async move {
                 let message = Message {
                     name: e.name.clone(),
-                    seq: e.id.clone(),
+                    // The engine's ack key is the delivery id (the row
+                    // `msg:ack` settles), not the message id: an ack-backed
+                    // subscription that echoes the message id leaves every
+                    // delivery unacked and the retry timer replays it. A
+                    // request/notice without a delivery row keeps the
+                    // message id (the snapshot request/echo convention).
+                    seq: e
+                        .delivery_id
+                        .clone()
+                        .unwrap_or_else(|| e.inner().id.clone()),
                     ack: None,
                     data: match serde_json::to_vec(e.inner()) {
                         Ok(data) => Some(data),

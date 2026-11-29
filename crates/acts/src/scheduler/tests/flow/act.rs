@@ -359,6 +359,50 @@ async fn sch_act_action_error_fails_the_act() {
     fixture.close().await;
 }
 
+/// A client's completion stores a string output as bare text; the next step's
+/// `${{ }}` params must still resolve it. A strict JSON decode in the scope
+/// chain dropped the name and produced `null` (the wizard's route/record
+/// templates lost their string fields this way).
+#[serial]
+#[tokio::test(flavor = "multi_thread")]
+async fn sch_act_bare_string_output_reaches_the_next_steps_params() {
+    let workflow = Workflow::new()
+        .with_id("flow-act-bare-string")
+        .with_step(|step| {
+            step.with_id("step1")
+                .with_uses(USES_IRQ, Vars::new().with("key", "act1"))
+        })
+        .with_step(|step| {
+            step.with_id("step2").with_uses(
+                USES_IRQ,
+                Vars::new()
+                    .with("key", "act2")
+                    .with("seen", "${{ answer }}"),
+            )
+        });
+    let mut fixture = FlowFixture::deploy(&workflow).await;
+    fixture.start(Vars::new()).await;
+
+    let step1 = fixture.wait_created("step1").await;
+    fixture
+        .engine()
+        .executor(&Principal::unrestricted())
+        .act()
+        .complete(
+            &step1.pid,
+            &step1.tid,
+            Vars::new().with("answer", "dev box"),
+        )
+        .await
+        .unwrap();
+    fixture.wait_message("step1", MessageState::Completed).await;
+
+    let step2 = fixture.wait_created("step2").await;
+    let seen = step2.params().expect("step2 params").get::<String>("seen");
+    assert_eq!(seen.as_deref(), Some("dev box"));
+    fixture.close().await;
+}
+
 // ---------------------------------------------------------------------------
 // Rewinds
 // ---------------------------------------------------------------------------

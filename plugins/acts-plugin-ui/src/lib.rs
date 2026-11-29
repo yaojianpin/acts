@@ -129,6 +129,7 @@ impl ActPlugin for UiPlugin {
                     uses: e.uses.clone(),
                     owner: e.owner.clone(),
                     assignee: e.assignee.clone(),
+                    rn: e.rn.clone(),
                     inputs: Default::default(),
                     ui: json!({}),
                     args: Default::default(),

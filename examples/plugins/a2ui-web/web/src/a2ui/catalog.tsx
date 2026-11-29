@@ -11,6 +11,7 @@
  * engine puts on every surface it creates.
  */
 import {
+  BASIC_FUNCTIONS,
   ButtonApi,
   CardApi,
   ChoicePickerApi,
@@ -226,12 +227,19 @@ const ShadcnRow = createComponentImplementation(
 );
 
 /** The component set this demo's declarations use, in shadcn clothing. */
-export const shadcnCatalog = new Catalog(SHADCN_CATALOG_ID, "1.0", [
-  ShadcnText,
-  ShadcnTextField,
-  ShadcnChoicePicker,
-  ShadcnButton,
-  ShadcnCard,
-  ShadcnColumn,
-  ShadcnRow,
-]);
+export const shadcnCatalog = new Catalog(
+  SHADCN_CATALOG_ID,
+  "1.0",
+  [
+    ShadcnText,
+    ShadcnTextField,
+    ShadcnChoicePicker,
+    ShadcnButton,
+    ShadcnCard,
+    ShadcnColumn,
+    ShadcnRow,
+  ],
+  // the basic catalog's renderer functions (`required`, `length`, …) so the
+  // declarations' `@checks` evaluate and render errors client-side too
+  BASIC_FUNCTIONS,
+);

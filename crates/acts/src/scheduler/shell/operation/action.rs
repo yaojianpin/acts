@@ -16,6 +16,22 @@ use crate::scheduler::{
     shell::*,
 };
 
+/// Decode one durable kernel input for the decision validator. A client's
+/// string is stored bare (`Runtime::kernel_inputs`), so `123`, `true` or
+/// `null` are indistinguishable from those texts as strings at this point;
+/// the declared property type settles the ambiguity: a string property keeps
+/// the literal text, every other shape decodes as JSON (falling back to text
+/// so the validator can report the type error).
+fn decision_input_value(property: Option<&serde_json::Value>, raw: &str) -> serde_json::Value {
+    let declared = property
+        .and_then(|property| property.get("type"))
+        .and_then(serde_json::Value::as_str);
+    if declared == Some("string") {
+        return serde_json::Value::String(raw.to_string());
+    }
+    serde_json::from_str(raw).unwrap_or_else(|_| serde_json::Value::String(raw.to_string()))
+}
+
 impl ApplyAction {
     /// The declared-UI decision contract (`doc/design/ui.md` §6.5): a parked
     /// act whose `uses` names a ui provider validates its decision payload
@@ -30,7 +46,7 @@ impl ApplyAction {
         host: &Workers,
         snapshot: &crate::scheduler::core::commit::aggregate::ProcessSnapshot,
         task: &crate::scheduler::core::commit::aggregate::TaskSnapshot,
-        inputs: &[(String, String)],
+        inputs: &mut [(String, String)],
     ) -> crate::Result<()> {
         let Some(model) = model_of(snapshot)? else {
             return Ok(());
@@ -59,11 +75,14 @@ impl ApplyAction {
             return Ok(());
         };
         let mut payload = serde_json::Map::new();
-        for (name, raw) in inputs {
+        let properties = schema.get("properties");
+        for (name, raw) in inputs.iter() {
             payload.insert(
                 name.clone(),
-                serde_json::from_str(raw)
-                    .unwrap_or_else(|_| serde_json::Value::String(raw.clone())),
+                decision_input_value(
+                    properties.and_then(|properties| properties.get(name.as_str())),
+                    raw,
+                ),
             );
         }
         crate::ActSchema::validate_raw(&schema, &serde_json::Value::Object(payload)).map_err(
@@ -72,7 +91,23 @@ impl ApplyAction {
                     "the decision inputs do not satisfy the declared ui: {error}"
                 ))
             },
-        )
+        )?;
+        // A string-typed decision input is written to the scope as JSON
+        // text, not bare text: the scope readers decode JSON-first, so a
+        // client's `123` would come back as a number. The action fact keeps
+        // the caller's wire form (other readers compare it directly); the
+        // durable scope gets the typed form.
+        for (name, raw) in inputs.iter_mut() {
+            let is_string = properties
+                .and_then(|properties| properties.get(name.as_str()))
+                .and_then(|property| property.get("type"))
+                .and_then(serde_json::Value::as_str)
+                == Some("string");
+            if is_string {
+                *raw = serde_json::Value::String(std::mem::take(raw)).to_string();
+            }
+        }
+        Ok(())
     }
 
     /// Phase 3 of one completion: the durable plan a decided outcome implies.
@@ -102,7 +137,7 @@ impl ApplyAction {
         task: &crate::scheduler::core::commit::aggregate::TaskSnapshot,
         claim: &OperationCommit,
         action: Option<crate::scheduler::core::commit::command::ActionKind>,
-        inputs: Vec<(String, String)>,
+        mut inputs: Vec<(String, String)>,
         effect: Option<&caps::effect::EffectOutcome>,
         subject: Option<&str>,
         actor: Option<&str>,
@@ -264,7 +299,7 @@ impl ApplyAction {
                 // which then runs into its handlers.
                 let success = matches!(kind, ActionKind::Complete | ActionKind::Submit);
                 if success {
-                    Self::validate_decision_inputs(host, snapshot, task, &inputs).await?;
+                    Self::validate_decision_inputs(host, snapshot, task, &mut inputs).await?;
                 }
                 if success
                     && let Some(command) = Self::fanout_command(

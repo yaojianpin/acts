@@ -30,6 +30,7 @@ fn ctx_with(ui: JsonValue, args: Vars) -> UiContext {
         uses: Some("acts.core.irq".to_string()),
         owner: Some("alice".to_string()),
         assignee: None,
+        rn: Some("orders:eu".to_string()),
         inputs: Vars::new().with("amount", 800),
         ui,
         args,
@@ -649,7 +650,9 @@ fn the_layout_derives_the_decision_schema() {
               ],
               "value": { "@path": "/assetType" } },
             { "id": "amount", "component": "TextField", "variant": "number", "value": { "@path": "/amount" } },
-            { "id": "desc", "component": "TextField", "value": { "@path": "/description" } },
+            { "id": "desc", "component": "TextField", "value": { "@path": "/description" },
+              "checks": [{ "condition": { "@call": "required", "args": { "value": { "@path": "/description" } } },
+                           "message": "Description is required" }] },
             { "id": "btns", "component": "Row", "children": ["ok", "no"] },
             { "id": "ok", "component": "Button", "child": "ok_label",
               "action": { "event": { "name": "submit", "context": {
@@ -672,14 +675,19 @@ fn the_layout_derives_the_decision_schema() {
     // the picker bound path becomes the option enum, as the single-select list
     assert_eq!(
         schema["properties"]["assetType"],
-        json!({ "type": "array", "items": { "type": "string", "enum": ["laptop", "monitor"] } })
+        json!({
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "enum": ["laptop", "monitor"] },
+        })
     );
     // the number variant of the bound TextField
     assert_eq!(schema["properties"]["amount"], json!({ "type": "number" }));
-    // the long-text variant bound by one button only
+    // the long-text variant bound by one button only; a required check adds
+    // the non-empty rule the decision schema enforces
     assert_eq!(
         schema["properties"]["description"],
-        json!({ "type": "string" })
+        json!({ "type": "string", "minLength": 1 })
     );
     // sendDataModel declares the dataModel key the client merges
     assert_eq!(schema["properties"]["dataModel"], json!({}));
@@ -692,6 +700,18 @@ fn the_layout_derives_the_decision_schema() {
     // the payload a conforming client submits passes
     acts::ActSchema::validate_raw(&schema, &json!({ "amount": 5, "assetType": ["monitor"] }))
         .unwrap();
+    // an empty single-select picker is not a decision
+    assert!(
+        acts::ActSchema::validate_raw(&schema, &json!({ "amount": 5, "assetType": [] })).is_err()
+    );
+    // a required text field is not empty
+    assert!(
+        acts::ActSchema::validate_raw(
+            &schema,
+            &json!({ "amount": 5, "assetType": ["monitor"], "description": "" })
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -755,13 +775,17 @@ steps:
     ui:
       sendDataModel: true
       components:
-        - { id: root, component: Column, children: [picker, amount, btn] }
+        - { id: root, component: Column, children: [picker, amount, remark, btn] }
         - { id: picker, component: ChoicePicker, variant: mutuallyExclusive,
             options: [{ label: Laptop, value: laptop }, { label: Monitor, value: monitor }],
             value: { "@path": /assetType } }
         - { id: amount, component: TextField, variant: number, value: { "@path": /amount } }
+        - { id: remark, component: TextField, variant: longText, value: { "@path": /remark },
+            checks: [{ condition: { "@call": required, args: { value: { "@path": /remark } } },
+                       message: Remark is required }] }
         - { id: btn, component: Button, action: { event: { name: submit, context: {
-            assetType: { "@path": /assetType }, amount: { "@path": /amount } } } } }
+            assetType: { "@path": /assetType }, amount: { "@path": /amount },
+            remark: { "@path": /remark } } } } }
 "#,
     )
     .unwrap();
@@ -810,8 +834,37 @@ steps:
         error.to_string().contains("do not satisfy the declared ui"),
         "{error}"
     );
+    assert!(
+        matches!(error, acts::ActError::Action(_)),
+        "a decision-schema refusal must stay a caller error: {error}"
+    );
 
-    // a payload the layout declares: completes the act
+    // a required text field with only spaces/empty is not a decision
+    let error = engine
+        .executor(&principal)
+        .act()
+        .complete(
+            &pid,
+            &tid,
+            Vars::new()
+                .with("assetType", json!(["monitor"]))
+                .with("amount", 5)
+                .with("remark", ""),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("do not satisfy the declared ui"),
+        "{error}"
+    );
+    assert!(
+        matches!(error, acts::ActError::Action(_)),
+        "an empty required field must stay a caller error: {error}"
+    );
+
+    // a payload the layout declares: completes the act. The remark is a
+    // numeric-looking *string* — the validator must decode it by the schema's
+    // declared type, not JSON-first (which would turn it into a number).
     engine
         .executor(&principal)
         .act()
@@ -821,11 +874,36 @@ steps:
             Vars::new()
                 .with("assetType", json!(["monitor"]))
                 .with("amount", 5)
+                .with("remark", "123")
                 .with(
                     "dataModel",
-                    json!({ "assetType": ["monitor"], "amount": 5 }),
+                    json!({ "assetType": ["monitor"], "amount": 5, "remark": "123" }),
                 ),
         )
         .await
         .unwrap();
+
+    // the decision inputs reach the scope with the declared type: the
+    // numeric-looking text field is a string, not the number 123
+    let mut completed = None;
+    while completed.is_none() {
+        let message = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        if message.r#type == "step"
+            && message.state == MessageState::Completed
+            && message.nid == "submit"
+        {
+            completed = Some(message);
+        }
+    }
+    let remark = completed
+        .unwrap()
+        .outputs
+        .get_value("remark")
+        .cloned()
+        .expect("the completed act carries the remark output");
+    assert!(
+        remark.is_string(),
+        "a text field must stay a string in the scope, got {remark}"
+    );
+    assert_eq!(remark.as_str(), Some("123"));
 }

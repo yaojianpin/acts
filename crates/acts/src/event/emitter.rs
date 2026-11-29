@@ -309,7 +309,11 @@ async fn dispatch_req_event(
                 continue;
             }
         }
-        let event = Event::from_inner(item.clone());
+        // the req gate above is this event's authorization: the origin mark
+        // keeps a snapshot request out of the resource gate and every request
+        // out of the ack/redelivery store. A `ui` envelope is still
+        // resource-gated there by its rn/owner/assignee.
+        let event = Event::from_req(item.clone());
         run_handle(handle, event).await;
     }
 }

@@ -64,8 +64,11 @@ pub struct UiContext {
     pub uses: Option<String>,
     /// the assignment's owner (`#assignment`), when the act declares one
     pub owner: Option<String>,
-    /// the assignment's assignee — the owner unless delegated
+    /// the act's assignee — the owner unless delegated
     pub assignee: Option<String>,
+    /// the run model's resource name; the delivery gate reads it on every
+    /// `type: "ui"` envelope, the same way it reads a workflow message
+    pub rn: Option<String>,
     /// the act's own scope data (resolved inputs included), private keys out
     pub inputs: Vars,
     /// the declaration: `dataSource` left for the provider, `${{ }}` resolved
@@ -190,6 +193,14 @@ pub fn envelope_messages(
                 mid: ctx.mid.clone(),
                 state,
                 timestamp: utils::time::timestamp(),
+                // The delivery gate answers a `type: "ui"` envelope exactly
+                // like a workflow message: the act's people see it, and a
+                // subject holding the run's resource grant sees it. A render
+                // prepared for one caller is therefore never leaked to a
+                // subscriber the resource policy does not admit.
+                rn: ctx.rn.clone(),
+                owner: ctx.owner.clone(),
+                assignee: ctx.assignee.clone(),
                 ..Default::default()
             };
             message.inputs.set(WIRE_PROVIDER, provider);
@@ -434,6 +445,12 @@ pub(crate) async fn prepare(
         crate::scheduler::core::model::view::NodeContent::Step(step) => step.uses.clone(),
         _ => None,
     };
+    // the run model's resource name: the fact the delivery gate reads on the
+    // `type: "ui"` envelopes, so a render is scoped like every workflow read
+    let rn = crate::scheduler::shell::facts::model_of(&snapshot)
+        .ok()
+        .flatten()
+        .map(|model| model.rn);
     // the act's scope as its inputs: the merged, public names the templates
     // resolved against, back as values. A string decision input is stored
     // bare (`dev box`) — decode tolerantly instead of dropping the name.
@@ -453,6 +470,7 @@ pub(crate) async fn prepare(
         uses,
         owner: assignment.as_ref().map(|a| a.owner.clone()),
         assignee: assignment.as_ref().map(|a| a.assignee.clone()),
+        rn,
         inputs,
         ui: spec,
         args,
@@ -686,8 +704,9 @@ mod tests {
             name: "approve".to_string(),
             state: "interrupted".to_string(),
             uses: None,
-            owner: None,
-            assignee: None,
+            owner: Some("alice".to_string()),
+            assignee: Some("alice".to_string()),
+            rn: Some("orders:eu".to_string()),
             inputs: Vars::new(),
             ui: json!({}),
             args: Vars::new(),
@@ -709,6 +728,10 @@ mod tests {
             assert_eq!(message.tid, "t1");
             assert_eq!(message.nid, "approve");
             assert_eq!(message.mid, "m1");
+            // the delivery gate's facts ride the message
+            assert_eq!(message.rn.as_deref(), Some("orders:eu"));
+            assert_eq!(message.owner.as_deref(), Some("alice"));
+            assert_eq!(message.assignee.as_deref(), Some("alice"));
             assert_eq!(
                 message.inputs.get::<String>(WIRE_PROVIDER).unwrap(),
                 "test.provider"
@@ -800,6 +823,7 @@ mod tests {
     fn ui_workflow() -> Workflow {
         Workflow::new()
             .with_id("m-ui")
+            .with_rn("orders:eu")
             .with_step(|step| {
                 step.with_id("approve")
                     .with_uses(TEST_PACKAGE, Vars::new())
@@ -912,11 +936,25 @@ mod tests {
         assert!(other_rx.recv_timeout(Duration::from_millis(200)).is_err());
     }
 
-    /// A user registry that knows alice and nothing else — enough for the
-    /// engine to install the emitter's fetch-request gate (`manages_users`),
-    /// whose `principal_of` answers alice's grant-free (scoped) policy.
+    /// A user registry with two known subjects — enough for the engine to
+    /// install the emitter's fetch-request and resource gates
+    /// (`manages_users`). Neither subject's `rn` patterns cover the run: the
+    /// act's owner still reads its render, a stranger must not.
     #[derive(Debug)]
     struct GateAcl;
+
+    fn scoped_policy(name: &str, patterns: &[&str]) -> crate::Principal {
+        crate::Principal::from_policy(&crate::UserPolicy {
+            name: name.to_string(),
+            enabled: true,
+            allow: Vec::new(),
+            deny: Vec::new(),
+            patterns: patterns.iter().map(|p| (*p).to_string()).collect(),
+            snapshot: HashMap::new(),
+            context: Default::default(),
+        })
+        .unwrap()
+    }
 
     #[async_trait::async_trait]
     impl crate::AccessControl for GateAcl {
@@ -933,7 +971,15 @@ mod tests {
         }
 
         async fn principal_of(&self, subject: &str) -> Option<crate::Principal> {
-            (subject == "alice").then(|| policy("alice", &[]))
+            match subject {
+                // the act's owner: admitted by ownership though her resource
+                // pattern does not cover the run
+                "alice" => Some(scoped_policy("alice", &["other:*"])),
+                // a known subject with a foreign resource grant: the render
+                // must stay out of her stream
+                "bob" => Some(scoped_policy("bob", &["other:*"])),
+                _ => None,
+            }
         }
 
         fn authenticate(
@@ -985,13 +1031,14 @@ mod tests {
         }
     }
 
-    /// A registry that manages users installs the emitter's fetch-request
-    /// gate — and the ui envelope stream names no snapshot scope, so the
-    /// scope check would withhold it from every subject without snapshot
-    /// grants, alice included. The gate must let `type: "ui"` through: the
-    /// render it carries was already admitted at `ui:fetch`.
+    /// The ui envelope stream is resource-gated per subscriber, exactly like
+    /// a workflow message: the act's owner reads its render even without the
+    /// run's `rn` grant, and a known subject with a foreign grant never sees
+    /// it. The fetch succeeded (the caller is the act's owner), so the
+    /// envelopes exist — the delivery gate, not the fetch, decides who gets
+    /// them.
     #[tokio::test(flavor = "multi_thread")]
-    async fn ui_stream_passes_the_fetch_gate_for_a_scoped_subject() {
+    async fn ui_stream_is_resource_gated_per_subscriber() {
         let engine = Engine::builder()
             .set_acl(Arc::new(GateAcl))
             .add_package::<UiTestPackage>()
@@ -1005,20 +1052,28 @@ mod tests {
             }))
             .unwrap();
 
-        // alice's subscription: the channel key names her subject, so the
-        // gate answers her grant-free scope policy for it
-        let options = ChannelOptions {
-            id: "alice/web".to_string(),
-            r#type: "ui".to_string(),
-            ..Default::default()
+        // both subscribe through the real transport path: the engine marks
+        // each channel with its subject, so the message-delivery gate answers
+        // that subject's resource policy
+        let subscribe = |subject: &str| {
+            let options = ChannelOptions {
+                id: format!("{subject}/web"),
+                r#type: "ui".to_string(),
+                ..Default::default()
+            };
+            let (tx, rx) = std::sync::mpsc::channel::<Message>();
+            engine
+                .subscription_channel(subject, &options)
+                .on_message(move |e| {
+                    let tx = tx.clone();
+                    async move {
+                        let _ = tx.send(e.inner().clone());
+                    }
+                });
+            rx
         };
-        let (tx, rx) = std::sync::mpsc::channel::<Message>();
-        engine.channel_with_options(&options).on_message(move |e| {
-            let tx = tx.clone();
-            async move {
-                let _ = tx.send(e.inner().clone());
-            }
-        });
+        let alice = subscribe("alice");
+        let bob = subscribe("bob");
 
         let pid = fixture
             .start_with_pid("pgate", Vars::new().with("amount", 800))
@@ -1028,7 +1083,7 @@ mod tests {
 
         crate::ui::fetch(
             &engine,
-            &policy("alice", &[]),
+            &scoped_policy("alice", &["other:*"]),
             Vars::new()
                 .with("pid", pid.as_str())
                 .with("tid", created.tid.as_str()),
@@ -1036,12 +1091,20 @@ mod tests {
         .await
         .unwrap();
 
-        let message = rx
+        let message = alice
             .recv_timeout(Duration::from_secs(5))
-            .expect("the ui envelope must pass the fetch gate");
+            .expect("the act's owner must receive the render");
         assert_eq!(message.r#type, "ui");
+        assert_eq!(message.rn.as_deref(), Some("orders:eu"));
+        assert_eq!(message.owner.as_deref(), Some("alice"));
         let envelope: JsonValue = message.inputs.get(WIRE_ENVELOPE).unwrap();
         assert_eq!(envelope, json!({"n": 1}));
+
+        assert!(
+            bob.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a subject without the run's rn grant and not the act's person \
+             must not receive the render"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1384,6 +1447,7 @@ mod tests {
             uses: None,
             owner: None,
             assignee: None,
+            rn: None,
             inputs: Vars::new(),
             ui: json!({}),
             args: Vars::new(),

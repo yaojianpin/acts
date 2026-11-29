@@ -172,10 +172,13 @@ dependencies = [
  "axum",
  "serde",
  "serde_json",
+ "serde_norway",
  "tokio",
  "tokio-stream",
  "tonic",
  "tower-http",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
