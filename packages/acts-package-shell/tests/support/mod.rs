@@ -10,7 +10,7 @@
 //! the directory it ran in, so a test that read them would race the sweeper.
 #![allow(dead_code)]
 
-use acts::{Config, Engine, KvStore, Principal, Signal, Vars, Workflow};
+use acts::{Config, Engine, KvStore, Principal, Signal, Variant, Vars, Workflow};
 use acts_acl::AclUsers;
 use acts_package_shell::ShellPackage;
 use std::path::{Path, PathBuf};
@@ -187,7 +187,12 @@ pub async fn deploy(engine: &Engine, principal: &Principal, mid: &str, script: &
 /// Deploy a workflow from its own text — for a test whose model needs more
 /// than the one step `deploy` builds: a second step, workflow-level vars.
 pub async fn deploy_text(engine: &Engine, principal: &Principal, yml: &str) {
-    let workflow = Workflow::from_yml(yml).unwrap();
+    // The terminal event reports the run's declared `exposes`, not its whole
+    // variable space: these suites read the shell act's `data` back from it,
+    // so every workflow the harness deploys exports that one name.
+    let workflow = Workflow::from_yml(yml)
+        .unwrap()
+        .with_expose(Variant::new().name("data"));
     engine
         .executor(principal)
         .model()

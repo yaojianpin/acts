@@ -8,7 +8,7 @@
 //! Each case is a real run through the engine — the package's `execute` is
 //! reached only that way — and reads the run's terminal event.
 
-use acts::{Config, Engine, Principal, Signal, Step, Vars, Workflow};
+use acts::{Config, Engine, Principal, Signal, Step, Variant, Vars, Workflow};
 use acts_package_nats::NatsPackage;
 use async_nats::Client;
 use futures_util::StreamExt;
@@ -129,7 +129,12 @@ async fn publish_and_subscribe_round_trip_messages() {
     let (engine, ended) = engine(&url, 5_000, 2).await;
     let principal = Principal::unrestricted();
 
-    let mut sub = Workflow::new().with_id("nats_sub");
+    // The run's outputs are the explicit `exposes` contract: what the
+    // subscription received rides the terminal event only when the workflow
+    // exports it.
+    let mut sub = Workflow::new()
+        .with_id("nats_sub")
+        .with_expose(Variant::new().name("data"));
     sub.steps.push(acts::Step::new().with_id("s1").with_uses(
         "acts.app.pubsub.nats",
         json!({ "mode": "sub", "subject": sub_subject.clone() }).into(),
@@ -181,15 +186,13 @@ async fn a_non_json_payload_arrives_as_a_string() {
     let (engine, ended) = engine(&url, 5_000, 1).await;
     let principal = Principal::unrestricted();
 
-    start(
-        &engine,
-        &principal,
-        &act(
-            "nats_raw_sub",
-            json!({ "mode": "sub", "subject": subject.clone() }),
-        ),
+    // the payload rides the terminal event only when the workflow exports it
+    let workflow = act(
+        "nats_raw_sub",
+        json!({ "mode": "sub", "subject": subject.clone() }),
     )
-    .await;
+    .with_expose(Variant::new().name("data"));
+    start(&engine, &principal, &workflow).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     client.publish(subject, "not json".into()).await.unwrap();
     client.flush().await.unwrap();
