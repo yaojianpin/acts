@@ -41,7 +41,7 @@ impl ProcessExecutor {
     #[instrument(skip(self, options), fields(mid = %mid))]
     pub async fn start(&self, mid: &str, options: Vars) -> Result<RunHandle> {
         self.principal.check(START)?;
-        // The run inherits the caller's authority — the snapshot scopes it may
+        // The run inherits the caller's authority — the owner context it may
         // read and the workdir root its directory is made under — and never a
         // wider one, so two callers of the same model read what they own.
         self.start_as_owner(mid, options, &self.principal.scope_policy())

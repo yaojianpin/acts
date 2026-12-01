@@ -44,7 +44,7 @@ A started run is one aggregate; a client action (`act:*`, `proc:*`) is re-planne
 - **Stores** — implement `KvStore` (see `crates/acts-store/src`) or use the embedded and SQL backends.
 - **Packages** — declare `uses` in YAML and implement effects in Rust, JavaScript, HTTP, shell or state; see `examples/custom_package` and `packages/`.
 - **Plugins and channels** — gRPC, web and NATS integrations under `plugins/`, with delivery and transport seams in the kernel.
-- **Control** — roles and principals via `acts-acl`, snapshots and sealed values via the snapshot manager, expressions via `acts-expr`.
+- **Control** — roles and principals via `acts-acl`, secure variables via provider registrations (`snap:add`) and the env resolver, expressions via `acts-expr`.
 
 ## Performance and stress gates
 
@@ -599,7 +599,7 @@ acts:
   - [x] in-flight run cap (`cache_cap`)
   - [x] plugin register
   - [x] package register
-  - [x] snapshot register
+  - [x] secure-variable provider register (`snap:add`)
   - [x] message channel
 
 - triggers

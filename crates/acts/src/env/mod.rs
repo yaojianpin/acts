@@ -252,6 +252,73 @@ impl Environment {
         Some(data)
     }
 
+    /// Resolve the secure (`snap`) variables this evaluation references.
+    ///
+    /// The run's sealed owner context names the provider (`context.provider`);
+    /// only a registered provider that lists the variable opens the path. A
+    /// value the run's own scope already carries is read directly, otherwise
+    /// one bounded `req` asks the provider and the answer is sealed for this
+    /// evaluation only. Values are never persisted.
+    pub(crate) async fn resolve(&self, ctx: &Context) -> Result<()> {
+        let owner = ctx.proc.owner_scope();
+        let Some(provider) = owner
+            .context
+            .get("provider")
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(());
+        };
+        let Some(registered) = ctx.runtime.snap_registry().get(provider) else {
+            return Ok(());
+        };
+        if registered.vars.is_empty() {
+            return Ok(());
+        }
+
+        // The credentials the request carries are parsed once, here: the
+        // provider key already selected the registration, and the token is
+        // forwarded to it for its own user check.
+        let token = owner.context.get("token").cloned().unwrap_or_default();
+        let declared = ctx.task().declaration_json();
+        let mut scope = None;
+        for name in &registered.vars {
+            if !crate::snapshot::referenced(&declared, name) || ctx.task().has_sealed_local(name) {
+                continue;
+            }
+            if let Some(value) = crate::snapshot::direct_value(ctx, &owner, name) {
+                ctx.task().set_sealed(name, value);
+                continue;
+            }
+            let user_scope = scope
+                .get_or_insert_with(|| crate::snapshot::user_scope(&owner))
+                .clone();
+            let data = crate::snapshot::snap_fetch(
+                &ctx.runtime,
+                ctx.proc.id(),
+                &registered,
+                name,
+                user_scope,
+                token.clone(),
+            )
+            .await;
+            match data {
+                Some(data) => ctx.task().set_sealed(name, data),
+                None => match registered.on_missing {
+                    crate::MissingParamAction::Skip => continue,
+                    crate::MissingParamAction::Error => {
+                        return Err(ActError::Runtime(format!(
+                            "snap variable '{name}' was not answered by provider \
+                             '{}' within {} ms",
+                            registered.provider, registered.timeout_ms
+                        )));
+                    }
+                },
+            }
+        }
+        Ok(())
+    }
+
     /// Evaluate an expression, returning the value deserialized into `T`.
     ///
     /// The engine's `$`-prefixed built-ins (`$env`, `$get`, `$profile`, …) are

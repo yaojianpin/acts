@@ -1,11 +1,10 @@
 use crate::{
-    AccessControl, ActFunction, ActPackage, ActPlugin, ActUserVar, ChannelOptions, Config, Message,
-    Principal, Signal, Vars,
+    AccessControl, ActFunction, ActPackage, ActPlugin, ActUserVar, Channel, ChannelOptions, Config,
+    Message, Principal, Signal, Vars,
     builder::EngineBuilder,
-    export::{Channel, Executor},
+    export::Executor,
     package::{self, ActPackageRegister},
     scheduler::Runtime,
-    snapshot::SnapshotManager,
 };
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio_util::sync::CancellationToken;
@@ -200,22 +199,18 @@ impl Engine {
         }
     }
 
-    /// Register a snapshot variable at the engine level — the in-process twin
-    /// of a provider package's `pack:publish` metadata (`options.var`).
-    /// `provider` is the publishing package id (`None` — global); the
-    /// `(name, provider)` pair is the conflict key: the same provider twice
-    /// is refused, another provider joins the variable's provider list and
-    /// must declare the same pull parameters. A run whose sealed context
-    /// names the provider is served by it; the rest fall back to the global
-    /// registration.
-    pub fn register_snap(
-        &self,
-        name: &str,
-        options: crate::SnapshotOptions,
-        provider: Option<&str>,
-    ) -> crate::Result<()> {
-        self.runtime.register_snap(name, options, provider)?;
-        Ok(())
+    /// Register the secure-variable provider an in-process embedder wants to
+    /// serve — the twin of `snap:add`. The registration persists in the
+    /// `snap` collection and replays on engine start; the supplied secret is
+    /// hashed, and the same secret is required to update or remove it.
+    pub async fn register_snap(&self, spec: crate::SnapProviderSpec) -> crate::Result<()> {
+        self.runtime.add_snap_provider(spec).await
+    }
+
+    /// Remove one secure-variable provider after verifying its secret — the
+    /// twin of `snap:rm`.
+    pub async fn remove_snap(&self, provider: &str, secret: &str) -> crate::Result<()> {
+        self.runtime.remove_snap_provider(provider, secret).await
     }
 
     /// The engine's operations, bound to `principal`.
@@ -225,7 +220,7 @@ impl Engine {
     /// and `proc().start()` included — so an embedder reaches the engine
     /// through exactly the policy a transport caller does. What the principal
     /// may start is what its runs may read: `proc().start()` seals the
-    /// principal's [`crate::ScopePolicy`] (snapshot scopes and workdir root)
+    /// principal's [`crate::ScopePolicy`] (owner context and workdir root)
     /// into the process it starts.
     ///
     /// Use [`Engine::anonymous`] for a request that carries no token, or
@@ -254,11 +249,6 @@ impl Engine {
     /// unmarked channel is an engine-side read and stays ungated.
     pub fn subscription_channel(&self, subject: &str, options: &ChannelOptions) -> Arc<Channel> {
         Arc::new(Channel::subscription(&self.runtime, subject, options))
-    }
-
-    /// Snapshot manager for feeding snapshot-backed sealed data.
-    pub fn snapshot(&self) -> Arc<SnapshotManager> {
-        Arc::new(SnapshotManager::new(&self.runtime))
     }
 
     /// The unknown effects of one run, in operation order (A1c).
@@ -445,7 +435,12 @@ impl Engine {
         // channel's delivery rows, and the same channel key re-registering
         // (a reconnecting client, a restarted server) hands the backlog
         // over. Rows nobody resumed within the stale horizon are swept.
-        load_persisted_subscriptions(&self.runtime).await;
+        crate::channel::load_channels(&self.runtime).await;
+        // Snapshot variable registrations survive the process: the rows
+        // replay into the in-memory registry, so a restart does not
+        // silently un-register every variable (the cache itself rebuilds
+        // from the message bus or the next fetch).
+        crate::snapshot::load_snaps(&self.runtime).await?;
         tracing::info!(phase = "building");
 
         // A registry that manages users also gates the fetch requests: a
@@ -475,15 +470,26 @@ impl Engine {
                         let Some(principal) = acl.principal_of(subject).await else {
                             return false;
                         };
-                        let target = msg.uses.as_deref().unwrap_or_default();
-                        let scope = msg.inputs.get::<String>("scope").unwrap_or_default();
-                        match principal.check_scope(target, &scope) {
-                            Ok(()) => true,
-                            Err(err) => {
-                                tracing::debug!(chan = %chan_id, error = %err, "req withheld");
-                                false
+                        // A secure-variable fetch is admitted only to the
+                        // provider it names: the subscriber's context must
+                        // carry the same `provider`. An unrestricted caller
+                        // (the engine's own, or a disabled ACL) passes.
+                        if msg.r#type == "req" {
+                            let provider = msg.uses.as_deref().unwrap_or_default();
+                            let named = principal.context().get("provider");
+                            if principal.is_unrestricted()
+                                || named.map(String::as_str) == Some(provider)
+                            {
+                                return true;
                             }
+                            tracing::debug!(
+                                chan = %chan_id,
+                                provider,
+                                "snap req withheld from a subscriber of another provider"
+                            );
+                            return false;
                         }
+                        true
                     }) as Pin<Box<dyn Future<Output = bool> + Send>>
                 },
             )));
@@ -611,68 +617,6 @@ impl Engine {
         }
 
         Ok(())
-    }
-}
-
-/// The store's subscription rows, back into the delivery registry: the
-/// durable publisher matches an absent subscriber exactly like a live
-/// channel (the message-delivery gate answers its subject's grants), the
-/// retry timer keeps the delivery rows it owns, and a re-registration of
-/// the same channel key hands the backlog over. A row whose subscriber has
-/// not returned within [`crate::store::data::Channel::STALE_AFTER_MILLIS`]
-/// is swept instead — a client that never comes back must not accumulate
-/// delivery work forever.
-async fn load_persisted_subscriptions(runtime: &Arc<Runtime>) {
-    let store = runtime.store();
-    let subscriptions = store.collection::<crate::store::data::Channel>();
-    let rows = match subscriptions.query_all(&crate::query::Query::new()).await {
-        Ok(rows) => rows,
-        Err(err) => {
-            tracing::warn!(error = %err, "persisted subscriptions failed to load");
-            return;
-        }
-    };
-    let now = crate::utils::time::time_millis();
-    let mut loaded = 0usize;
-    let mut swept = 0usize;
-    for row in rows {
-        if now.saturating_sub(row.update_time) > crate::store::data::Channel::STALE_AFTER_MILLIS {
-            tracing::info!(chan = %row.id, subject = %row.subject, "stale subscription swept");
-            let _ = subscriptions.delete(&row.id).await;
-            swept += 1;
-            continue;
-        }
-        // Rebuild the declared filters the reconnecting client would
-        // register — the persisted copy matches the same messages.
-        let options: Vars = serde_json::from_str(&row.options).unwrap_or_default();
-        let glob = crate::export::glob_set(&row.r#type, &row.state, &row.uses, &row.rn, &options);
-        runtime
-            .delivery_targets()
-            .register(crate::event::DeliveryTarget {
-                chan_id: row.id.clone(),
-                // The pattern rides every delivery row the target creates;
-                // rebuild it the way a live channel's `ChannelOptions`
-                // spells it, so a row written by either side reads the same.
-                pattern: crate::export::ChannelOptions {
-                    id: row.id.clone(),
-                    ack: row.ack,
-                    r#type: row.r#type.clone(),
-                    state: row.state.clone(),
-                    uses: row.uses.clone(),
-                    rn: row.rn.clone(),
-                    options,
-                }
-                .pattern(),
-                ack: row.ack,
-                subject: Some(row.subject.clone()),
-                matches: Arc::new(move |msg: &crate::Message| {
-                    crate::export::is_match(&glob, &crate::Event::from_inner(msg.clone()))
-                }),
-            });
-        loaded += 1;
-    }
-    if loaded > 0 || swept > 0 {
-        tracing::info!(loaded, swept, "persisted subscriptions restored");
     }
 }
 

@@ -794,125 +794,121 @@ fn engine_builder_set_store_duplicate() {
         .set_store(Arc::new(MemoryStore::new()));
 }
 
-/// A run whose authority does not own the scope its act wants to seal fails
-/// instead of waiting forever.
-///
-/// The start operation resolves the act's scope first; a seal refusal there is
-/// handed to the act's own operation (the state table, like the legacy sequence,
-/// only decides a failure from a started act). `acts.core.irq` waits for a
-/// client and never executes a package, so that operation must prepare the scope
-/// anyway — otherwise the refusal has no operation left to land on and the run
-/// stays `Running` with no failure and no message (the wedge this pins).
+/// A provider registration is update-only with the secret it was created
+/// with: the same secret may change the variable list; another is refused.
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_run_that_cannot_seal_fails_instead_of_waiting() {
+async fn snap_registration_updates_require_the_same_secret() {
     let engine = Engine::builder().start().await.unwrap();
     engine
-        .runtime()
-        .register_snap("profile", crate::SnapshotOptions::per_proc(), None)
-        .unwrap();
-    engine
-        .snapshot()
-        .upsert("profile", "", 1, Vars::new().with("val", 1))
-        .unwrap();
-
-    let workflow = Workflow::new().with_id("seal-denied").with_step(|step| {
-        step.with_id("step1")
-            .with_uses(USES_IRQ, Vars::new().with("key", "test"))
-    });
-    let pid = utils::longid();
-    let started = engine
-        .runtime()
-        .start(&workflow, Vars::new().with("pid", &pid))
+        .register_snap(
+            crate::SnapProviderSpec::new(
+                "t1",
+                vec!["profile".to_string()],
+                3000,
+                crate::MissingParamAction::Skip,
+                "s3cret",
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
-    assert_eq!(started, pid);
 
-    // The run settles (no client ever answers) and the failing act carries
-    // the refusal.
-    let mut settled = false;
-    for _ in 0..200 {
-        let run = engine.runtime().read_proc(&pid).await.unwrap();
-        if let Some(run) = run
-            && run.state() == Some(crate::scheduler::TaskState::Failed)
-        {
-            settled = true;
-            // The failing act carries the refusal, and so does every ancestor
-            // the error walk decided — the legacy `parent.set_err` wrote the
-            // same code/message up the chain, so the run's own error names what
-            // failed.
-            for (tid, err) in run
-                .tasks()
-                .iter()
-                .map(|task| (task.tid().to_string(), task.err()))
-                .collect::<Vec<_>>()
-            {
-                assert!(
-                    err.clone()
-                        .is_some_and(|err| err.message.contains("is not owned by subject")),
-                    "task {tid} must carry the refusal: {err:?}"
-                );
-            }
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(
-        settled,
-        "the refused seal must fail the run, not leave it waiting"
-    );
-    // The cache still holds the value: it was the authority that did not.
-    assert_eq!(engine.snapshot().read("profile", "").unwrap().rev, 1);
-    engine.close().await;
-}
-#[serial]
-#[tokio::test(flavor = "multi_thread")]
-async fn snapshot_rejects_unrepresentable_ttl() {
-    // the variable-registration path (the only publish-facing one) validates
-    // and refuses, plus the exact boundary accepted
-    let engine = Engine::builder().start().await.unwrap();
-    for ttl in [u64::MAX, crate::MAX_TTL_SECS + 1] {
-        let Err(err) = engine.runtime().register_snap(
-            "profile",
-            crate::SnapshotOptions::default().with_ttl(ttl),
-            Some("acts.test.profile"),
-        ) else {
-            panic!("ttl {ttl} must be refused");
-        };
-        assert!(
-            matches!(err, crate::ActError::Config(_)),
-            "ttl {ttl}: {err}"
-        );
-    }
+    // the same secret updates the variable list
     engine
-        .runtime()
         .register_snap(
-            "profile",
-            crate::SnapshotOptions::default().with_ttl(crate::MAX_TTL_SECS),
-            Some("acts.test.profile"),
+            crate::SnapProviderSpec::new(
+                "t1",
+                vec!["profile".to_string(), "securets".to_string()],
+                1500,
+                crate::MissingParamAction::Error,
+                "s3cret",
+            )
+            .unwrap(),
         )
+        .await
         .unwrap();
+    let row = engine.runtime().snap_registry().get("t1").unwrap();
+    assert!(row.serves("securets"));
+    assert_eq!(row.timeout_ms, 1500);
+    assert!(matches!(row.on_missing, crate::MissingParamAction::Error));
+    assert_ne!(row.secret, "s3cret");
+
+    // a different secret is refused
+    let err = engine
+        .register_snap(
+            crate::SnapProviderSpec::new(
+                "t1",
+                vec!["profile".to_string()],
+                3000,
+                crate::MissingParamAction::Skip,
+                "other",
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, crate::ActError::Denied(_)), "{err}");
+    assert_eq!(
+        engine
+            .runtime()
+            .snap_registry()
+            .get("t1")
+            .unwrap()
+            .timeout_ms,
+        1500,
+        "a refused update leaves the registration untouched"
+    );
     engine.close().await;
 }
 
+/// The registration persists in the `snap` collection and replays on start;
+/// removal verifies the secret and an unknown provider is `NotFound`.
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
-async fn snapshot_manager_remove_requires_registration() {
-    let engine = Engine::builder().start().await.unwrap();
-
-    // upsert auto-registers the target, so the tombstone applies
-    engine
-        .snapshot()
-        .upsert("auto", "", 1, Vars::new().with("a", 1))
+async fn snap_providers_persist_and_remove_with_the_secret() {
+    let store = Arc::new(MemoryStore::new());
+    let engine = Engine::builder()
+        .set_store(store.clone())
+        .start()
+        .await
         .unwrap();
-    engine.snapshot().remove("auto", "").unwrap();
-    assert!(engine.snapshot().read("auto", "").is_none());
+    engine
+        .register_snap(
+            crate::SnapProviderSpec::new(
+                "tenant-a",
+                vec!["profile".to_string(), "securets".to_string()],
+                5000,
+                crate::MissingParamAction::Skip,
+                "registration-secret",
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    engine.close().await;
 
-    // a target the engine never registered is a wiring error, not a no-op
-    let err = engine.snapshot().remove("missing", "").unwrap_err();
-    assert!(matches!(err, crate::ActError::NotFound(_)), "got: {err}");
-    assert!(err.to_string().contains("missing"), "got: {err}");
+    // a fresh engine over the same store replays the registration
+    let engine = Engine::builder().set_store(store).start().await.unwrap();
+    let row = engine.runtime().snap_registry().get("tenant-a").unwrap();
+    assert!(row.serves("profile"));
+    assert!(row.serves("securets"));
+    assert_eq!(row.timeout_ms, 5000);
 
+    let err = engine.remove_snap("tenant-a", "wrong").await.unwrap_err();
+    assert!(matches!(err, crate::ActError::Denied(_)), "{err}");
+    assert!(engine.runtime().snap_registry().get("tenant-a").is_some());
+
+    engine
+        .remove_snap("tenant-a", "registration-secret")
+        .await
+        .unwrap();
+    assert!(engine.runtime().snap_registry().get("tenant-a").is_none());
+    let err = engine
+        .remove_snap("tenant-a", "registration-secret")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, crate::ActError::NotFound(_)), "{err}");
     engine.close().await;
 }
 

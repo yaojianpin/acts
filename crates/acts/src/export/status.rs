@@ -495,7 +495,6 @@ const ROOT_KEYS: &[&str] = &[
     "projection_interval_secs",
     "trigger_interval_secs",
     "retry_interval_secs",
-    "snapshot_interval_secs",
     "ready_batch",
     "recovery_batch",
     "outbox_batch",

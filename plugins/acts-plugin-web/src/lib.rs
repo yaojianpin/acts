@@ -233,15 +233,8 @@ impl WebPlugin {
             .route("/pack", capped("/pack", post(routes::pack_get)))
             .route("/msg/sse", capped("/msg/sse", get(sse::sse)))
             .route("/msg/ack", capped("/msg/ack", post(sse::ack)))
-            .route(
-                "/snap/upsert",
-                capped("/snap/upsert", post(routes::snap_upsert)),
-            )
-            .route(
-                "/snap/remove",
-                capped("/snap/remove", post(routes::snap_remove)),
-            )
-            .route("/snap/get", capped("/snap/get", post(routes::snap_get)))
+            .route("/snap/add", capped("/snap/add", post(routes::snap_add)))
+            .route("/snap/rm", capped("/snap/rm", post(routes::snap_rm)))
             .route("/snap/ls", capped("/snap/ls", post(routes::snap_ls)))
             .route(
                 "/snap/reply",

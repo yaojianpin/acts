@@ -202,43 +202,44 @@ pub struct PackageIdRequest {
     pub id: String,
 }
 #[derive(Debug, Deserialize)]
-pub struct SnapUpsert {
-    /// snapshot target name, e.g. profile
-    pub name: String,
-    /// scope key of the snapshot
+pub struct SnapAdd {
+    /// provider identity (a tenant id, a unit id, …)
+    pub provider: String,
+    /// variable names the provider answers
+    pub vars: Vec<String>,
+    /// fetch wait bound in milliseconds (100..=30000)
     #[serde(default)]
-    pub scope: Option<String>,
-    /// monotonic revision of the value
-    pub rev: u64,
-    /// snapshot data object
-    pub data: acts::Vars,
+    pub timeout_ms: Option<u64>,
+    /// what a fetch timeout does: `skip` (default) or `error`
+    #[serde(default)]
+    pub on_missing: Option<String>,
+    /// registration secret; only its hash is stored
+    pub secret: String,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct SnapRef {
-    /// snapshot target name, e.g. profile
-    pub name: String,
-    /// scope key of the snapshot
-    #[serde(default)]
-    pub scope: Option<String>,
+pub struct SnapRm {
+    /// provider identity
+    pub provider: String,
+    /// the secret the registration was created with
+    pub secret: String,
 }
 
-/// The answer to a snapshot fetch (`snap:reply`): the request id the provider
-/// received, the target/scope it answers for (its caller must own that scope,
-/// exactly like a feed write) and the value with its revision.
+/// The answer to a secure-variable fetch (`snap:reply`): the request id the
+/// provider received and the value to seal.
 #[derive(Debug, Deserialize)]
 pub struct SnapReply {
     /// the fetch request id (`Message.id` of the `req` event)
     pub req_id: String,
-    /// snapshot target name, e.g. profile
-    pub name: String,
-    /// scope key the value answers for
-    #[serde(default)]
-    pub scope: Option<String>,
-    /// monotonic revision of the value
-    pub rev: u64,
-    /// snapshot data object
+    /// the value the waiting evaluation seals
     pub data: acts::Vars,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SnapList {
+    /// answer only this provider
+    #[serde(default)]
+    pub provider: Option<String>,
 }
 
 pub async fn pack_list(
@@ -344,77 +345,60 @@ pub async fn pack_get(
     .await
 }
 
-/// Update or insert one snapshot value (feed write). Delegates to the shared
-/// dispatch table (`acts::actions`) — the same code the gRPC and NATS
-/// transports run — so the caller's scope ownership rule applies here exactly
-/// as it does over the other transports.
-pub async fn snap_upsert(
+/// Register or update one secure-variable provider (`snap:add`).
+pub async fn snap_add(
     State(state): State<Arc<Engine>>,
     Extension(principal): Extension<Principal>,
-    Json(req): Json<SnapUpsert>,
+    Json(req): Json<SnapAdd>,
 ) -> Result<impl IntoResponse, AppError> {
-    let scope = req.scope.clone().unwrap_or_default();
-    let payload = acts::Vars::new()
-        .with("name", req.name.clone())
-        .with("scope", scope)
-        .with("rev", req.rev)
-        .with("data", req.data);
-    call(&state, &principal, "snap:upsert", payload).await
+    let mut payload = acts::Vars::new()
+        .with("provider", req.provider)
+        .with("vars", req.vars)
+        .with("secret", req.secret);
+    if let Some(timeout_ms) = req.timeout_ms {
+        payload = payload.with("timeout_ms", timeout_ms);
+    }
+    if let Some(on_missing) = req.on_missing {
+        payload = payload.with("on_missing", on_missing);
+    }
+    call(&state, &principal, "snap:add", payload).await
 }
 
-/// Remove one snapshot value (tombstone).
-pub async fn snap_remove(
+/// Remove one secure-variable provider (`snap:rm`).
+pub async fn snap_rm(
     State(state): State<Arc<Engine>>,
     Extension(principal): Extension<Principal>,
-    Json(req): Json<SnapRef>,
+    Json(req): Json<SnapRm>,
 ) -> Result<impl IntoResponse, AppError> {
-    let scope = req.scope.clone().unwrap_or_default();
     let payload = acts::Vars::new()
-        .with("name", req.name.clone())
-        .with("scope", scope);
-    call(&state, &principal, "snap:remove", payload).await
+        .with("provider", req.provider)
+        .with("secret", req.secret);
+    call(&state, &principal, "snap:rm", payload).await
 }
 
-/// Query one snapshot value by name and scope. A scope without a value
-/// answers `data: null` (the same wire shape the other transports return).
-pub async fn snap_get(
-    State(state): State<Arc<Engine>>,
-    Extension(principal): Extension<Principal>,
-    Json(req): Json<SnapRef>,
-) -> Result<impl IntoResponse, AppError> {
-    let scope = req.scope.clone().unwrap_or_default();
-    let payload = acts::Vars::new()
-        .with("name", req.name.clone())
-        .with("scope", scope);
-    call(&state, &principal, "snap:get", payload).await
-}
-
-/// Query every scope of one snapshot target the caller's subject owns.
+/// List the registered secure-variable providers (never their secret hash).
 pub async fn snap_ls(
     State(state): State<Arc<Engine>>,
     Extension(principal): Extension<Principal>,
-    Json(req): Json<SnapRef>,
+    Json(req): Json<SnapList>,
 ) -> Result<impl IntoResponse, AppError> {
-    let payload = acts::Vars::new().with("name", req.name.clone());
+    let mut payload = acts::Vars::new();
+    if let Some(provider) = req.provider {
+        payload = payload.with("provider", provider);
+    }
     call(&state, &principal, "snap:ls", payload).await
 }
 
-/// Answer a snapshot fetch (`snap:reply`). Delegates to the shared dispatch
-/// table like every snapshot route: the caller must own the scope it answers
-/// for, the value lands under the same revision guard a push feed uses, and
-/// the waiting prepare is woken. `data: false` in the answer means nobody
-/// waits on the request id anymore — the value still took effect.
+/// Answer one secure-variable fetch (`snap:reply`). The engine hands the data
+/// to the waiting evaluation; nothing is stored. `data: false` means nobody
+/// waits on the request id anymore.
 pub async fn snap_reply(
     State(state): State<Arc<Engine>>,
     Extension(principal): Extension<Principal>,
     Json(req): Json<SnapReply>,
 ) -> Result<impl IntoResponse, AppError> {
-    let scope = req.scope.clone().unwrap_or_default();
     let payload = acts::Vars::new()
         .with("req_id", req.req_id)
-        .with("name", req.name)
-        .with("scope", scope)
-        .with("rev", req.rev)
         .with("data", req.data);
     call(&state, &principal, "snap:reply", payload).await
 }

@@ -10,5 +10,5 @@ publish = false
 [dependencies]
 tokio = { workspace = true }
 acts = { workspace = true }
-acts-proto = { workspace = true }
+acts-channel = { workspace = true }
 serde_json = { workspace = true }

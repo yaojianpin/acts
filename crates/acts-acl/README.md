@@ -3,8 +3,8 @@
 Store-backed users, passwords and login sessions for the
 [acts](https://crates.io/crates/acts) workflow engine.
 
-The engine enforces one thing: `acts::Principal` answers whether an action,
-a snapshot scope and a resource name are allowed. Who becomes which principal
+The engine enforces one thing: `acts::Principal` answers whether an action
+and a resource name are allowed. Who becomes which principal
 is this crate's business — a user registry and a session registry kept in the
 engine's own store, verified passwords, and session tokens with an expiry and
 a single-use refresh. `UserAcl` is the engine's
@@ -101,7 +101,8 @@ Change the admin's password — or anything else about it — with `acl:setuser`
 An operator writes users with the `acl:setuser` action, whose payload is an
 `acts::UserSpec`: `enabled`, passwords to add and to remove by plaintext,
 `force_logout`, and the `allow`/`deny` command or catalog patterns, the `rn`
-patterns and the per-target snapshot scopes. A user's grants are stored on the
+patterns and the legacy per-target snapshot scopes (stored, but no longer
+consulted by the secure-variable path). A user's grants are stored on the
 row and compiled into a principal through `acts::UserPolicy` and
 `acts::Principal::from_policy`, so a malformed policy is refused when the user
 is written rather than silently ignored at request time.

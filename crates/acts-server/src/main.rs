@@ -267,8 +267,6 @@ mod tests {
         // `[acl] max_sessions` is a number: a string makes engine
         // construction fail with a config error — after the store (and its
         // lease) are open, which is exactly the window the release covers.
-        // (A stale `[[snapshot]]` section no longer fails anything: it is a
-        // migration warning.)
         let config = load(
             &dir,
             &format!(

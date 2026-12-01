@@ -155,9 +155,8 @@ pub fn route_action(path: &str) -> Option<String> {
         "/pack" => "pack:get",
         "/msg/sse" => "msg:sub",
         "/msg/ack" => "msg:ack",
-        "/snap/upsert" => "snap:upsert",
-        "/snap/remove" => "snap:remove",
-        "/snap/get" => "snap:get",
+        "/snap/add" => "snap:add",
+        "/snap/rm" => "snap:rm",
         "/snap/ls" => "snap:ls",
         "/snap/reply" => "snap:reply",
         other => {

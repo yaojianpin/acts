@@ -201,34 +201,30 @@ async fn commands_render_the_answers_of_a_real_server() {
         let out = task::get(&mut cli, "p1", &tid).await?;
         assert!(out.contains(&tid), "unexpected task: {out}");
 
-        // snapshot: an unregistered target is created by the first upsert
-        let out = snap::upsert(&mut cli, "profile", "u1", 3, &json!({"rate_limit": 100})).await?;
-        assert!(out.contains("updated (rev 3)"), "unexpected upsert: {out}");
+        // snapshot: a provider registration is added, listed and removed
+        let out = snap::add(
+            &mut cli,
+            "tenant-a",
+            &["profile".to_string(), "securets".to_string()],
+            Some(1500),
+            Some("skip"),
+            "registration-secret",
+        )
+        .await?;
+        assert!(out.contains("registered"), "unexpected add: {out}");
 
-        let out = snap::get(&mut cli, "profile", "u1").await?;
+        let out = snap::ls(&mut cli, Some("tenant-a")).await?;
         assert!(
-            out.contains("rate_limit: 100"),
-            "unexpected snapshot: {out}"
+            !out.contains("no snap providers"),
+            "a registered provider must be listed: {out}"
         );
 
-        let out = snap::ls(&mut cli, "profile").await?;
+        let out = snap::rm(&mut cli, "tenant-a", "registration-secret").await?;
+        assert!(out.contains("removed"), "unexpected rm: {out}");
+        let out = snap::ls(&mut cli, None).await?;
         assert!(
-            !out.contains("no snapshot data"),
-            "a written scope must be listed: {out}"
-        );
-
-        let out = snap::remove(&mut cli, "profile", "u1").await?;
-        assert!(out.contains("removed"), "unexpected remove: {out}");
-        let out = snap::get(&mut cli, "profile", "u1").await?;
-        assert!(
-            out.contains("snapshot not found"),
-            "unexpected snapshot: {out}"
-        );
-
-        let out = snap::ls(&mut cli, "nothing").await?;
-        assert!(
-            out.contains("no snapshot data"),
-            "an empty target must say so: {out}"
+            out.contains("no snap providers"),
+            "an empty registry must say so: {out}"
         );
 
         // a settled model is gone once it is removed
@@ -482,9 +478,9 @@ async fn a_refusal_names_the_action_and_the_message() {
         assert!(text.contains("task:get"), "unexpected error: {text}");
 
         // a snapshot remove never registers its target, unlike an upsert
-        let err = snap::remove(&mut cli, "nothing", "u1").await.unwrap_err();
+        let err = snap::rm(&mut cli, "nothing", "secret").await.unwrap_err();
         let text = format!("{err:#}");
-        assert!(text.contains("snap:remove"), "unexpected error: {text}");
+        assert!(text.contains("snap:rm"), "unexpected error: {text}");
         assert!(
             text.contains("is not registered"),
             "unexpected error: {text}"

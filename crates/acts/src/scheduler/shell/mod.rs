@@ -161,7 +161,7 @@ pub(crate) use model::ProcessSpec;
 #[cfg(test)]
 pub(crate) use scope::headless_scope;
 pub use scope::{Scope, ScopeNode, ScopeSpec, ScopeTask};
-pub(crate) use snapshot::SnapshotRegistry;
+pub(crate) use snapshot::SnapRegistry;
 pub(crate) use timers::TimerGuider;
 
 const OWNER: &str = "kernel-host";
@@ -1269,7 +1269,6 @@ impl Workers {
         let mut projection_ticker = tokio::time::interval(schedule.projection);
         let mut trigger_ticker = tokio::time::interval(schedule.trigger);
         let mut retry_ticker = tokio::time::interval(schedule.retry);
-        let mut snapshot_ticker = tokio::time::interval(schedule.snapshot);
         for ticker in [
             &mut ready_ticker,
             &mut recovery_ticker,
@@ -1277,7 +1276,6 @@ impl Workers {
             &mut projection_ticker,
             &mut trigger_ticker,
             &mut retry_ticker,
-            &mut snapshot_ticker,
         ] {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         }
@@ -1481,12 +1479,6 @@ impl Workers {
                     let timers = self.timer_guider.read().clone();
                     if let Some(timers) = timers {
                         timers.retry_tick().await;
-                    }
-                }
-                _ = snapshot_ticker.tick() => {
-                    let timers = self.timer_guider.read().clone();
-                    if let Some(timers) = timers {
-                        timers.purge_tick().await;
                     }
                 }
                 id = wake_rx.recv() => {

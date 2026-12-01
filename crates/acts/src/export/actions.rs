@@ -32,7 +32,7 @@ pub enum Error {
     /// No token, or a token that selects no role, under an enabled ACL.
     Unauthenticated(String),
     /// Authenticated caller without the right to run the action (or to name
-    /// the snapshot scope it targets).
+    /// the secure-variable provider it targets).
     Denied(String),
     /// The row the caller read moved before its conditional write landed —
     /// re-read and retry. Transports answer 409 / `aborted`.
@@ -100,6 +100,7 @@ fn value<T: serde::Serialize>(r: crate::Result<T>) -> Ret {
 }
 
 /// Map a unit engine result to the action protocol's `true` value.
+#[cfg(test)]
 fn unit_ok(r: crate::Result<()>) -> Ret {
     value(r.map(|_| json!(true)))
 }
@@ -130,6 +131,7 @@ fn acl_error(err: crate::ActError) -> Error {
         | crate::ActError::Action(msg) => Error::Invalid(msg),
         crate::ActError::Unauthenticated(msg) => Error::Unauthenticated(msg),
         crate::ActError::Denied(msg) => Error::Denied(msg),
+        crate::ActError::NotFound(msg) => Error::NotFound(msg),
         crate::ActError::Conflict(msg) => Error::Conflict(msg),
         crate::ActError::QueueFull => {
             Error::ResourceExhausted("scheduler queue is full".to_string())
@@ -159,11 +161,10 @@ pub async fn apply(engine: &Engine, name: &str, options: Vars) -> Ret {
 /// `name` selects the operation; `options` is the payload. On success the
 /// returned value serializes exactly like the old gRPC `Message.data`.
 ///
-/// The action itself and every snapshot scope it names (or would return) are
-/// checked against the principal before anything runs; the operations that
-/// reach the executor are checked once more there, so an embedder calling
-/// [`Engine::executor`] directly is held to the same policy this table
-/// applies — see [`crate::acl`].
+/// The action itself is checked against the principal before anything runs;
+/// the operations that reach the executor are checked once more there, so an
+/// embedder calling [`Engine::executor`] directly is held to the same policy
+/// this table applies — see [`crate::acl`].
 pub async fn apply_as(
     engine: &Engine,
     principal: &crate::Principal,
@@ -406,7 +407,7 @@ pub async fn apply_as(
         "proc:start" => {
             let id = pop(&mut options, "id")?;
             // The executor seals this caller's authority into the run it
-            // starts — the snapshot scopes it may read and the workdir root
+            // starts — the owner context it may read (provider/token) and the workdir root
             // its directory is made under — and the scheduler re-checks that
             // authority at every seal. Nothing about either comes from the
             // request body.
@@ -536,93 +537,69 @@ pub async fn apply_as(
             // `proc:start` does.
             value(executor.evt().start(&id, &params).await)
         }
-        // snapshot — the requested scope must belong to the subject
-        "snap:upsert" => {
-            let target = pop(&mut options, "name")?;
-            let scope = options.get::<String>("scope").unwrap_or_default();
-            principal.check_scope(&target, &scope).map_err(deny)?;
-            let rev = options
-                .get::<u64>("rev")
-                .ok_or_else(|| Error::Invalid("rev is required".to_string()))?;
-            let data = options
-                .pop::<Vars>("data")
-                .ok_or_else(|| Error::Invalid("data is required".to_string()))?;
-            unit_ok(engine.snapshot().upsert(&target, &scope, rev, data))
+        // secure variables — registrations are control plane, the reply is
+        // the provider's data-plane answer
+        "snap:add" => {
+            let spec = crate::SnapProviderSpec::from_vars(&mut options).map_err(acl_error)?;
+            engine
+                .register_snap(spec)
+                .await
+                .map(|_| json!(true))
+                .map_err(acl_error)
         }
-        "snap:remove" => {
-            let target = pop(&mut options, "name")?;
-            let scope = options.get::<String>("scope").unwrap_or_default();
-            principal.check_scope(&target, &scope).map_err(deny)?;
-            unit_ok(engine.snapshot().remove(&target, &scope))
+        "snap:rm" => {
+            let provider = pop(&mut options, "provider")?;
+            let secret = pop(&mut options, "secret")?;
+            engine
+                .remove_snap(&provider, &secret)
+                .await
+                .map(|_| json!(true))
+                .map_err(acl_error)
         }
-        // The answer to a snapshot fetch: the replying provider must own the
-        // scope it answers for — the same gate a push feed (`snap:upsert`)
-        // passes — then the value lands in the cache under the same rev
-        // guard and the waiting prepare re-reads it. A `false` answer means
-        // nobody waits on the request id anymore (the leader timed out); the
-        // upserted value still took effect for future reads.
+        // The answer to a secure-variable fetch. The request id is the
+        // correlation; a replying principal whose own context names another
+        // provider cannot serve it. No value is stored: the waiting
+        // evaluation receives the data and seals it for itself.
         "snap:reply" => {
             let req_id = pop(&mut options, "req_id")?;
-            let target = pop(&mut options, "name")?;
-            let scope = options.get::<String>("scope").unwrap_or_default();
-            principal.check_scope(&target, &scope).map_err(deny)?;
-            let rev = options
-                .get::<u64>("rev")
-                .ok_or_else(|| Error::Invalid("rev is required".to_string()))?;
             let data = options
                 .pop::<Vars>("data")
                 .ok_or_else(|| Error::Invalid("data is required".to_string()))?;
-            engine
-                .snapshot()
-                .upsert(&target, &scope, rev, data)
-                .map_err(|err| Error::Internal(err.to_string()))?;
-            let resolved = engine.runtime().fetch_registry().resolve(&req_id);
-            tracing::debug!(req_id, target, scope, resolved, "snapshot fetch replied");
+            let answered_by = principal.context().get("provider").map(String::as_str);
+            // A caller whose context names no provider cannot answer a
+            // fetch, unless it is the engine's own unrestricted caller.
+            if answered_by.is_none() && !principal.is_unrestricted() {
+                return Ok(json!(false));
+            }
+            let resolved = engine
+                .runtime()
+                .fetch_registry()
+                .resolve(&req_id, answered_by, data);
+            tracing::debug!(req_id, resolved, "snap fetch replied");
             Ok(json!(resolved))
         }
-        "snap:get" => {
-            let target = pop(&mut options, "name")?;
-            let scope = options.get::<String>("scope").unwrap_or_default();
-            principal.check_scope(&target, &scope).map_err(deny)?;
-            match engine.snapshot().read(&target, &scope) {
-                Some(entry) => {
-                    let data = serde_json::to_value(entry.data)
-                        .map_err(|e| Error::Internal(e.to_string()))?;
-                    Ok(json!({
-                        "scope": scope,
-                        "rev": entry.rev,
-                        "timestamp": entry.timestamp,
-                        "data": data,
-                    }))
-                }
-                None => Ok(JsonValue::Null),
-            }
-        }
+        // The registrations, or one provider's registration. The secret hash
+        // is never answered.
         "snap:ls" => {
-            let target = pop(&mut options, "name")?;
-            // A listing answers only the scopes this subject owns — the
-            // others are filtered out rather than failing the whole call, so
-            // one tenant cannot enumerate the rest. A variable's registered
-            // provider packages travel with the answer (empty for a plain
-            // push target), so an operator can tell who serves it.
-            let providers = engine.runtime().snapshots.providers(&target);
+            let only = options.get::<String>("provider");
             let rows: Vec<JsonValue> = engine
-                .snapshot()
-                .list(&target)
+                .runtime()
+                .snap_registry()
+                .list()
                 .into_iter()
-                .filter(|(scope, _)| principal.check_scope(&target, scope).is_ok())
-                .map(|(scope, entry)| {
-                    let data = serde_json::to_value(entry.data)
-                        .map_err(|e| Error::Internal(e.to_string()))?;
-                    Ok(json!({
-                        "scope": scope,
-                        "rev": entry.rev,
-                        "timestamp": entry.timestamp,
-                        "data": data,
-                        "providers": providers,
-                    }))
+                .filter(|row| only.as_deref().is_none_or(|name| row.provider == name))
+                .map(|row| {
+                    json!({
+                        "provider": row.provider,
+                        "vars": row.vars,
+                        "timeout_ms": row.timeout_ms,
+                        "on_missing": match row.on_missing {
+                            crate::MissingParamAction::Skip => "skip",
+                            crate::MissingParamAction::Error => "error",
+                        },
+                    })
                 })
-                .collect::<std::result::Result<_, Error>>()?;
+                .collect();
             Ok(JsonValue::Array(rows))
         }
         // access control — users and sessions are the store's, managed here
@@ -685,7 +662,6 @@ pub async fn apply_as(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TaskState;
     use crate::utils::consts;
 
     /// An ACL whose one user is stuck in the initial state: the token
@@ -825,32 +801,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_upsert_remove_roundtrip() {
-        let engine = open_engine().await;
-        let payload = Vars::new()
-            .with("name", "profile")
-            .with("scope", "u1")
-            .with("rev", 7u64)
-            .with("data", Vars::new().with("val", "x"));
-        let ret = apply(&engine, "snap:upsert", payload).await.unwrap();
-        assert_eq!(ret, json!(true));
-
-        let entry = engine.snapshot().read("profile", "u1").unwrap();
-        assert_eq!(entry.rev, 7);
-        assert_eq!(entry.data.get::<String>("val").unwrap(), "x".to_string());
-
-        let ret = apply(
-            &engine,
-            "snap:remove",
-            Vars::new().with("name", "profile").with("scope", "u1"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(ret, json!(true));
-        assert!(engine.snapshot().read("profile", "u1").is_none());
-    }
-
-    #[tokio::test]
     async fn unknown_action_is_not_found() {
         let engine = open_engine().await;
         let err = apply(&engine, "no:such", Vars::new()).await.unwrap_err();
@@ -912,86 +862,217 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_payload_is_invalid() {
+    async fn snap_add_ls_rm_roundtrip() {
         let engine = open_engine().await;
-        let err = apply(&engine, "snap:upsert", Vars::new())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::Invalid(_)));
-        assert!(err.to_string().contains("name is required"));
-    }
-
-    #[tokio::test]
-    async fn snapshot_query_roundtrip() {
-        let engine = open_engine().await;
-        for (scope, val) in [("u1", 1), ("u2", 2)] {
-            let payload = Vars::new()
-                .with("name", "profile")
-                .with("scope", scope)
-                .with("rev", val)
-                .with("data", Vars::new().with("val", val));
-            let ret = apply(&engine, "snap:upsert", payload).await.unwrap();
-            assert_eq!(ret, json!(true));
-        }
-
         let ret = apply(
             &engine,
-            "snap:get",
-            Vars::new().with("name", "profile").with("scope", "u1"),
+            "snap:add",
+            Vars::new()
+                .with("provider", "tenant-a")
+                .with("vars", vec!["profile".to_string(), "securets".to_string()])
+                .with("timeout_ms", 1500u64)
+                .with("on_missing", "error")
+                .with("secret", "registration-secret"),
         )
         .await
         .unwrap();
-        assert_eq!(ret["scope"], "u1");
-        assert_eq!(ret["rev"], 1);
-        assert_eq!(ret["data"]["val"], 1);
+        assert_eq!(ret, json!(true));
 
-        let ret = apply(
+        let rows = apply(&engine, "snap:ls", Vars::new()).await.unwrap();
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["provider"], "tenant-a");
+        assert_eq!(rows[0]["vars"], json!(["profile", "securets"]));
+        assert_eq!(rows[0]["timeout_ms"], 1500);
+        assert_eq!(rows[0]["on_missing"], "error");
+        assert!(rows[0].get("secret").is_none(), "the hash never leaves");
+
+        // the same secret updates the variable list; another is refused
+        apply(
             &engine,
-            "snap:get",
-            Vars::new().with("name", "profile").with("scope", "nope"),
+            "snap:add",
+            Vars::new()
+                .with("provider", "tenant-a")
+                .with("vars", vec!["profile".to_string()])
+                .with("secret", "registration-secret"),
         )
         .await
         .unwrap();
-        assert_eq!(ret, JsonValue::Null);
-
-        let ret = apply(&engine, "snap:ls", Vars::new().with("name", "profile"))
-            .await
-            .unwrap();
-        let rows = ret.as_array().unwrap();
-        assert_eq!(rows.len(), 2);
-        let u1 = rows
-            .iter()
-            .find(|r| r["scope"] == "u1")
-            .expect("u1's snapshot is listed");
-        assert_eq!(u1["data"]["val"], 1);
-        let u2 = rows
-            .iter()
-            .find(|r| r["scope"] == "u2")
-            .expect("u2's snapshot is listed");
-        assert_eq!(u2["data"]["val"], 2);
-    }
-
-    #[tokio::test]
-    async fn snapshot_query_unknown_target() {
-        let engine = open_engine().await;
-        let ret = apply(&engine, "snap:ls", Vars::new().with("name", "none"))
-            .await
-            .unwrap();
-        assert_eq!(ret, JsonValue::Array(vec![]));
-    }
-
-    #[tokio::test]
-    async fn snapshot_remove_unknown_target_is_not_found() {
-        let engine = open_engine().await;
         let err = apply(
             &engine,
-            "snap:remove",
-            Vars::new().with("name", "none").with("scope", "u1"),
+            "snap:add",
+            Vars::new()
+                .with("provider", "tenant-a")
+                .with("vars", vec!["profile".to_string()])
+                .with("secret", "other"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Denied(_)), "got: {err}");
+
+        let err = apply(
+            &engine,
+            "snap:rm",
+            Vars::new()
+                .with("provider", "tenant-a")
+                .with("secret", "other"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Denied(_)), "got: {err}");
+
+        let ret = apply(
+            &engine,
+            "snap:rm",
+            Vars::new()
+                .with("provider", "tenant-a")
+                .with("secret", "registration-secret"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ret, json!(true));
+        let rows = apply(&engine, "snap:ls", Vars::new()).await.unwrap();
+        assert_eq!(rows, json!([]));
+
+        let err = apply(
+            &engine,
+            "snap:rm",
+            Vars::new()
+                .with("provider", "tenant-a")
+                .with("secret", "registration-secret"),
         )
         .await
         .unwrap_err();
         assert!(matches!(err, Error::NotFound(_)), "got: {err}");
-        assert!(err.to_string().contains("none"), "got: {err}");
+        engine.close().await;
+    }
+
+    #[tokio::test]
+    async fn snap_add_validates_its_payload() {
+        let engine = open_engine().await;
+        for (payload, needle) in [
+            (Vars::new(), "provider is required"),
+            (
+                Vars::new().with("provider", "t1").with("secret", "s"),
+                "vars is required",
+            ),
+            (
+                Vars::new()
+                    .with("provider", "t1")
+                    .with("vars", vec!["profile".to_string()]),
+                "secret is required",
+            ),
+            (
+                Vars::new()
+                    .with("provider", "t/1")
+                    .with("vars", vec!["profile".to_string()])
+                    .with("secret", "s"),
+                "invalid provider",
+            ),
+            (
+                Vars::new()
+                    .with("provider", "t1")
+                    .with("vars", vec!["pro/file".to_string()])
+                    .with("secret", "s"),
+                "invalid variable",
+            ),
+        ] {
+            let err = apply(&engine, "snap:add", payload).await.unwrap_err();
+            assert!(matches!(err, Error::Invalid(_)), "{err:?}");
+            assert!(err.to_string().contains(needle), "{err}");
+        }
+        engine.close().await;
+    }
+
+    #[tokio::test]
+    async fn snap_reply_wakes_the_request_and_rejects_another_provider() {
+        let engine = open_engine().await;
+        let req_id = engine
+            .runtime()
+            .fetch_registry()
+            .preannounce("tenant-a", "profile", "{}");
+
+        let mut provider = user("provider-a", &["snap:reply"]);
+        provider.context = [("provider".to_string(), "tenant-a".to_string())]
+            .into_iter()
+            .collect();
+        let provider = principal(&provider);
+
+        let mut other = user("provider-b", &["snap:reply"]);
+        other.context = [("provider".to_string(), "tenant-b".to_string())]
+            .into_iter()
+            .collect();
+        let other = principal(&other);
+
+        let ret = apply_as(
+            &engine,
+            &other,
+            "snap:reply",
+            Vars::new()
+                .with("req_id", &req_id)
+                .with("data", Vars::new().with("uid", "u1")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ret, json!(false));
+
+        let ret = apply_as(
+            &engine,
+            &provider,
+            "snap:reply",
+            Vars::new()
+                .with("req_id", &req_id)
+                .with("data", Vars::new().with("uid", "u1")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ret, json!(true));
+
+        // a late reply has nobody to wake
+        let ret = apply_as(
+            &engine,
+            &provider,
+            "snap:reply",
+            Vars::new()
+                .with("req_id", &req_id)
+                .with("data", Vars::new().with("uid", "u1")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ret, json!(false));
+        engine.close().await;
+    }
+
+    #[tokio::test]
+    async fn snap_add_requires_the_deploy_grant() {
+        let engine = acl_engine().await;
+        let writer = principal(&user("w", &["@write"]));
+        let err = apply_as(
+            &engine,
+            &writer,
+            "snap:add",
+            Vars::new()
+                .with("provider", "t1")
+                .with("vars", vec!["profile".to_string()])
+                .with("secret", "s"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Denied(_)), "got: {err}");
+
+        let deployer = principal(&user("d", &["@deploy"]));
+        apply_as(
+            &engine,
+            &deployer,
+            "snap:add",
+            Vars::new()
+                .with("provider", "t1")
+                .with("vars", vec!["profile".to_string()])
+                .with("secret", "s"),
+        )
+        .await
+        .unwrap();
+        engine.close().await;
     }
 
     // ---- access control ----
@@ -1018,31 +1099,7 @@ mod tests {
     }
 
     /// The grants the tenant users share in the snapshot tests.
-    const TENANT_ALLOW: &[&str] = &[
-        "model:deploy",
-        "proc:start",
-        "snap:get",
-        "snap:ls",
-        "snap:upsert",
-        "snap:reply",
-    ];
-
-    /// The snapshot scopes both tenants own: their own subject, substituted
-    /// into `$subject`.
-    fn tenant_snapshot() -> std::collections::HashMap<String, Vec<String>> {
-        ["secrets", "profile"]
-            .into_iter()
-            .map(|target| (target.to_string(), vec!["$subject".to_string()]))
-            .collect()
-    }
-
-    /// A tenant principal: the shared grants plus the snapshot scopes it
-    /// owns.
-    fn tenant(name: &str) -> crate::Principal {
-        let mut policy = user(name, TENANT_ALLOW);
-        policy.snapshot = tenant_snapshot();
-        principal(&policy)
-    }
+    const TENANT_ALLOW: &[&str] = &["model:deploy", "proc:start", "snap:ls", "snap:reply"];
 
     /// The engine the enforcement tests run on: no registry is installed — the
     /// default `AnonymousAcl` — so every caller is a principal compiled here.
@@ -1112,57 +1169,6 @@ mod tests {
             .unwrap();
         assert_eq!(who["subject"], "u1");
         assert_eq!(who["unrestricted"], false);
-    }
-
-    #[tokio::test]
-    async fn a_snapshot_scope_belongs_to_one_subject_only() {
-        let engine = acl_engine().await;
-        let u1 = tenant("u1");
-        let u2 = tenant("u2");
-
-        // Each subject may seed and read its own scope.
-        for (principal, scope, val) in [(&u1, "u1", 1), (&u2, "u2", 2)] {
-            let payload = Vars::new()
-                .with("name", "profile")
-                .with("scope", scope)
-                .with("rev", 1u64)
-                .with("data", Vars::new().with("val", val));
-            assert_eq!(
-                apply_as(&engine, principal, "snap:upsert", payload)
-                    .await
-                    .unwrap(),
-                json!(true)
-            );
-        }
-
-        // ...and neither may touch the other's, in either direction.
-        let payload = Vars::new()
-            .with("name", "profile")
-            .with("scope", "u2")
-            .with("rev", 9u64)
-            .with("data", Vars::new().with("val", 9));
-        let err = apply_as(&engine, &u1, "snap:upsert", payload)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::Denied(_)), "got: {err}");
-
-        let err = apply_as(
-            &engine,
-            &u1,
-            "snap:get",
-            Vars::new().with("name", "profile").with("scope", "u2"),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, Error::Denied(_)), "got: {err}");
-
-        // A listing answers own scopes only — no enumeration of the others.
-        let rows = apply_as(&engine, &u1, "snap:ls", Vars::new().with("name", "profile"))
-            .await
-            .unwrap();
-        assert_eq!(rows.as_array().unwrap().len(), 1);
-        assert_eq!(rows[0]["scope"], "u1");
-        assert_eq!(rows[0]["data"]["val"], 1);
     }
 
     /// The grants the two users share in the message tests: the delivery's
@@ -1531,188 +1537,6 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(err, Error::Denied(_)), "{action}: got {err}");
         }
-    }
-
-    /// The `snap:reply` answer: the replying subject must own the scope it
-    /// answers for, the value lands under the same rev guard a push feed
-    /// uses, the waiting fetch resolves exactly once, and a late reply
-    /// reports that nobody waits anymore.
-    #[tokio::test]
-    async fn a_snapshot_reply_needs_the_scope_and_wakes_one_waiter() {
-        let engine = acl_engine().await;
-        let u1 = tenant("u1");
-        let u2 = tenant("u2");
-
-        // a pending fetch for a scope only u1 owns
-        let req_id = engine
-            .runtime()
-            .fetch_registry()
-            .preannounce("profile", "u1");
-        async fn reply(
-            engine: &crate::Engine,
-            principal: &crate::Principal,
-            req_id: &str,
-            rev: u64,
-        ) -> Ret {
-            let payload = Vars::new()
-                .with("req_id", req_id)
-                .with("name", "profile")
-                .with("scope", "u1")
-                .with("rev", rev)
-                .with("data", Vars::new().with("TOKEN", "t"));
-            apply_as(engine, principal, "snap:reply", payload).await
-        }
-
-        // u2 owns only "u2": the scope gate refuses before anything lands
-        let err = reply(&engine, &u2, &req_id, 1).await.unwrap_err();
-        assert!(matches!(err, Error::Denied(_)), "{err:?}");
-        assert!(engine.snapshot().read("profile", "u1").is_none());
-        assert_eq!(engine.runtime().fetch_registry().pending_scopes().len(), 1);
-
-        // u1's reply wakes the waiter and feeds the cache
-        assert_eq!(reply(&engine, &u1, &req_id, 1).await.unwrap(), json!(true));
-        let entry = engine.snapshot().read("profile", "u1").unwrap();
-        assert_eq!(entry.rev, 1);
-        assert!(
-            engine
-                .runtime()
-                .fetch_registry()
-                .pending_scopes()
-                .is_empty()
-        );
-
-        // a newer push lands, then u1's stale reply resolves nobody and
-        // cannot roll the scope back
-        engine
-            .snapshot()
-            .upsert("profile", "u1", 2, Vars::new().with("TOKEN", "newer"))
-            .unwrap();
-        assert_eq!(reply(&engine, &u1, &req_id, 1).await.unwrap(), json!(false));
-        assert_eq!(
-            engine.snapshot().read("profile", "u1").unwrap().rev,
-            2,
-            "a stale reply must not roll the scope back"
-        );
-        engine.close().await;
-    }
-
-    /// The decisive case: a workflow may not read another subject's sealed
-    /// data just because it was started with that subject's `uid`. The
-    /// authority is the caller's, sealed into the process at start.
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial_test::serial]
-    async fn a_run_cannot_seal_another_subjects_scope() {
-        let engine = acl_engine().await;
-        engine
-            .runtime()
-            .register_snap(
-                "secrets",
-                crate::SnapshotOptions {
-                    scope: vec!["uid".to_string()],
-                    ..crate::SnapshotOptions::per_proc()
-                },
-                None,
-            )
-            .unwrap();
-
-        let u1 = tenant("u1");
-        let u2 = tenant("u2");
-
-        // u2's secret exists, and only u2 may read or write it.
-        apply_as(
-            &engine,
-            &u2,
-            "snap:upsert",
-            Vars::new()
-                .with("name", "secrets")
-                .with("scope", "u2")
-                .with("rev", 1u64)
-                .with("data", Vars::new().with("TOKEN", "u2-secret")),
-        )
-        .await
-        .unwrap();
-
-        let workflow = crate::Workflow::from_yml(
-            r#"
-            id: acl_seal
-            rn: acl_seal
-            ver: 0.1.0
-            exposes:
-              - name: leaked
-            steps:
-              - name: read the secret
-                uses: acts.transform.set
-                params: {}
-            "#,
-        )
-        .unwrap();
-        apply_as(
-            &engine,
-            &u1,
-            "model:deploy",
-            Vars::new().with("model", workflow.to_yml().unwrap()),
-        )
-        .await
-        .unwrap();
-
-        // u1 starting a run under u2's uid must not reach u2's value: the
-        // process carries u1's authority, so the seal is refused.
-        let sig = engine.signal(String::new());
-        let s = sig.clone();
-        engine.channel().on_error(move |e| {
-            let s = s.clone();
-            async move {
-                let err = e
-                    .inputs
-                    .get::<String>(crate::utils::consts::ACT_ERR_MESSAGE)
-                    .unwrap_or_default();
-                s.update(|data| data.clone_from(&err));
-                s.close();
-            }
-        });
-        let started = apply_as(
-            &engine,
-            &u1,
-            "proc:start",
-            Vars::new().with("id", "acl_seal").with("uid", "u2"),
-        )
-        .await
-        .unwrap();
-        let started_pid = started.as_str().unwrap_or_default().to_string();
-        let _ = sig.recv().await;
-
-        // The refusal is durable where it happened: the failing act's row
-        // carries the denial and the run is in error. (The root execution's own
-        // error stays bare — the text belongs to the step that failed;
-        // registered parity difference vs the legacy upward walk, which rewrote
-        // the ancestor chain with the same code/message.)
-        let proc = engine
-            .runtime()
-            .read_proc(&started_pid)
-            .await
-            .unwrap()
-            .expect("the refused run has rows");
-        assert!(
-            proc.state() == Some(TaskState::Failed),
-            "state={:?}",
-            proc.state()
-        );
-        let denied = proc.tasks().iter().any(|task| {
-            task.err()
-                .is_some_and(|err| err.message.contains("not owned by subject 'u1'"))
-        });
-        assert!(
-            denied,
-            "the refused seal must be recorded on the failing act: {:?}",
-            proc.tasks()
-                .iter()
-                .map(|task| (task.tid().to_string(), task.err()))
-                .collect::<Vec<_>>()
-        );
-        // The positive half — a run under its own uid seals its own value — is
-        // covered by `scheduler::shell::tests::effect_seals_snapshot_params`: the
-        // aggregate carries the sealed value, while the read model has no
-        // `sealed` column to assert it through here (registered in §10).
     }
 
     /// A run's directory is its own: `<root>/<pid>`, sealed into the process

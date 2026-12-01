@@ -1,7 +1,8 @@
 use super::CommandRunner as Command;
-use crate::{client, util};
+use crate::client;
 use acts_channel::Vars;
 use clap::{Args, Subcommand};
+use comfy_table::Table;
 
 #[derive(Debug, Args)]
 #[command(args_conflicts_with_subcommands = true)]
@@ -13,143 +14,154 @@ pub struct SnapshotArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum SnapshotCommands {
-    #[command(about = "update or insert a snapshot value on the server")]
-    Upsert {
-        #[arg(help = "snapshot target name, e.g. profile")]
-        name: String,
-        #[arg(short, long, default_value = "", help = "scope key of the snapshot")]
-        scope: String,
-        #[arg(long, help = "monotonic revision of the value")]
-        rev: u64,
-        #[arg(short, long, help = "snapshot data (json object)", value_parser = util::parse_json)]
-        data: serde_json::Value,
+    #[command(about = "register or update one secure-variable provider")]
+    Add {
+        #[arg(help = "provider identity, e.g. a tenant id or a unit id")]
+        provider: String,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            help = "variable names the provider answers (comma separated), e.g. profile,securets"
+        )]
+        vars: Vec<String>,
+        #[arg(long, help = "fetch wait bound in milliseconds (100..=30000)")]
+        timeout_ms: Option<u64>,
+        #[arg(long, help = "what a fetch timeout does (skip|error)")]
+        on_missing: Option<String>,
+        #[arg(
+            long,
+            help = "registration secret; the same secret is required to update or remove"
+        )]
+        secret: String,
     },
-    #[command(about = "remove a snapshot value on the server (tombstone)")]
-    Remove {
-        #[arg(help = "snapshot target name, e.g. profile")]
-        name: String,
-        #[arg(short, long, default_value = "", help = "scope key of the snapshot")]
-        scope: String,
+    #[command(about = "remove one secure-variable provider")]
+    Rm {
+        #[arg(help = "provider identity, e.g. a tenant id or a unit id")]
+        provider: String,
+        #[arg(long, help = "the secret the registration was created with")]
+        secret: String,
     },
-    #[command(about = "query one snapshot value by name and scope")]
-    Get {
-        #[arg(help = "snapshot target name, e.g. profile")]
-        name: String,
-        #[arg(short, long, default_value = "", help = "scope key of the snapshot")]
-        scope: String,
-    },
-    #[command(about = "query every scope of one snapshot target")]
+    #[command(about = "list secure-variable providers")]
     Ls {
-        #[arg(help = "snapshot target name, e.g. profile")]
-        name: String,
+        #[arg(long, help = "answer only this provider")]
+        provider: Option<String>,
     },
 }
 
 pub async fn process(parent: &mut Command<'_>, command: &SnapshotCommands) -> anyhow::Result<()> {
     let ret = match command {
-        SnapshotCommands::Upsert {
-            name,
-            scope,
-            rev,
-            data,
-        } => upsert(parent, name, scope, *rev, data).await,
-        SnapshotCommands::Remove { name, scope } => remove(parent, name, scope).await,
-        SnapshotCommands::Get { name, scope } => get(parent, name, scope).await,
-        SnapshotCommands::Ls { name } => ls(parent, name).await,
+        SnapshotCommands::Add {
+            provider,
+            vars,
+            timeout_ms,
+            on_missing,
+            secret,
+        } => {
+            add(
+                parent,
+                provider,
+                vars,
+                *timeout_ms,
+                on_missing.as_deref(),
+                secret,
+            )
+            .await
+        }
+        SnapshotCommands::Rm { provider, secret } => rm(parent, provider, secret).await,
+        SnapshotCommands::Ls { provider } => ls(parent, provider.as_deref()).await,
     }?;
 
     parent.output(&ret);
     Ok(())
 }
 
-pub async fn upsert(
+pub async fn add(
     parent: &mut Command<'_>,
-    name: &str,
-    scope: &str,
-    rev: u64,
-    data: &serde_json::Value,
+    provider: &str,
+    vars: &[String],
+    timeout_ms: Option<u64>,
+    on_missing: Option<&str>,
+    secret: &str,
 ) -> anyhow::Result<String> {
+    if vars.is_empty() {
+        anyhow::bail!("name at least one variable with --vars");
+    }
+    let mut payload = Vars::new()
+        .with("provider", provider)
+        .with("vars", vars.to_vec())
+        .with("secret", secret);
+    if let Some(timeout_ms) = timeout_ms {
+        payload = payload.with("timeout_ms", timeout_ms);
+    }
+    if let Some(on_missing) = on_missing {
+        payload = payload.with("on_missing", on_missing);
+    }
+    let resp = parent.send::<bool>("snap:add", payload).await?;
     let mut ret = String::new();
-    let mut vars = Vars::new()
-        .with("name", name)
-        .with("scope", scope)
-        .with("rev", rev);
-    vars.insert("data".to_string(), data.clone());
-    let resp = parent.send::<bool>("snap:upsert", vars).await?;
-
-    if client::payload("snap:upsert", resp.data)? {
+    if client::payload("snap:add", resp.data)? {
         ret.push_str(&format!(
-            "snapshot '{name}' scope '{scope}' updated (rev {rev})"
+            "snap provider '{provider}' registered for [{}]",
+            vars.join(", ")
         ));
     } else {
-        ret.push_str("snapshot update returned false");
+        ret.push_str("snap add returned false");
     }
     let cost = resp.end_time - resp.start_time;
     ret.push_str(&format!("(elapsed {cost}ms)"));
-
     Ok(ret)
 }
 
-pub async fn remove(parent: &mut Command<'_>, name: &str, scope: &str) -> anyhow::Result<String> {
+pub async fn rm(parent: &mut Command<'_>, provider: &str, secret: &str) -> anyhow::Result<String> {
+    let payload = Vars::new()
+        .with("provider", provider)
+        .with("secret", secret);
+    let resp = parent.send::<bool>("snap:rm", payload).await?;
     let mut ret = String::new();
-    let vars = Vars::new().with("name", name).with("scope", scope);
-    let resp = parent.send::<bool>("snap:remove", vars).await?;
-
-    if client::payload("snap:remove", resp.data)? {
-        ret.push_str(&format!("snapshot '{name}' scope '{scope}' removed"));
+    if client::payload("snap:rm", resp.data)? {
+        ret.push_str(&format!("snap provider '{provider}' removed"));
     } else {
-        ret.push_str("snapshot remove returned false");
+        ret.push_str("snap rm returned false");
     }
     let cost = resp.end_time - resp.start_time;
     ret.push_str(&format!("(elapsed {cost}ms)"));
-
     Ok(ret)
 }
-pub async fn get(parent: &mut Command<'_>, name: &str, scope: &str) -> anyhow::Result<String> {
-    let mut ret = String::new();
-    let vars = Vars::new().with("name", name).with("scope", scope);
-    let resp = parent.send::<serde_json::Value>("snap:get", vars).await?;
 
-    match resp.data {
-        Some(value) if !value.is_null() => {
-            let text = util::to_yaml(&value)?;
-            ret.push_str(&text);
-        }
-        _ => ret.push_str("snapshot not found"),
+pub async fn ls(parent: &mut Command<'_>, provider: Option<&str>) -> anyhow::Result<String> {
+    let mut payload = Vars::new();
+    if let Some(provider) = provider {
+        payload = payload.with("provider", provider);
     }
-    let cost = resp.end_time - resp.start_time;
-    ret.push_str(&format!("(elapsed {cost}ms)"));
-
-    Ok(ret)
-}
-
-pub async fn ls(parent: &mut Command<'_>, name: &str) -> anyhow::Result<String> {
-    use comfy_table::Table;
-
-    let mut ret = String::new();
-    let resp = parent
-        .send::<serde_json::Value>("snap:ls", Vars::new().with("name", name))
-        .await?;
+    let resp = parent.send::<serde_json::Value>("snap:ls", payload).await?;
 
     let rows = client::payload("snap:ls", resp.data)?;
     let rows = rows.as_array().cloned().unwrap_or_default();
+    let mut ret = String::new();
     if rows.is_empty() {
-        ret.push_str(&format!("no snapshot data for target '{name}'"));
+        ret.push_str("no snap providers registered");
         return Ok(ret);
     }
     let mut table = Table::new();
-    table.set_header(vec!["scope", "rev", "timestamp", "data"]);
+    table.set_header(vec!["provider", "vars", "timeout_ms", "on_missing"]);
     for row in &rows {
+        let vars = row["vars"]
+            .as_array()
+            .map(|vars| {
+                vars.iter()
+                    .filter_map(|value| value.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
         table.add_row(vec![
-            row["scope"].as_str().unwrap_or_default().to_string(),
-            row["rev"].as_u64().unwrap_or_default().to_string(),
-            row["timestamp"].as_i64().unwrap_or_default().to_string(),
-            serde_json::to_string(&row["data"]).unwrap_or_default(),
+            row["provider"].as_str().unwrap_or_default().to_string(),
+            vars,
+            row["timeout_ms"].as_u64().unwrap_or_default().to_string(),
+            row["on_missing"].as_str().unwrap_or_default().to_string(),
         ]);
     }
     println!("{table}");
     let cost = resp.end_time - resp.start_time;
     ret.push_str(&format!("(elapsed {cost}ms)"));
-
     Ok(ret)
 }

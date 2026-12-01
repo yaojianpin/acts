@@ -110,7 +110,7 @@ fn route_action_maps_the_whole_surface() {
         ("/api/act/complete", Some("act:complete".to_string())),
         ("/api/hooks/pid:trg", Some("evt:start".to_string())),
         ("/api/msg/sse", Some("msg:sub".to_string())),
-        ("/api/snap/upsert", Some("snap:upsert".to_string())),
+        ("/api/snap/add", Some("snap:add".to_string())),
         ("/health", None),
         ("/", None),
     ];

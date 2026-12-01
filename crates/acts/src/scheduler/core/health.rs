@@ -380,8 +380,6 @@ pub(crate) struct KernelSchedule {
     pub(crate) retry: Duration,
     /// The terminal-run cleanup loop.
     pub(crate) cleanup: Duration,
-    /// The snapshot-cache TTL sweep.
-    pub(crate) snapshot: Duration,
     pub(crate) ready_budget: usize,
     pub(crate) recovery_budget: usize,
     pub(crate) outbox_budget: usize,
@@ -401,7 +399,6 @@ impl KernelSchedule {
             trigger: tick,
             retry: tick,
             cleanup: tick,
-            snapshot: tick,
             ready_budget: page_size,
             recovery_budget: page_size,
             outbox_budget: page_size,

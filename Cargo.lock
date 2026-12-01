@@ -196,7 +196,7 @@ name = "acts-example-plugin-snap-provider"
 version = "0.1.0"
 dependencies = [
  "acts",
- "acts-proto",
+ "acts-channel",
  "serde_json",
  "tokio",
 ]

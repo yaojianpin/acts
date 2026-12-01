@@ -127,7 +127,7 @@ async fn engine_with_grpc_queue(port: u16, queue_size: Option<usize>) -> Engine 
 /// engine behind it — including the graceful shutdown that must release the
 /// port the plugin bound.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_snapshot_upsert_remove_over_grpc() {
+async fn test_snap_provider_add_remove_over_grpc() {
     let port = free_port();
     let engine = engine_with_grpc(port).await;
 
@@ -142,27 +142,38 @@ async fn test_snapshot_upsert_remove_over_grpc() {
 
     let answer = client
         .send(action(
-            "snap:upsert",
-            json!({"name": "profile", "scope": "u1", "rev": 5, "data": {"val": "x"}}),
+            "snap:add",
+            json!({"provider": "tenant-a", "vars": ["profile"], "timeout_ms": 1500, "secret": "s"}),
         ))
         .await
         .unwrap()
         .into_inner();
     assert_eq!(payload(&answer), json!(true));
-    let entry = engine.snapshot().read("profile", "u1").unwrap();
-    assert_eq!(entry.rev, 5);
-    assert_eq!(entry.data.get::<String>("val").unwrap(), "x");
+    let answer = client
+        .send(action("snap:ls", json!({})))
+        .await
+        .unwrap()
+        .into_inner();
+    let rows = payload(&answer);
+    assert_eq!(rows[0]["provider"], json!("tenant-a"));
+    assert_eq!(rows[0]["vars"], json!(["profile"]));
+    assert_eq!(rows[0]["timeout_ms"], 1500);
 
     let answer = client
         .send(action(
-            "snap:remove",
-            json!({"name": "profile", "scope": "u1"}),
+            "snap:rm",
+            json!({"provider": "tenant-a", "secret": "s"}),
         ))
         .await
         .unwrap()
         .into_inner();
     assert_eq!(payload(&answer), json!(true));
-    assert!(engine.snapshot().read("profile", "u1").is_none());
+    let answer = client
+        .send(action("snap:ls", json!({"provider": "tenant-a"})))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(payload(&answer), json!([]));
 
     // graceful shutdown stops the transport: the port must be released
     engine.close().await;
@@ -1688,7 +1699,7 @@ async fn test_oversize_message_is_resource_exhausted() {
     let mut client = wire_client(port).await;
 
     let message = Message {
-        name: "snap:upsert".to_string(),
+        name: "snap:add".to_string(),
         seq: "seq-1".to_string(),
         ack: None,
         data: Some(vec![b' '; 9 * 1024 * 1024]),
@@ -1715,7 +1726,7 @@ async fn test_oversize_message_is_resource_exhausted() {
     // the action, so no dispatch was ever started
     let snapshot = engine.ingress().metrics.snapshot();
     assert!(
-        !snapshot.keys().any(|k| k.contains("action=snap:upsert")),
+        !snapshot.keys().any(|k| k.contains("action=snap:add")),
         "an oversize refusal must not count a dispatch: {snapshot:?}"
     );
     engine.close().await;
@@ -1742,7 +1753,7 @@ async fn test_field_bounds_are_invalid_argument() {
     // an oversized `ack` on an otherwise valid request
     let status = client
         .send(tonic::Request::new(Message {
-            name: "snap:upsert".to_string(),
+            name: "snap:add".to_string(),
             seq: "seq-1".to_string(),
             ack: Some("a".repeat(1025)),
             data: Some(b"{}".to_vec()),
@@ -1820,13 +1831,13 @@ async fn test_subscription_field_bounds() {
 /// the order the audit finding demanded.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_auth_precedes_the_payload_decode() {
-    let engine = engine_with_users(&[("alice", "wonderland", &["snap:upsert"])]).await;
+    let engine = engine_with_users(&[("alice", "wonderland", &["snap:add"])]).await;
     let server = GrpcServer::new(&engine);
     let token = login(&engine, "alice", "wonderland").await;
     let _ = token;
 
     let message = Message {
-        name: "snap:upsert".to_string(),
+        name: "snap:add".to_string(),
         seq: "seq-1".to_string(),
         ack: None,
         data: Some(b"{ malformed".to_vec()),
@@ -1869,8 +1880,8 @@ async fn test_parse_pressure_is_busy() {
 
     let status = client
         .send(action(
-            "snap:upsert",
-            json!({"name": "profile", "scope": "u1", "rev": 1, "data": {}}),
+            "snap:add",
+            json!({"provider": "profile", "vars": ["profile"], "secret": "s"}),
         ))
         .await
         .expect_err("a send under parse pressure must be refused");
@@ -1892,8 +1903,8 @@ async fn test_parse_pressure_is_busy() {
     drop(permits);
     let answer = client
         .send(action(
-            "snap:upsert",
-            json!({"name": "profile", "scope": "u1", "rev": 1, "data": {}}),
+            "snap:add",
+            json!({"provider": "profile", "vars": ["profile"], "secret": "s"}),
         ))
         .await
         .expect("after the parse pool frees, the request passes");
@@ -1906,21 +1917,18 @@ async fn test_parse_pressure_is_busy() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_action_cap_refuses_the_second_send() {
     let port = free_port();
-    let engine = engine_with_table(
-        port,
-        "[ingress.profile.\"snap:upsert\"]\nmax_inflight = 1\n",
-    )
-    .await;
+    let engine =
+        engine_with_table(port, "[ingress.profile.\"snap:add\"]\nmax_inflight = 1\n").await;
     let mut client = wire_client(port).await;
 
     let _held = engine
         .ingress()
-        .try_enter_action("snap:upsert")
+        .try_enter_action("snap:add")
         .expect("the cap of one has room for the first");
     let status = client
         .send(action(
-            "snap:upsert",
-            json!({"name": "profile", "scope": "u1", "rev": 1, "data": {}}),
+            "snap:add",
+            json!({"provider": "profile", "vars": ["profile"], "secret": "s"}),
         ))
         .await
         .expect_err("the second concurrent send must be refused");
@@ -1937,8 +1945,8 @@ async fn test_action_cap_refuses_the_second_send() {
     drop(_held);
     let answer = client
         .send(action(
-            "snap:upsert",
-            json!({"name": "profile", "scope": "u1", "rev": 1, "data": {}}),
+            "snap:add",
+            json!({"provider": "profile", "vars": ["profile"], "secret": "s"}),
         ))
         .await
         .expect("after the permit releases, the send passes");
@@ -2053,17 +2061,14 @@ async fn test_client_timeout_is_honored() {
     assert_eq!(crate::parse_grpc_timeout("1Q"), None);
 
     let port = free_port();
-    let engine = engine_with_table(
-        port,
-        "[ingress.profile.\"snap:upsert\"]\ndeadline_ms = 1000\n",
-    )
-    .await;
+    let engine =
+        engine_with_table(port, "[ingress.profile.\"snap:add\"]\ndeadline_ms = 1000\n").await;
     let mut client = wire_client(port).await;
 
     // a client deadline of 100 ms under a 1 s profile: the fast write passes
     let mut request = action(
-        "snap:upsert",
-        json!({"name": "profile", "scope": "u1", "rev": 3, "data": {}}),
+        "snap:add",
+        json!({"provider": "profile", "vars": ["profile"], "secret": "s"}),
     );
     request
         .metadata_mut()
@@ -2177,8 +2182,8 @@ async fn test_loopback_plain_start_succeeds() {
     let mut client = wire_client(port).await;
     let answer = client
         .send(action(
-            "snap:upsert",
-            json!({"name": "profile", "scope": "u1", "rev": 1, "data": {}}),
+            "snap:add",
+            json!({"provider": "profile", "vars": ["profile"], "secret": "s"}),
         ))
         .await
         .expect("the plain loopback transport serves");
@@ -2242,7 +2247,7 @@ async fn test_quiesce_refuses_and_drain_reports_the_hanging_unary() {
     // drains) is refused instead of admitted
     let status = plugin
         .server_for_test(&engine)
-        .do_action(wire_message("snap:upsert"), None, None)
+        .do_action(wire_message("snap:add"), None, None)
         .await
         .expect_err("a quiesced transport refuses new work");
     assert_eq!(status.code(), Code::Unavailable, "{status}");
@@ -2282,13 +2287,13 @@ async fn test_request_metrics_are_counted() {
 
     client
         .send(action(
-            "snap:upsert",
-            json!({"name": "profile", "scope": "u1", "rev": 1, "data": {}}),
+            "snap:add",
+            json!({"provider": "profile", "vars": ["profile"], "secret": "s"}),
         ))
         .await
         .expect("the ok request passes");
     let _ = client
-        .send(action("snap:upsert", json!({"rev": "missing-fields"})))
+        .send(action("snap:add", json!({"rev": "missing-fields"})))
         .await;
 
     let snapshot = engine.ingress().metrics.snapshot();
@@ -2297,7 +2302,7 @@ async fn test_request_metrics_are_counted() {
         .find(|(k, _)| {
             k.starts_with("acts_ingress_requests_total")
                 && k.contains("transport=grpc")
-                && k.contains("action=snap:upsert")
+                && k.contains("action=snap:add")
                 && k.contains("result=ok")
         })
         .map(|(_, v)| *v)
@@ -2308,7 +2313,7 @@ async fn test_request_metrics_are_counted() {
         .find(|(k, _)| {
             k.starts_with("acts_ingress_requests_total")
                 && k.contains("transport=grpc")
-                && k.contains("action=snap:upsert")
+                && k.contains("action=snap:add")
                 && k.contains("result=error")
         })
         .map(|(_, v)| *v)

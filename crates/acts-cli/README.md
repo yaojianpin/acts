@@ -88,7 +88,9 @@ acts-cli auth user rm alice
 - `--pattern` sets the resource-name (`rn`) patterns a workflow must match to
   be deployed or started by this user (repeat it for several; the list replaces
   the previous one).
-- `--snapshot TARGET=GLOB[,GLOB]` grants snapshot scopes per target;
+- `--snapshot TARGET=GLOB[,GLOB]` stores the legacy per-target scope grants (not
+  consulted by the secure-variable path; the provider registration and the
+  business token decide);
   `$subject` is the user name.
 - `--password` adds a password, `--rm-password` removes one by its plaintext,
   `--disable`/`--enable` switch the user (login is refused and live sessions
@@ -125,7 +127,7 @@ not parse prints clap's own usage diagnostic instead.
 | `message`  | list / get / ack / redo messages           |
 | `act`      | send act actions (`submit`, `back`, …)    |
 | `event`    | get / list / start triggers (events)      |
-| `snapshot` | feed and query snapshot data (see below)  |
+| `snapshot` | register and list secure-variable providers (see below) |
 | `status`   | the server's status: memory, cpu, storage, process counts, health, config |
 | `auth`     | log in / out, show the identity, manage users |
 | `exit`     | leave the session |
@@ -135,33 +137,38 @@ Every command prints its result and the elapsed time.
 ### snapshot
 
 ```text
-snapshot upsert profile --scope u1 --rev 3 --data '{"team":"infra","beta":true}'
-snapshot get    profile --scope u1          # yaml of one scope
-snapshot ls     profile                     # table of every scope
-snapshot remove profile --scope u1          # tombstone
+snapshot add tenant-a --vars profile,securets --timeout-ms 3000 \
+    --on-missing error --secret 'registration-secret'
+snapshot ls                       # table of every provider
+snapshot ls --provider tenant-a   # one provider
+snapshot rm tenant-a --secret 'registration-secret'
 ```
 
-- `upsert` writes one value for the target `name` and `scope` (the server
-  auto-registers the target with default options the first time).
-- `get` answers `snapshot not found` when the scope has no value.
-- `remove` deletes the value so later task prepares stop sealing it.
-
-The JSON for `--data` is parsed by the shell tokenizer first, so quote it
-(e.g. `'{"a":1}'`).
+- `add` registers or updates one secure-variable provider: the provider
+  identity (a tenant id, a unit id, …), the variable names it answers, the
+  fetch bound, the miss policy and a registration secret. Only the secret's
+  hash is stored; the same secret is required to update the provider.
+- `ls` lists providers (`provider`, `vars`, `timeout_ms`, `on_missing`); the
+  secret hash is never answered.
+- `rm` removes a provider after verifying its secret.
+- No variable value is stored. A run whose owner context names the provider
+  (`context.provider`) fetches `$profile` on demand over a `type: "req"`
+  message; the provider validates the business token the request carries and
+  answers with `snap:reply`.
 
 ## Example session
 
 ```text
 $ cargo run -p acts-cli -- --host 127.0.0.1 --port 10080
 tap 'help' to list available subcommands and some concept guides
-127.0.0.1:10080 $ snapshot upsert profile --scope acme --rev 1 --data '{"rate_limit":100}'
-snapshot 'profile' scope 'acme' updated (rev 1)(elapsed 5ms)
-127.0.0.1:10080 $ snapshot get profile --scope acme
-data:
-  rate_limit: 100
-rev: 1
-scope: acme
-timestamp: 1788858659635
+127.0.0.1:10080 $ snapshot add tenant-a --vars profile --secret 'registration-secret'
+snap provider 'tenant-a' registered for [profile](elapsed 4ms)
+127.0.0.1:10080 $ snapshot ls
++------------+---------+------------+------------+
+| provider   | vars    | timeout_ms | on_missing |
++============+=========+============+============+
+| tenant-a   | profile | 3000       | skip       |
++------------+---------+------------+------------+
 (elapsed 1ms)
 127.0.0.1:10080 $ exit
 ```

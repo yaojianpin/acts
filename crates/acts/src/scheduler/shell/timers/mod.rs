@@ -4,8 +4,7 @@
 //! Each loop is one pass (`*_tick`) in its own file: the message retry
 //! ([`TimerGuider::retry_tick`]), the terminal-run cleanup
 //! ([`TimerGuider::cleanup_tick`]), the schedule triggers
-//! ([`TimerGuider::trigger_tick`]) and the snapshot TTL purge
-//! ([`TimerGuider::purge_tick`]). The guards and the cleanup counters
+//! ([`TimerGuider::trigger_tick`]). The guards and the cleanup counters
 //! they read and write live in [`crate::scheduler::core::health`] — the state
 //! is health's; this module is only the loops and the cadence math they tick
 //! on. The host's serve loop runs every loop except the terminal cleanup:
@@ -14,7 +13,6 @@
 //! also drives ready, recovery and outbox.
 
 mod cleanup;
-mod purge;
 mod retry;
 mod trigger;
 
@@ -113,11 +111,6 @@ pub(crate) fn kernel_schedule(config: &Config) -> KernelSchedule {
             tick,
         ),
         cleanup: cleanup_interval(config),
-        snapshot: loop_interval(
-            config.data.snapshot_interval_secs,
-            config.snapshot_interval_secs(),
-            tick,
-        ),
         ready_budget: config.ready_batch(),
         recovery_budget: config.recovery_batch(),
         outbox_budget: config.outbox_batch(),

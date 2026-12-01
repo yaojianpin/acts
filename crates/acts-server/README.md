@@ -192,22 +192,34 @@ of leaving behind a task that waits for room with the message in hand. Its
 unacked deliveries of processes that have not settled stay in the store, so the
 retry timer re-sends them when the client subscribes again.
 
-### Snapshot variables
+### Secure variables (`snap`)
 
-Snapshot-backed sealed data is **not** configured in the server config any
-more (`[[snapshot]]` sections are ignored with a migration warning). A
-variable exists once its provider registers it: an operator publishes a
-package whose `options` metadata names the variable —
-`{"var": "profile", "timeout_ms": 3000, "ttl_secs": 300, "on_missing": "error",
-"scope": ["tenant", "unit"]}` — through `pack:publish` (the `deploy` grant),
-and the clients that serve it subscribe with `uses: "<var>"` and answer the
-engine's fetch requests with `snap:reply` (a `@write` action gated by the
-replying subject's snapshot scopes, exactly like a feed write). A target
-without a provider is pure push: a feed's first `snap:upsert` auto-registers
-it with default options, and the seal reads the local cache at each effect
-prepare. A seal is per effect and is not durable run state — it is not
-recovered after a restart (the cache rebuilds from the message bus or the
-next fetch).
+Secure variable values are **not** configured in the server config and are
+never stored by the engine. A business system registers a provider through
+`snap:add` (the `deploy` grant):
+
+```json
+{ "provider": "tenant-a",
+  "vars": ["profile", "securets"],
+  "timeout_ms": 3000,
+  "on_missing": "error",
+  "secret": "registration-secret" }
+```
+
+The registration (`SnapProvider`) is persisted in the `snap` collection; only
+a salted hash of the secret is kept, and the same secret is required to update
+or remove it (`snap:rm`). A run reads `$profile` only when its owner context
+names the provider (`context.provider`); the value is taken from the run's own
+scope when present, otherwise the engine emits a `type: "req"` message with
+`inputs.params = { name, scope, provider, token }` and waits `timeout_ms`.
+The provider subscribes with `uses: "<provider>"`, validates the business
+token (it travels in the acts user's `context`, together with the provider),
+and answers through `snap:reply` (`{ req_id, data }`). The engine's req gate
+admits the request only to a subscriber whose context names the same
+provider. A timeout follows `on_missing` (`skip` or `error`). The answer lives
+only in the evaluation that waited for it; a short process-local dedupe
+window bridges the effect's `resolve` and `run` prepares, but nothing is
+persisted.
 
 ## Build & run (development)
 
@@ -227,9 +239,9 @@ cargo run -p acts-server
 
 The three plugins share one action set (dispatch lives in
 `acts::actions`): model/package/proc/task/message/act/event commands
-plus snapshot operations (`snap:upsert`, `snap:remove`, `snap:get`,
-`snap:ls`). Over HTTP the snapshot endpoints are `/api/snap/upsert`,
-`/api/snap/get`, `/api/snap/ls` and `/api/snap/remove`.
+plus secure-variable operations (`snap:add`, `snap:rm`, `snap:ls`,
+`snap:reply`). Over HTTP the endpoints are `/api/snap/add`,
+`/api/snap/rm`, `/api/snap/ls` and `/api/snap/reply`.
 
 ### Access control
 
@@ -265,26 +277,23 @@ unrestricted.
 
 Grants are the Redis-ACL shape. `allow`/`deny` hold command patterns over
 action names (`model:*`, `proc:start`) and catalog groups — `@read` (the
-catalogue and row reads), `@deploy` (`model:deploy`, `pack:publish`),
+catalogue and row reads), `@deploy` (`model:deploy`, `pack:publish`,
+`snap:add`, `snap:rm`),
 `@execute` (`proc:start`, `evt:start`, every `act:*`, `msg:ack`), `@write`
-(the removals, the snapshot feeds, the user registry, and `sys:status` —
+(the removals, `snap:reply`, the user registry, and `sys:status` —
 a read, but one that echoes the server's own configuration) and `@all`
 (everything, also usable in `deny` to refuse everything) — with `deny`
 winning and the default deny: an action nothing claims is `write`. `patterns` are resource-name
 (`rn`) patterns over the workflow's declared resource (`orders:eu`): a user may
 only deploy and start models whose `rn` it matches, and a model with no `rn`
-claims nothing, so only an unrestricted user may run it. A per-target
-`snapshot` table narrows which scopes the subject owns (`$subject` is the user
-name), and that ownership is
-re-checked when a task seals a snapshot value — a workflow cannot read another
-subject's sealed data even when started with their `uid`. Opening a message
-stream is itself an action (`msg:sub`), and a subscription's channel is
-namespaced by the caller's subject, so one caller cannot take over another's
-channel.
+claims nothing, so only an unrestricted user may run it. Opening a message stream is itself an action (`msg:sub`), and a
+subscription's channel is namespaced by the caller's subject, so one caller
+cannot take over another's channel.
 
 Every operation is checked — including the ones an embedder performs through
 `Engine::executor(&principal)` — and the executor seals the principal's
-snapshot scopes into every run it starts.
+`ScopePolicy` (workdir root and owner context) into every run it starts. The
+owner context's `provider`/`token` are what a secure-variable fetch carries.
 
 `workdir` is a global engine setting (top level in `acts.toml`, `Config::workdir()`)
 and a **root**: each run gets its own directory `<workdir>/<pid>` and its

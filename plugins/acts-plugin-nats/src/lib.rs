@@ -8,7 +8,7 @@
 //!   through the shared [`acts::actions`] dispatch table — the same one
 //!   the gRPC plugin uses — and publishes the result back to the request's
 //!   reply subject as `{name, ack, data, err}`. Snapshot updates work the
-//!   same way (`snap:upsert` / `snap:remove`).
+//!   same way (`snap:add` / `snap:rm`).
 //! - **events**: every workflow message is published to the broker on a
 //!   subject mapped from the message itself — `{subject}.evt.<rn>.<type>`
 //!   (the resource name with `:` read as a token separator; `_` for a model
@@ -1911,14 +1911,14 @@ mod tests {
         engine.ingress().metrics.snapshot();
 
         let payload = serde_json::to_vec(&json!({
-            "name": "snap:upsert",
+            "name": "snap:add",
             "seq": "wire-1",
-            "data": {"name": "profile", "scope": "u1", "rev": 1, "data": {}}
+            "data": {"provider": "tenant-a", "vars": ["profile"], "secret": "s"}
         }))
         .unwrap();
         let reply = request(&client, format!("{subject}.cmd"), payload).await;
         let value = reply_json(&reply);
-        assert_eq!(value["name"], "snap:upsert", "{value}");
+        assert_eq!(value["name"], "snap:add", "{value}");
         assert_eq!(value["ack"], "wire-1", "{value}");
         assert_eq!(value["data"], true, "{value}");
         assert!(value.get("err").is_none(), "{value}");

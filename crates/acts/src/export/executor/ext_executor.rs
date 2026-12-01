@@ -43,7 +43,7 @@ impl ExtExecutor {
     /// two providers coexists (the first registration answers expressions),
     /// while one provider registering a name twice is refused. In-process
     /// vars send no requests; a remote, request-answering variable is a
-    /// snapshot variable (`pack:publish` metadata), not this.
+    /// secure variable (`snap:add` registration), not this.
     ///
     /// ## Example
     /// ```no_run

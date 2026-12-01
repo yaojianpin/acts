@@ -1,12 +1,12 @@
 //! The store-facing timers' behavioral tests: schedule triggers, the
-//! message-retry timer and the snapshot TTL sweep, each pass driven the same
-//! way the kernel host's serve loop drives it — one tick, one pass.
+//! message-retry timer, each pass driven the same way the kernel host's serve
+//! loop drives it — one tick, one pass.
 
 use std::sync::Arc;
 
 use crate::scheduler::Runtime;
 use crate::scheduler::shell::timers::{TimerGuider, fire_schedule};
-use crate::{Config, Vars, Workflow};
+use crate::{Config, Workflow};
 
 fn runtime() -> Arc<Runtime> {
     Runtime::new(&Config::default(), None).unwrap()
@@ -277,27 +277,6 @@ async fn sch_timers_retry_keeps_a_delivery_when_the_message_read_fails() {
             .unwrap()
             .is_some(),
         "a message read error must not delete the delivery"
-    );
-    runtime.close().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial]
-async fn sch_timers_snapshot_purges_expired_entries() {
-    let runtime = runtime();
-    let registry = runtime.snapshot_registry();
-    let store = registry
-        .register_snap(
-            "ttl",
-            crate::snapshot::SnapshotOptions::default().with_ttl(0),
-            None,
-        )
-        .unwrap();
-    store.upsert("scope", 1, Vars::new().with("a", 1));
-    guider(&runtime).purge_tick().await;
-    assert!(
-        store.list().is_empty(),
-        "the expired snapshot entry is purged in the same pass"
     );
     runtime.close().await;
 }

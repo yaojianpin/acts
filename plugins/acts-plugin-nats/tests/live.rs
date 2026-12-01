@@ -157,22 +157,26 @@ async fn snapshot_actions_over_nats() {
         &client,
         "acts-snapshot-test.cmd".to_string(),
         json!({
-            "name": "snap:upsert",
+            "name": "snap:add",
             "seq": "req-1",
             "data": {
-                "name": "profile",
-                "scope": "u1",
-                "rev": 5,
-                "data": { "val": "x" }
+                "provider": "tenant-a",
+                "vars": ["profile"],
+                "timeout_ms": 1500,
+                "secret": "registration-secret"
             }
         }),
     )
     .await;
     assert_eq!(reply["data"], json!(true));
     assert_eq!(reply["ack"], "req-1");
-    let entry = engine.snapshot().read("profile", "u1").unwrap();
-    assert_eq!(entry.rev, 5);
-    assert_eq!(entry.data.get::<String>("val").unwrap(), "x");
+    let reply = request_action(
+        &client,
+        "acts-snapshot-test.cmd".to_string(),
+        json!({"name": "snap:ls", "seq": "req-ls"}),
+    )
+    .await;
+    assert_eq!(reply["data"][0]["provider"], json!("tenant-a"));
 
     // unknown action → err reply
     let reply = request_action(
@@ -190,14 +194,20 @@ async fn snapshot_actions_over_nats() {
         &client,
         "acts-snapshot-test.cmd".to_string(),
         json!({
-            "name": "snap:remove",
+            "name": "snap:rm",
             "seq": "req-2",
-            "data": { "name": "profile", "scope": "u1" }
+            "data": { "provider": "tenant-a", "secret": "registration-secret" }
         }),
     )
     .await;
     assert_eq!(reply["data"], json!(true));
-    assert!(engine.snapshot().read("profile", "u1").is_none());
+    let reply = request_action(
+        &client,
+        "acts-snapshot-test.cmd".to_string(),
+        json!({"name": "snap:ls", "seq": "req-ls2", "data": {"provider": "tenant-a"}}),
+    )
+    .await;
+    assert_eq!(reply["data"], json!([]));
 
     engine.close().await;
     std::fs::remove_file(&path).ok();

@@ -57,7 +57,7 @@ Built-in classes (all override-able per class or per exact action name via
 | `auth` | `acl:login`, `acl:refresh` | 64 KiB | 10 s | 32 |
 | `small` | row reads, acks, `msg:sub`, ACL reads | 64 KiB | 5 s | 128 |
 | `event` | `evt:start` (and the `/hooks` route) | 1 MiB | 15 s | 64 |
-| `snapshot` | `snap:upsert/remove/reply` | 1 MiB | 15 s | 32 |
+| `snapshot` | `snap:add/rm/reply` | 1 MiB | 15 s | 32 |
 | `start` | `proc:start`, `proc:start_from_model` | 2 MiB | 30 s | 32 |
 | `deploy` | `model:deploy`, `pack:publish` | 8 MiB | 60 s | 4 |
 | `default` | everything else | 256 KiB | 30 s | 64 |

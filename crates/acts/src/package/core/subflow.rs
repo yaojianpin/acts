@@ -83,7 +83,7 @@ impl ActPackage for SubflowPackage {
         // A subflow is not a caller: it is a live run spawning work of its
         // own, so there is no action to check and no principal to check it
         // against. What the child must have is the *parent's* authority —
-        // the same snapshot scopes, the same workdir root — because
+        // the same owner context, the same workdir root — because
         // inheriting is what keeps a subflow inside the limits of the run
         // that opened it instead of handing it the data plane.
         let executor = Executor::engine(&ctx.runtime);

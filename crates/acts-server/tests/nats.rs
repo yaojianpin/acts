@@ -88,33 +88,53 @@ async fn acts_server_handles_nats_snapshot_actions() {
     let reply = request_action(
         &client,
         json!({
-            "name": "snap:upsert",
+            "name": "snap:add",
             "seq": "req-1",
             "data": {
-                "name": "profile",
-                "scope": "u1",
-                "rev": 9,
-                "data": { "val": "y" }
+                "provider": "tenant-a",
+                "vars": ["profile", "securets"],
+                "timeout_ms": 1500,
+                "on_missing": "error",
+                "secret": "registration-secret"
             }
         }),
     )
     .await;
     assert_eq!(reply["data"], json!(true));
-    let entry = engine.snapshot().read("profile", "u1").unwrap();
-    assert_eq!(entry.rev, 9);
-    assert_eq!(entry.data.get::<String>("val").unwrap(), "y");
 
     let reply = request_action(
         &client,
         json!({
-            "name": "snap:remove",
+            "name": "snap:ls",
             "seq": "req-2",
-            "data": { "name": "profile", "scope": "u1" }
+            "data": {}
+        }),
+    )
+    .await;
+    assert_eq!(reply["data"][0]["provider"], json!("tenant-a"));
+    assert_eq!(reply["data"][0]["vars"], json!(["profile", "securets"]));
+
+    let reply = request_action(
+        &client,
+        json!({
+            "name": "snap:rm",
+            "seq": "req-3",
+            "data": { "provider": "tenant-a", "secret": "registration-secret" }
         }),
     )
     .await;
     assert_eq!(reply["data"], json!(true));
-    assert!(engine.snapshot().read("profile", "u1").is_none());
+
+    let reply = request_action(
+        &client,
+        json!({
+            "name": "snap:ls",
+            "seq": "req-4",
+            "data": { "provider": "tenant-a" }
+        }),
+    )
+    .await;
+    assert_eq!(reply["data"], json!([]));
 
     engine.close().await;
     std::fs::remove_file(&path).ok();

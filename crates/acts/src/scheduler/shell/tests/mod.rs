@@ -8190,48 +8190,43 @@ fn scope_vars_carry_the_run_variables_without_the_engine_facts() {
     );
 }
 
-/// Effect params seal snapshot data through the legacy task-init path: the
-/// headless scope carries the run's owner, derives the target's scope key
-/// from the acting execution's variables, seals under the owner's
-/// authority, and only then fills `${{ }}`. The sealed values are pinned as
-/// the frozen golden the legacy parity run produced (the legacy engine was
-/// run on the same store with the same owner and snapshot).
+/// Effect params read a secure variable the run's own scope carries: the
+/// provider is registered under the owner context's `provider`, the run
+/// supplies `profile`, and no request is emitted. The sealed value reaches
+/// `${{ }}` and the package's resolved params.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
-async fn effect_seals_snapshot_params() {
+async fn effect_reads_a_scope_supplied_snap_variable() {
     let engine = crate::Engine::builder().start().await.unwrap();
     engine
         .runtime()
-        .register_snap(
-            "profile",
-            crate::SnapshotOptions {
-                scope: vec!["uid".to_string()],
-                ..crate::SnapshotOptions::per_task()
-            },
-            None,
+        .add_snap_provider(
+            crate::SnapProviderSpec::new(
+                "t1",
+                vec!["profile".to_string()],
+                100,
+                crate::MissingParamAction::Error,
+                "provider-secret",
+            )
+            .unwrap(),
         )
-        .unwrap();
-    engine
-        .snapshot()
-        .upsert(
-            "profile",
-            "u1",
-            1,
-            crate::Vars::new().with("secrets", crate::Vars::new().with("TOKEN", "sk-1")),
-        )
+        .await
         .unwrap();
     let owner = crate::ScopePolicy {
         subject: "u1".to_string(),
-        scopes: std::collections::HashMap::from([(
-            "profile".to_string(),
-            vec!["$subject".to_string()],
-        )]),
+        all: true,
+        context: [
+            ("provider".to_string(), "t1".to_string()),
+            ("token".to_string(), "business-token".to_string()),
+        ]
+        .into_iter()
+        .collect(),
         ..crate::ScopePolicy::deny_all()
     };
 
-    // The scope key comes from the run's start inputs, the way a real
-    // `proc:start` hands its `uid` in — not from a declared workflow var.
-    let start_vars = crate::Vars::new().with("uid", "u1");
+    let start_vars = crate::Vars::new()
+        .with("uid", "u1")
+        .with("profile", serde_json::json!({"secrets": {"TOKEN": "sk-1"}}));
     let workflow = crate::model::Workflow::new().with_step(|step| {
         step.with_id("s1").with_uses(
             crate::utils::test::USES_SET,
@@ -8241,8 +8236,6 @@ async fn effect_seals_snapshot_params() {
         )
     });
 
-    // The kernel side: the effect runs the package inside the completion
-    // hop, and its outputs (the resolved params) land on the execution.
     let (host, mut wake_rx) = Workers::in_memory();
     host.attach_effect_runner(Arc::new(caps::effect::PackageEffectRunner::new(
         engine.runtime().clone(),
@@ -8266,65 +8259,48 @@ async fn effect_seals_snapshot_params() {
             .unwrap_or_else(|| panic!("effect output '{name}' missing"))
             .clone()
     };
-    let kernel_token = kernel("token");
-    let kernel_uid = kernel("uid");
-
-    // The frozen golden from the legacy parity run this test used to compare
-    // against: the act was handed the *sealed* snapshot value and the run's
-    // start input, and the aggregate stores their JSON encoding.
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&kernel_token).unwrap(),
-        serde_json::json!("sk-1"),
-        "the sealed snapshot value must be what the package received"
+        serde_json::from_str::<serde_json::Value>(&kernel("token")).unwrap(),
+        serde_json::json!("sk-1")
     );
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&kernel_uid).unwrap(),
-        serde_json::json!("u1"),
-        "the sealed scope key comes from the run's start inputs"
+        serde_json::from_str::<serde_json::Value>(&kernel("uid")).unwrap(),
+        serde_json::json!("u1")
     );
     engine.close().await;
 }
 
-/// The seal is the owner's: a run whose authority does not own the scope
-/// reads nothing and its effect fails where the legacy task would, rather
-/// than leaking another subject's data.
+/// A provider that never answers, under `on_missing = error`, fails the act
+/// where the expression needed the value — the run settles with the reason.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
-async fn effect_denies_a_snapshot_scope_the_owner_lacks() {
+async fn effect_fails_when_the_provider_does_not_answer() {
     let engine = crate::Engine::builder().start().await.unwrap();
     engine
         .runtime()
-        .register_snap(
-            "profile",
-            crate::SnapshotOptions {
-                scope: vec!["uid".to_string()],
-                ..crate::SnapshotOptions::per_task()
-            },
-            None,
+        .add_snap_provider(
+            crate::SnapProviderSpec::new(
+                "t1",
+                vec!["profile".to_string()],
+                100,
+                crate::MissingParamAction::Error,
+                "provider-secret",
+            )
+            .unwrap(),
         )
+        .await
         .unwrap();
-    engine
-        .snapshot()
-        .upsert(
-            "profile",
-            "u1",
-            1,
-            crate::Vars::new().with("secrets", crate::Vars::new().with("TOKEN", "sk-1")),
-        )
-        .unwrap();
-    // The pattern names its own subject, which is not the scope key.
-    let intruder = crate::ScopePolicy {
-        subject: "intruder".to_string(),
-        scopes: std::collections::HashMap::from([(
-            "profile".to_string(),
-            vec!["$subject".to_string()],
-        )]),
+    let owner = crate::ScopePolicy {
+        subject: "u1".to_string(),
+        all: true,
+        context: [
+            ("provider".to_string(), "t1".to_string()),
+            ("token".to_string(), "business-token".to_string()),
+        ]
+        .into_iter()
+        .collect(),
         ..crate::ScopePolicy::deny_all()
     };
-
-    // The scope key resolves from the run's start inputs (see the parity
-    // test), so the seal is what the authority fails on — not a missing
-    // key.
     let workflow = crate::model::Workflow::new().with_step(|step| {
         step.with_id("s1").with_uses(
             crate::utils::test::USES_SET,
@@ -8340,7 +8316,7 @@ async fn effect_denies_a_snapshot_scope_the_owner_lacks() {
     let run_as = move |id: &str| package.get(id).map(|register| (register.meta)().run_as);
     let spec = ProcessSpec::from_workflow("p-denied", &workflow, &run_as)
         .unwrap()
-        .with_owner(intruder)
+        .with_owner(owner)
         .with_vars(&crate::Vars::new().with("uid", "u1"));
     host.start_process(&spec).await.unwrap();
     host.run_until_quiescent(&mut wake_rx, 200).await.unwrap();
@@ -8355,12 +8331,15 @@ async fn effect_denies_a_snapshot_scope_the_owner_lacks() {
     let error = snapshot
         .variables
         .get(&(s1.clone(), "error.message".to_string()))
-        .expect("the denied seal fails the effect")
+        .expect("the unanswered fetch fails the effect")
         .clone();
-    assert!(error.contains("not owned"), "unexpected error: {error}");
+    assert!(
+        error.contains("was not answered"),
+        "unexpected error: {error}"
+    );
     assert!(
         !snapshot.variables.contains_key(&(s1, "token".to_string())),
-        "a denied seal must not produce outputs"
+        "a failed seal must not produce outputs"
     );
     engine.close().await;
 }

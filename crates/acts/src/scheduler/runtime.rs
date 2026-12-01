@@ -14,11 +14,11 @@ use crate::{
     scheduler::{
         core::health::{CleanupMetrics, SchedulerHealth},
         shell::{
-            ProcRead, SnapshotRegistry, TimerGuider, Workers, timers as shell_timers,
+            ProcRead, SnapRegistry, TimerGuider, Workers, timers as shell_timers,
             validation::SchemaCache,
         },
     },
-    snapshot::{SnapshotOptions, SnapshotStore},
+    snapshot::{SnapProvider, SnapProviderSpec},
     store::{KvStore, Store, writebehind},
     utils::{self, LaneRouter, consts},
 };
@@ -44,8 +44,11 @@ pub struct Runtime {
     package: Arc<Package>,
     shutdown: CancellationToken,
     schema_cache: Arc<SchemaCache>,
-    pub(crate) snapshots: Arc<SnapshotRegistry>,
-    /// The fetch-on-miss single-flight coordinator (see `crate::snapshot`).
+    pub(crate) snapshots: Arc<SnapRegistry>,
+    /// Serializes registration updates so a secret check and the store write
+    /// it guards cannot interleave with a concurrent `snap:add`/`snap:rm`.
+    snap_write: Arc<tokio::sync::Mutex<()>>,
+    /// The fetch-on-demand single-flight coordinator (see `crate::snapshot`).
     fetches: crate::snapshot::SnapFetchRegistry,
     /// The declared-UI providers (`Step.ui`, see `crate::ui`).
     ui: Arc<crate::ui::UiRegistry>,
@@ -92,8 +95,13 @@ impl std::fmt::Debug for Runtime {
 }
 
 impl Runtime {
-    pub(crate) fn snapshot_registry(&self) -> Arc<SnapshotRegistry> {
+    pub(crate) fn snap_registry(&self) -> Arc<SnapRegistry> {
         self.snapshots.clone()
+    }
+
+    /// Serializes `snap:add`/`snap:rm` registration writes.
+    pub(crate) fn snap_write(&self) -> &tokio::sync::Mutex<()> {
+        self.snap_write.as_ref()
     }
 
     /// The installed capabilities' keys (see [`crate::scheduler::shell::caps::Capability`]):
@@ -262,11 +270,8 @@ impl Runtime {
         &self.config
     }
 
-    pub(crate) fn snapshot_store(&self, name: &str) -> Option<Arc<SnapshotStore>> {
-        self.snapshots.store(name)
-    }
-
-    /// The fetch-on-miss coordinator (single-flight per `(target, scope)`).
+    /// The fetch-on-demand coordinator (single-flight per
+    /// `(provider, name, scope)`).
     pub(crate) fn fetch_registry(&self) -> &crate::snapshot::SnapFetchRegistry {
         &self.fetches
     }
@@ -276,21 +281,24 @@ impl Runtime {
         self.ui.clone()
     }
 
-    /// Register a variable-provided snapshot target (`pack:publish` with
-    /// `options.var`). `provider` is the publishing package id (`None` — a
-    /// global target, the default a plain feed sees). The `(name, provider)`
-    /// pair is the conflict key: the same provider twice is refused, another
-    /// provider joins the list and must declare the same pull parameters.
-    pub(crate) fn register_snap(
+    /// Persist one provider registration and publish it to the in-memory
+    /// registry. The registry is the authority for the secret check; the
+    /// store write lands first so a restart replays exactly what a live
+    /// engine serves.
+    pub(crate) async fn add_snap_provider(&self, spec: SnapProviderSpec) -> Result<()> {
+        crate::snapshot::add_provider(self, spec).await
+    }
+
+    /// Remove one provider registration after verifying its secret.
+    pub(crate) async fn remove_snap_provider(&self, provider: &str, secret: &str) -> Result<()> {
+        crate::snapshot::remove_provider(self, provider, secret).await
+    }
+
+    /// The persisted provider registrations, replayed on engine start.
+    pub(crate) fn snap_providers(
         &self,
-        name: &str,
-        options: SnapshotOptions,
-        provider: Option<&str>,
-    ) -> Result<Arc<SnapshotStore>> {
-        options.validate()?;
-        self.snapshots
-            .register_snap(name, options, provider)
-            .map_err(ActError::Config)
+    ) -> Arc<dyn crate::store::DbCollection<Item = SnapProvider>> {
+        self.store.collection()
     }
 
     pub async fn close(&self) {
@@ -740,7 +748,7 @@ impl Runtime {
         let package = Arc::new(Package::new());
         let shutdown = CancellationToken::new();
         let schema_cache = Arc::new(SchemaCache::new());
-        let snapshots = Arc::new(SnapshotRegistry::new());
+        let snapshots = Arc::new(SnapRegistry::new());
         // The deterministic kernel host — the engine. It owns its own driver
         // task over the same key-value store, woken per operation, ticked for
         // recovery and outbox delivery, and it serves (starts, actions,
@@ -776,6 +784,7 @@ impl Runtime {
             shutdown,
             schema_cache,
             snapshots,
+            snap_write: Arc::new(tokio::sync::Mutex::new(())),
             fetches: crate::snapshot::SnapFetchRegistry::new(),
             ui: Arc::new(crate::ui::UiRegistry::new()),
             workers,
@@ -1050,15 +1059,25 @@ mod tests {
     #[serial_test::serial]
     async fn accessors_report_the_wired_components() {
         let runtime = runtime();
-        let registry = runtime.snapshot_registry();
+        let registry = runtime.snap_registry();
         assert_eq!(registry.len(), 0);
-        registry
-            .register_snap("profile", SnapshotOptions::default(), None)
+        runtime
+            .add_snap_provider(
+                SnapProviderSpec::new(
+                    "t1",
+                    vec!["profile".to_string()],
+                    3000,
+                    crate::MissingParamAction::Skip,
+                    "secret",
+                )
+                .unwrap(),
+            )
+            .await
             .unwrap();
         assert_eq!(registry.len(), 1);
-        assert!(registry.store("profile").is_some());
+        assert!(registry.get("t1").is_some());
         assert_eq!(registry.list().len(), 1);
-        assert_eq!(registry.purge_expired(), 0);
+        assert!(registry.get("t1").unwrap().serves("profile"));
 
         let debug = format!("{runtime:?}");
         assert!(debug.contains("Runtime"));
@@ -1281,58 +1300,6 @@ mod cleanup_tests {
             !runtime.workers().is_reclaiming(&pid),
             "the mark is cleared once the rows are provably gone"
         );
-        runtime.close().await;
-    }
-}
-
-#[cfg(test)]
-mod scope_tests {
-    use super::*;
-
-    /// `resolve_scope_params` is exercised from here because `TaskId` is a
-    /// core (scheduler-private) type: inside the scheduler this test can name
-    /// it, while `snapshot.rs` (crate root) cannot.
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial_test::serial]
-    async fn scope_params_resolve_in_order_and_report_missing_names() {
-        use crate::scheduler::core::model::task_graph::TaskId;
-
-        let runtime = Runtime::new(&Config::default(), None).unwrap();
-        let model = crate::model::Workflow::new()
-            .with_id("wf-scope")
-            .with_step(|step| step.with_id("s1"));
-        let spec = crate::scheduler::ScopeSpec {
-            process_id: "p-scope".into(),
-            node: "s1".into(),
-            task_id: TaskId::new("s1", 0).unwrap(),
-            model,
-            pushed: None,
-            vars: vec![("known".into(), serde_json::json!("value").to_string())],
-            snapshot: None,
-            env: Vec::new(),
-            owner: crate::ScopePolicy::deny_all(),
-        };
-        let (scope, task, _ctx) = crate::scheduler::headless_scope(&runtime, &spec).unwrap();
-
-        let options = SnapshotOptions {
-            scope: vec!["known".into()],
-            ..SnapshotOptions::default()
-        };
-        assert_eq!(
-            crate::snapshot::resolve_scope_params(&task, &scope, &options).unwrap(),
-            vec![serde_json::json!("value")]
-        );
-
-        let options = SnapshotOptions {
-            scope: vec!["known".into(), "missing".into(), "also-missing".into()],
-            ..SnapshotOptions::default()
-        };
-        assert_eq!(
-            crate::snapshot::resolve_scope_params(&task, &scope, &options).unwrap_err(),
-            vec!["missing".to_string(), "also-missing".to_string()]
-        );
-        assert_eq!(crate::snapshot::join_scope(&[]), "");
-
         runtime.close().await;
     }
 

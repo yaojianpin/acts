@@ -243,7 +243,7 @@ mod tests {
         let cli = parse("model get approve").unwrap();
         assert!(matches!(cli.command, Commands::Model(_)));
 
-        let cli = parse("snapshot upsert profile --scope u1 --rev 3 --data '{\"a\":1}'").unwrap();
+        let cli = parse("snapshot add tenant-a --vars profile --secret s3cret").unwrap();
         assert!(matches!(cli.command, Commands::Snapshot(_)));
 
         let Commands::Proc(args) = parse("proc start approve --pid p1").unwrap().command else {

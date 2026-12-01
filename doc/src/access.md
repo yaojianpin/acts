@@ -18,14 +18,14 @@
 "the acl is disabled: requests need no login"。
 
 任何地方都没有**隐式**的不受限策略：授权清单不全不是，没人认领的流程不是，
-没人点名的 snapshot scope 也不是。它们各自对应下面写明的"什么都不读"的情形。
+没人注册的 provider 也不是。它们各自对应下面写明的"什么都不读"的情形。
 
 ## 用户存放在哪
 
 引擎把**策略**与**用户表**分在两个 crate 里：
 
 - **`acts`** 持有引擎真正强制的东西。`acts::Principal` 是编译后的答案——它决定某个动作、
-  某个 snapshot scope、某个资源名是否被允许；`acts::AccessControl` 是引擎与之对话的端口：
+  某个安全变量注册、某个资源名是否被允许；`acts::AccessControl` 是引擎与之对话的端口：
   `load`、`enabled`、`authenticate`、`anonymous`、`login`、`refresh`、`logout`、
   `set_user`、`del_user`、`user_names`、`get_user`。`Engine::acl()` 以
   `Arc<dyn AccessControl>` 交出已装上的那一份。`acts::UserPolicy` 是用户授权许可的普通
@@ -80,12 +80,12 @@ let engine = Engine::builder().with_user_acl().start().await?;
 | `passwords` | 一个或多个密码；每个都带独立盐做哈希（sha256）后存储，绝不存明文。存多个即可不停机轮换：先加新的，再删旧的。 |
 | `allow` / `deny` | 决定该用户能执行哪些**动作**的命令模式与目录（catalog）模式（`deny` 优先）。 |
 | `patterns` | 资源名（`rn`）模式，限定该用户能部署与启动哪些工作流。 |
-| `snapshot` | 按 target 给出该用户拥有的 scope 模式。 |
+| `snapshot` | 遗留的按 target scope 授权，保留给已存储的策略；安全变量路径按 provider 注册与业务 token 鉴权。 |
 | `enabled` | 被禁用的用户无法登录，其存活会话一并失效。 |
 
 引擎总是自带内置管理员 `admin`：
 
-- 它不受限（所有动作、所有 snapshot scope、所有资源）；
+- 它不受限（所有动作、所有资源）；
 - 它的密码在全新存储的首次启动时取自 `ACTS_ADMIN_PASSWORD`；未设置该变量时随机生成并
   **只在日志里打印一次**——之后可用 `acl:setuser` 修改；
 - 它不能被删除或禁用，因此引擎永远不会把自己锁在自己的用户表之外。
@@ -153,21 +153,21 @@ let engine = Engine::builder().with_user_acl().start().await?;
 
 | 分组 | 动作 |
 | --- | --- |
-| `@read` | `model:ls` `model:get` `pack:ls` `pack:get` `proc:ls` `proc:get` `task:ls` `task:get` `msg:ls` `msg:get` `evt:ls` `evt:get` `snap:get` `snap:ls` `msg:sub` `acl:whoami` `acl:getuser` `acl:users` |
-| `@deploy` | `model:deploy` `pack:publish` |
+| `@read` | `model:ls` `model:get` `pack:ls` `pack:get` `proc:ls` `proc:get` `task:ls` `task:get` `msg:ls` `msg:get` `evt:ls` `evt:get` `snap:ls` `msg:sub` `acl:whoami` `acl:getuser` `acl:users` |
+| `@deploy` | `model:deploy` `pack:publish` `snap:add` `snap:rm` |
 | `@execute` | `proc:start` `proc:start_from_model` `evt:start` `act:push` `act:remove` `act:submit` `act:complete` `act:abort` `act:cancel` `act:back` `act:skip` `act:error` `msg:ack` |
-| `@write` | `model:rm` `pack:rm` `msg:rm` `msg:redo` `msg:redo_all` `msg:clear` `msg:unsub` `snap:upsert` `snap:remove` `acl:setuser` `acl:deluser` `acl:logout_user` `acl:disable_user` `acl:enable_user` `ext:register_var` `ext:register_function`，另有 `acl:login` `acl:refresh` `acl:logout`（这三个本就不需要授权） |
+| `@write` | `model:rm` `pack:rm` `msg:rm` `msg:redo` `msg:redo_all` `msg:clear` `msg:unsub` `snap:reply` `acl:setuser` `acl:deluser` `acl:logout_user` `acl:disable_user` `acl:enable_user` `ext:register_var` `ext:register_function`，另有 `acl:login` `acl:refresh` `acl:logout`（这三个本就不需要授权） |
 | `@all` | 全部动作（`@*` 与 `*` 是同一份授权） |
 
 这四个分组对应一次部署通常要划开的四种权限：`@read` 只看，`@deploy` 把工作放进目录，
-`@execute` 运行它、并通过 act 推进它，`@write` 改动或销毁已存状态——删除、snapshot 写入，
+`@execute` 运行它、并通过 act 推进它，`@write` 改动或销毁已存状态——删除、安全变量应答，
 以及**用户表本身**（`acl:setuser`/`acl:deluser`/`acl:logout_user`/`acl:disable_user`/
 `acl:enable_user`），因此授予 `@write` 就等于授予管理权。没有任何分组点名的动作按
 `write` 处理——未知操作永远不会被当成读取。
 
 授予其中一个分组绝不隐含另一个：`@execute` 能启动、能推进流程，但既不能部署、也不能删除；
 而 `@write` 不能让用户跑任何流程。`allow` 里的 `@all` 使该用户不受限——所有动作放行、
-所有 snapshot scope 可读、任何资源名都可部署；`deny` 里的 `@all` 则拒绝一切，压过任何
+任何安全变量都可应答、任何资源名都可部署；`deny` 里的 `@all` 则拒绝一切，压过任何
 本可放行的命令模式。
 
 `ext:register_var` / `ext:register_function` 是嵌入式调用者自己的接口——把用户变量
@@ -208,18 +208,28 @@ steps:
 部署时、流程启动时、触发器启动时各做一次，所以无论是线上动作还是直接驱动模型的嵌入式
 调用者，都受同一条约束。
 
-### Snapshot scope
+### 安全变量（snap）
 
-`snapshot` 字段是按 target 给出的"target → scope 模式"表；模式里的 `$subject` 会替换成
-用户名，所以 `["$subject"]` 表示"只读我自己的 scope"，`["$subject/*"]` 表示"我名下的
-那些 scope"。
+安全变量不持久化、不缓存：它们的值由业务系统在请求时提供。业务系统用
+`snap:add`（`@deploy`）注册一个 provider：
 
-```jsonc
-// acl:setuser {user: {name: "alice", allow: ["@read", "snap:upsert"],
-//                     snapshot: {"secrets": ["$subject"], "profile": ["$subject/*"]}}}
+```json
+{ "provider": "tenant-a", "vars": ["profile", "securets"],
+  "timeout_ms": 3000, "on_missing": "error", "secret": "registration-secret" }
 ```
 
-表里没写到的 target 完全不属于该用户；不受限用户拥有一切。
+注册项（`SnapProvider`）持久化在 `snap` 集合里；只保存 secret 的加盐哈希，更新
+（`snap:add`）与删除（`snap:rm`）都必须用同一个 secret。流程的所有者上下文
+（`context.provider`）指名 provider 后，表达式读 `$profile` 时引擎会：
+
+1. 先看流程自己的 scope 是否已带 `profile`，有则直接读取；
+2. 否则发 `type: "req"` 消息，`inputs.params = { name, scope, provider, token }`；
+   `scope` 是所有者上下文（`subject` + tenant/unit 等），`token` 是业务凭据；
+3. provider 校验 token 后用 `snap:reply` 回答 `{ req_id, data }`，值只进入等待它的
+   那次求值。
+
+req 门禁只把请求投给 `context.provider` 与消息 `uses` 相同的订阅者，因此 token 不会
+落到无关通道。超时按 `on_missing`（`skip`/`error`）处理。
 
 ## executor
 
@@ -239,32 +249,13 @@ let executor = engine.executor(&Principal::unrestricted());
 ```
 
 executor 还决定它启动的流程**带上什么**：`proc().start()` 与 `evt().start()`
-把该主体的 snapshot scope 与资源模式封进流程，因此调用者无法通过在请求里塞一个权威来
+把该主体的 owner context（provider/token）与资源模式封进流程，因此调用者无法通过在请求里塞一个权威来
 放宽自己的读取范围。同一个模型的两个调用者，各自读到的是自己拥有的数据；用户在不拥有的
 `rn` 上启动流程，会在流程存在之前就被拒绝。
 
 嵌入式调用者不在其外：它同样通过 executor 抵达引擎，因此它的操作按它传入的主体校验。
 传 `Principal::unrestricted()` 是一句声明（"这是引擎自身的操作"，或"这个部署主动退出"），
 而且写在了调用处。
-
-## Snapshot 的 scope 归属
-
-Snapshot target 由 `target` × `scope` 寻址（见[快照密封数据](./model/act.md)）。
-用户的 `snapshot` 表限定该用户拥有哪些 target 的哪些 scope；`$subject`
-会替换为用户名，所以 `["$subject"]` 表示"只读我自己的 scope"。
-
-该规则在两处强制：
-
-- `snap:*` 动作上——读写超出调用者集合的 scope 会被拒绝，`snap:ls`
-  只返回该主体拥有的 scope，一个租户无法枚举他人的数据。
-- **密封时**——流程带上启动它的那份规则，调度器在把 snapshot 值冻结进任务前会再校验
-  一次。因此即使有人用别人的 `uid` 启动流程，工作流也读不到另一个主体已密封的数据。
-
-流程的权威只有一个来源：用哪个主体创建 executor 启动它。子流程继承父流程的权威，
-因此永远不可能读到开启它的那个流程读不到的东西。完全没有调用者的启动——`schedule`
-触发器、嵌入式调用者直接调 `Runtime::start`——**不带**任何权威，也就读不到任何
-snapshot scope：权威缺失不等于权威无限，需要受管数据的任务会在密封时带着它缺的那个
-主体报错，而不是被塞给整个数据面。
 
 ## 消息面
 
@@ -302,7 +293,7 @@ snapshot scope：权威缺失不等于权威无限，需要受管数据的任务
 | 规则 | 作用对象 | 依据 |
 | --- | --- | --- |
 | 动作权限 | 每一个操作，同一张表 | 用户的 `allow`/`deny` 模式（命令 glob 与 `@`目录分组） |
-| snapshot scope 归属 | `snap:*` 动作，以及密封时再校验一次 | 用户的 `snapshot` 表（`$subject`） |
+| 安全变量 provider | `snap:add`/`snap:rm`（`@deploy`）、`snap:reply`（`@write`）以及 req 门禁 | provider 注册 + 业务 token |
 | 资源归属 | `model:deploy`、`proc:start`、`proc:start_from_model`、`evt:start` | 用户对工作流 `rn` 的 `patterns` |
 | 通道命名空间 | 通道键与 `msg:unsub` | 已认证主体（用户名） |
 
@@ -404,7 +395,8 @@ acts-cli auth user rm alice
 
 - `--allow`/`--deny` 取上面那两类模式（命令模式与 `@`目录分组）并**整体替换**清单；
   `--pattern` 设定资源模式（可重复给出；该清单整体替换旧的）；`--snapshot` 取
-  `TARGET=GLOB[,GLOB]`；`--password`
+  `TARGET=GLOB[,GLOB]`（遗留授权；安全变量路径不再读取它，由 provider 注册和业务
+  token 决定）；`--password`
   追加一个密码，`--rm-password` 按明文删除一个密码；`--disable`/`--enable` 切换启停
   （禁用期间登录被拒，存活会话失效）。
 - 每条 `auth user …` 都以会话自身的身份发出：`set` 与 `rm` 需要 `@write` 授权，

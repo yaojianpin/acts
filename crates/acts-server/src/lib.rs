@@ -393,12 +393,10 @@ lease = true
 # lease_renew_secs = 10
 # lease_owner = "acts-1"
 
-# NOTE: there is no `[[snapshot]]` section — the deployment-side snapshot
-# registration was removed (0.26.1). A snapshot variable exists once its
-# provider package publishes it (`pack:publish` with `options.var`
-# metadata) or a feed's first `snap:upsert` auto-registers it (pure push).
-# A stale `[[snapshot]]` section in an old acts.toml is ignored with a
-# migration warning at startup.
+# NOTE: secure variables have no config section — they are registered at run
+# time through `snap:add` (provider, variable names, timeout, on_missing and a
+# registration secret). Values are never configured or stored here; a run
+# fetches them from its provider on demand.
 
 # grpc service — acts-plugin-grpc. Endpoint used by acts-cli and the
 # acts-channel client libraries.
@@ -1094,7 +1092,7 @@ fn parse_ttl_secs(text: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("invalid ttl '{text}': the duration overflows the seconds range"))
 }
 
-/// Deserialize a snapshot `ttl` config value: suffixed duration string
+/// Deserialize a lease `ttl` config value: suffixed duration string
 /// (`2s`/`5m`/`3h`/`1d`) or a bare integer counting seconds.
 fn de_ttl_secs<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
 where
@@ -1135,11 +1133,10 @@ where
 /// config having a `[nats]` section, so a server without one never tries to
 /// reach a broker.
 ///
-/// Snapshot variables are **not** configured here: a target exists once a
-/// provider publishes its package (`pack:publish` with `options.var`
-/// metadata) or a feed's first `snap:upsert` auto-registers it (pure push).
-/// A leftover `[[snapshot]]` section is reported as a migration warning so
-/// an operator's stale config cannot silently lose its fetch/pull settings.
+/// Secure variables are **not** configured here: a provider exists once an
+/// operator registers it through `snap:add` (or an embedder calls
+/// [`acts::Engine::register_snap`]). Values are never stored; a run fetches
+/// them on demand.
 pub fn engine_builder(
     config: &Config,
     store: Arc<dyn KvStore>,
@@ -1154,14 +1151,6 @@ pub fn engine_builder(
         .set_acl(Arc::new(acl))
         .set_config(config)
         .set_store(store);
-    if config.has("snapshot") {
-        tracing::warn!(
-            "the config still has a '[snapshot]' section: it is no longer read. \
-             Snapshot variables register through `pack:publish` metadata \
-             (options.var); push targets auto-register on the first \
-             `snap:upsert`"
-        );
-    }
     if plugins.grpc {
         builder = builder.add_plugin(&acts_plugin_grpc::GrpcPlugin::new());
     }
@@ -1204,46 +1193,6 @@ mod tests {
         let path = dir.join("acts.toml");
         std::fs::write(&path, body).unwrap();
         (dir, path)
-    }
-
-    #[test]
-    fn a_stale_snapshot_section_is_warned_and_ignored_not_fatal() {
-        // `[[snapshot]]` no longer registers anything: variables register
-        // through `pack:publish` metadata, push targets auto-register on the
-        // first `snap:upsert`. A leftover section — even a malformed one —
-        // must not fail (or panic) the engine build; the operator hears a
-        // migration warning instead.
-        for body in [
-            r#"
-[[snapshot]]
-name = "profile"
-policy = "per_proc"
-
-[[snapshot]]
-name = "secrets"
-policy = "per_task"
-scope = ["unit"]
-on_missing = "error"
-ttl = "5m"
-"#,
-            "snapshot = \"bad\"\n",
-            "[snapshot]\nname = \"p\"\n",
-        ] {
-            let (dir, path) = write_config(body);
-            let config = Config::create(&path).unwrap();
-            engine_builder(
-                &config,
-                Arc::new(MemoryStore::new()),
-                &ServerPlugins {
-                    grpc: false,
-                    web: false,
-                    nats: false,
-                },
-            )
-            .unwrap_or_else(|err| panic!("config {body:?} must not fail: {err}"));
-            std::fs::remove_file(&path).ok();
-            std::fs::remove_dir(&dir).ok();
-        }
     }
 
     /// `[acl] max_sessions` reaches the registry and counts the live total
@@ -1396,9 +1345,8 @@ ttl = "5m"
     }
 
     #[test]
-    fn snapshot_config_ttl_duration_units() {
-        // the ttl parser survives (the lease config still uses it); the
-        // snapshot section itself is no longer read
+    fn lease_config_ttl_duration_units() {
+        // the lease ttl parser
         for (input, want) in [
             ("2s", 2),
             ("5m", 300),

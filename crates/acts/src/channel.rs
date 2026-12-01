@@ -439,7 +439,7 @@ async fn deliver(ctx: &DeliveryContext<'_>, f: &ActWorkflowMessageHandle, e: Eve
     //
     // A request is transient: it never enters the ack/redelivery store (the
     // render stream would otherwise replay `createSurface` on every retry).
-    // Only a *snapshot* request bypasses the resource gate — its fetch gate
+    // Only a *secure-variable* request bypasses the resource gate — its fetch gate
     // answered the scope question. A `ui` envelope is a read of the run.
     let snapshot_request = e.is_req() && e.inner().r#type != crate::ui::MESSAGE_TYPE;
     if !snapshot_request
@@ -551,6 +551,68 @@ pub(crate) fn is_match(glob: &GlobSet, e: &Event<Message>) -> bool {
         }
     }
     true
+}
+
+/// The store's channel rows, back into the delivery registry: the
+/// durable publisher matches an absent subscriber exactly like a live
+/// channel (the message-delivery gate answers its subject's grants), the
+/// retry timer keeps the delivery rows it owns, and a re-registration of
+/// the same channel key hands the backlog over. A row whose subscriber has
+/// not returned within [`crate::store::data::Channel::STALE_AFTER_MILLIS`]
+/// is swept instead — a client that never comes back must not accumulate
+/// delivery work forever.
+pub(crate) async fn load_channels(runtime: &Arc<Runtime>) {
+    let store = runtime.store();
+    let channels = store.collection::<crate::store::data::Channel>();
+    let rows = match channels.query_all(&crate::query::Query::new()).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(error = %err, "persisted channels failed to load");
+            return;
+        }
+    };
+    let now = crate::utils::time::time_millis();
+    let mut loaded = 0usize;
+    let mut swept = 0usize;
+    for row in rows {
+        if now.saturating_sub(row.update_time) > crate::store::data::Channel::STALE_AFTER_MILLIS {
+            tracing::info!(chan = %row.id, subject = %row.subject, "stale channel swept");
+            let _ = channels.delete(&row.id).await;
+            swept += 1;
+            continue;
+        }
+        // Rebuild the declared filters the reconnecting client would
+        // register — the persisted copy matches the same messages.
+        let options: Vars = serde_json::from_str(&row.options).unwrap_or_default();
+        let glob = glob_set(&row.r#type, &row.state, &row.uses, &row.rn, &options);
+        runtime
+            .delivery_targets()
+            .register(crate::event::DeliveryTarget {
+                chan_id: row.id.clone(),
+                // The pattern rides every delivery row the target creates;
+                // rebuild it the way a live channel's `ChannelOptions`
+                // spells it, so a row written by either side reads the same.
+                pattern: crate::ChannelOptions {
+                    id: row.id.clone(),
+                    ack: row.ack,
+                    r#type: row.r#type.clone(),
+                    state: row.state.clone(),
+                    uses: row.uses.clone(),
+                    rn: row.rn.clone(),
+                    options,
+                }
+                .pattern(),
+                ack: row.ack,
+                subject: Some(row.subject.clone()),
+                matches: Arc::new(move |msg: &crate::Message| {
+                    is_match(&glob, &crate::Event::from_inner(msg.clone()))
+                }),
+            });
+        loaded += 1;
+    }
+    if loaded > 0 || swept > 0 {
+        tracing::info!(loaded, swept, "persisted channels restored");
+    }
 }
 
 fn compile_glob(pattern: &str, field: &str) -> globset::GlobMatcher {
@@ -1090,7 +1152,7 @@ mod tests {
         assert!(*seen.lock());
     }
 
-    /// A snapshot request is authorized by its fetch-request gate, not the
+    /// A secure-variable request is authorized by its fetch-request gate, not the
     /// workflow resource gate: it names a scope rather than a run resource,
     /// so the resource gate must not withhold it, and an ack channel must
     /// not store it for redelivery. The `ui` envelope stream is *not*
@@ -1136,7 +1198,7 @@ mod tests {
         deliver(&ctx, &handle, Event::from_inner(workflow)).await;
         assert_eq!(seen.load(Ordering::SeqCst), 0);
 
-        // a snapshot request is handed over, unstored
+        // a secure-variable request is handed over, unstored
         let request = Message {
             id: "r1".to_string(),
             pid: "p1".to_string(),

@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use toml::Table;
 
@@ -103,9 +103,6 @@ pub struct ConfigData {
     /// Interval of the unacknowledged-message retry timer, in seconds (A10).
     /// Omitted follows `tick_interval_secs`; values below 1 are clamped.
     pub retry_interval_secs: Option<i64>,
-    /// Interval of the snapshot-cache TTL sweep, in seconds (A10). Omitted
-    /// follows `tick_interval_secs`; values below 1 are clamped.
-    pub snapshot_interval_secs: Option<i64>,
     /// Operations the ready/timer pass drives per round (A10). At least 1,
     /// capped at 1024.
     pub ready_batch: Option<usize>,
@@ -387,15 +384,6 @@ impl Config {
             .max(1)
     }
 
-    /// The snapshot TTL sweep interval (A10): its own schedule, defaulting to
-    /// the tick when unset. Never zero.
-    pub fn snapshot_interval_secs(&self) -> i64 {
-        self.data
-            .snapshot_interval_secs
-            .unwrap_or_else(|| self.tick_interval_secs())
-            .max(1)
-    }
-
     /// Operations one ready pass drives (A10).
     pub fn ready_batch(&self) -> usize {
         self.data.ready_batch.unwrap_or(128).clamp(1, 1024)
@@ -503,15 +491,15 @@ fn merge_table(base: &mut Table, over: Table) {
     }
 }
 
-/// Controls behavior when a snapshot target's key params or data are absent
-/// at a task's prepare step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+/// What a secure-variable fetch does when the provider does not answer
+/// within its registered timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MissingParamAction {
-    /// Silently skip sealing data for this task.
+    /// Leave the variable unsealed; the expression reads nothing.
     #[default]
     Skip,
-    /// Return an error listing the missing parameters.
+    /// Fail the effect, naming the variable and the provider timeout.
     Error,
 }
 
@@ -700,7 +688,6 @@ dir = "other"
             defaults.projection_interval_secs(),
             defaults.trigger_interval_secs(),
             defaults.retry_interval_secs(),
-            defaults.snapshot_interval_secs(),
         ] {
             assert_eq!(interval, defaults.tick_interval_secs());
         }
@@ -709,7 +696,7 @@ dir = "other"
         let path = write(
             &dir,
             "loops.toml",
-            "tick_interval_secs = 15\nready_interval_secs = 1\nrecovery_interval_secs = 90\noutbox_interval_secs = 2\nprojection_interval_secs = 30\ntrigger_interval_secs = 7\nretry_interval_secs = 9\nsnapshot_interval_secs = 120\n",
+            "tick_interval_secs = 15\nready_interval_secs = 1\nrecovery_interval_secs = 90\noutbox_interval_secs = 2\nprojection_interval_secs = 30\ntrigger_interval_secs = 7\nretry_interval_secs = 9\n",
         );
         let config = Config::create(&path).unwrap();
         // One loop moving never moves another.
@@ -719,7 +706,6 @@ dir = "other"
         assert_eq!(config.projection_interval_secs(), 30);
         assert_eq!(config.trigger_interval_secs(), 7);
         assert_eq!(config.retry_interval_secs(), 9);
-        assert_eq!(config.snapshot_interval_secs(), 120);
         // An unset loop still follows the tick.
         let with_tick = write(&dir, "tick.toml", "tick_interval_secs = 4\n");
         let config = Config::create(&with_tick).unwrap();

@@ -242,7 +242,7 @@ impl Scope {
         f(&mut self.env.write());
     }
 
-    /// The owner's snapshot scope authority (the legacy `PROC_OWNER`).
+    /// The owner's authority and business context (the legacy `PROC_OWNER`).
     pub(crate) fn owner_scope(&self) -> ScopePolicy {
         self.with_env(|env| env.get::<ScopePolicy>(consts::PROC_OWNER))
             .unwrap_or_default()
@@ -486,6 +486,15 @@ impl ScopeTask {
 
     pub(crate) fn has_sealed_local(&self, name: &str) -> bool {
         self.sealed.read().get_value(name).is_some()
+    }
+
+    /// The acting node's declaration as one JSON blob: every string this
+    /// effect may evaluate (params, guard, outputs, options, ui) rides in
+    /// it. A caller that only needs to know whether an expression names
+    /// something scans this instead of walking the declaration field by
+    /// field — a field added later cannot be missed.
+    pub(crate) fn declaration_json(&self) -> String {
+        serde_json::to_string(&self.node.content).unwrap_or_default()
     }
 
     pub fn sealed(&self, _scope: &Arc<Scope>, name: &str) -> Option<Vars> {

@@ -24,7 +24,7 @@ It is a statement at the call site rather than the absence of a setting, and
 logging in is then refused with "the acl is disabled: requests need no login".
 
 There is no *implicit* unrestricted policy anywhere: not an incomplete grant
-list, not a process nobody claimed, not a snapshot scope nobody named. Each of
+list, not a process nobody claimed, not a provider registration nobody named. Each of
 those is the read-nothing case described where it appears below.
 
 ## Where the users live
@@ -32,8 +32,7 @@ those is the read-nothing case described where it appears below.
 The engine keeps the *policy* and the *registry* apart, in two crates:
 
 - **`acts`** holds what the engine enforces. `acts::Principal` is the compiled
-  answer — it decides whether an action, a snapshot scope and a resource name
-  are allowed — and `acts::AccessControl` is the port the engine talks through:
+  answer — it decides whether an action and a resource name are allowed — and `acts::AccessControl` is the port the engine talks through:
   `load`, `enabled`, `authenticate`, `anonymous`, `login`, `refresh`, `logout`,
   `set_user`, `del_user`, `user_names`, `get_user`. `Engine::acl()` hands back
   the installed one as `Arc<dyn AccessControl>`. `acts::UserPolicy` is the
@@ -96,12 +95,12 @@ passwords, and whether the user is unrestricted. A user carries:
 | `passwords` | one or more passwords; each is stored salted (sha256 with a per-password salt), never in clear text. Several entries let you rotate without downtime: add the new one, then remove the old. |
 | `allow` / `deny` | the command and catalog patterns that decide which **actions** the user may run (`deny` wins). |
 | `patterns` | resource-name (`rn`) patterns, over the workflows the user may deploy and start. |
-| `snapshot` | per target, the scope patterns the user owns. |
+| `snapshot` | legacy per-target scope grants, retained for stored policies; the secure-variable path authorizes by provider registration and the business token. |
 | `enabled` | a disabled user cannot log in and its live sessions die. |
 
 The engine always starts with the builtin administrator `admin`:
 
-- it is unrestricted (every action, every snapshot scope, every resource);
+- it is unrestricted (every action, every resource);
 - its password is taken from `ACTS_ADMIN_PASSWORD` on the first start of a
   fresh store, or generated and **printed to the log once** when that variable
   is not set — change it with `acl:setuser`;
@@ -185,16 +184,16 @@ silently granting — or denying — nothing.
 
 | Group | Actions |
 | --- | --- |
-| `@read` | `model:ls` `model:get` `pack:ls` `pack:get` `proc:ls` `proc:get` `task:ls` `task:get` `msg:ls` `msg:get` `evt:ls` `evt:get` `snap:get` `snap:ls` `msg:sub` `acl:whoami` `acl:getuser` `acl:users` |
-| `@deploy` | `model:deploy` `pack:publish` |
+| `@read` | `model:ls` `model:get` `pack:ls` `pack:get` `proc:ls` `proc:get` `task:ls` `task:get` `msg:ls` `msg:get` `evt:ls` `evt:get` `snap:ls` `msg:sub` `acl:whoami` `acl:getuser` `acl:users` |
+| `@deploy` | `model:deploy` `pack:publish` `snap:add` `snap:rm` |
 | `@execute` | `proc:start` `proc:start_from_model` `evt:start` `act:push` `act:remove` `act:submit` `act:complete` `act:abort` `act:cancel` `act:back` `act:skip` `act:error` `msg:ack` |
-| `@write` | `model:rm` `pack:rm` `msg:rm` `msg:redo` `msg:redo_all` `msg:clear` `msg:unsub` `snap:upsert` `snap:remove` `acl:setuser` `acl:deluser` `acl:logout_user` `acl:disable_user` `acl:enable_user` `ext:register_var`, plus `acl:login` `acl:refresh` `acl:logout` (which need no grant at all) |
+| `@write` | `model:rm` `pack:rm` `msg:rm` `msg:redo` `msg:redo_all` `msg:clear` `msg:unsub` `snap:reply` `acl:setuser` `acl:deluser` `acl:logout_user` `acl:disable_user` `acl:enable_user` `ext:register_var`, plus `acl:login` `acl:refresh` `acl:logout` (which need no grant at all) |
 | `@all` | every action (`@*` and `*` are the same grant) |
 
 The groups separate the four ways a deployment is usually divided: `@read`
 looks, `@deploy` puts work into the catalogue, `@execute` runs it and drives it
 through its acts, and `@write` changes or destroys stored state — the removals,
-the snapshot feeds and the **user registry itself** (`acl:setuser`/`acl:deluser`,
+`snap:reply` and the **user registry itself** (`acl:setuser`/`acl:deluser`,
 `acl:logout_user`/`acl:disable_user`/`acl:enable_user`), so granting `@write` is
 an administrative act. An action that no group names is `write`, because an
 unknown operation is never a read.
@@ -202,7 +201,7 @@ unknown operation is never a read.
 Granting one group never implies another: `@execute` starts and drives runs but
 deploys and removes nothing, and `@write` does not let a user run anything.
 `@all` in `allow` makes the user unrestricted — every action passes, every
-snapshot scope is readable, every resource name may be deployed; in `deny` it
+secure variable may be answered, every resource name may be deployed; in `deny` it
 refuses everything, overriding any grant a command pattern would have given.
 
 `ext:register_var` is the embedder's own surface — installing a user var module
@@ -249,20 +248,30 @@ or start it — claiming nothing is not claiming everything. The check runs at
 deploy, at process start and again at trigger start, so both the wire actions
 and an embedder that drives the model directly are held to it.
 
-### Snapshot scopes
+### Secure variables (`snap`)
 
-The `snapshot` field is a table of target → scope patterns, per target; a
-`$subject` in a pattern is replaced by the user name, so
-`["$subject"]` means "my own scope only" and `["$subject/*"]` means "the
-scopes under my own name".
+Secure-variable values are never stored or cached: the business system answers
+them on demand. It registers a provider with `snap:add` (a `@deploy` action):
 
-```jsonc
-// acl:setuser {user: {name: "alice", allow: ["@read", "snap:upsert"],
-//                     snapshot: {"secrets": ["$subject"], "profile": ["$subject/*"]}}}
+```json
+{ "provider": "tenant-a", "vars": ["profile", "securets"],
+  "timeout_ms": 3000, "on_missing": "error", "secret": "registration-secret" }
 ```
 
-An absent target in the table is not owned at all; an unrestricted user owns
-everything.
+The registration (`SnapProvider`) is persisted in the `snap` collection; only a
+salted hash of the secret is kept, and the same secret is required to update
+(`snap:add`) or remove (`snap:rm`) it. When a run's owner context names that
+provider (`context.provider`), an expression reading `$profile`:
+
+1. reads `profile` from the run's own scope when it already carries it;
+2. otherwise emits a `type: "req"` message with
+   `inputs.params = { name, scope, provider, token }` — `scope` is the owner
+   context (`subject` plus tenant/unit/…), `token` is the business credential;
+3. seals the provider's `snap:reply` data into that evaluation only.
+
+The req gate delivers a request only to a subscriber whose `context.provider`
+matches the message's provider, so the token never reaches an unrelated
+channel. A timeout follows `on_missing` (`skip`/`error`).
 
 ## The executor
 
@@ -283,41 +292,16 @@ let executor = engine.executor(&Principal::unrestricted());
 ```
 
 The executor also decides what a run it starts *carries*: `proc().start()` and
-`evt().start()` seal the principal's snapshot scopes and resource patterns into
-the process, so a caller cannot widen its own reading by putting an authority in
-the request. Two callers of the same model therefore read what each of them
-owns, and a run that starts on an `rn` the user does not own is refused before
-it exists.
+`evt().start()` seal the principal's `ScopePolicy` (owner context and resource
+patterns) into the process, so a caller cannot widen its own reading by putting
+an authority in the request. Two callers of the same model therefore read what
+each of them owns, and a run that starts on an `rn` the user does not own is
+refused before it exists.
 
 An embedder is not outside this: it reaches the engine through an executor like
 everyone else, so its operations are checked against the principal it passed.
 Passing `Principal::unrestricted()` is a statement ("this is the engine's own
 work", or "this deployment opted out") and it is written at the call site.
-
-## Snapshot scope ownership
-
-A snapshot target is addressed by `target` × `scope` ([snapshot-backed sealed
-data](./model/act.md)). The `snapshot` table of a user narrows which scopes of
-which targets that user owns; `$subject` is replaced by the user name, so
-`["$subject"]` means "my own scope only".
-
-The rule is enforced twice:
-
-- On the `snap:*` actions — a read or write of a scope outside the caller's
-  set is refused, and `snap:ls` returns only the scopes the subject owns, so
-  one tenant cannot enumerate another's.
-- At **seal time** — a process carries its starter's rules, and the scheduler
-  re-checks them before freezing a snapshot value into a task. A workflow
-  therefore cannot read another subject's data by being started with someone
-  else's `uid`.
-
-A run's authority comes from one place: the principal whose executor started
-it. A subflow inherits its parent's authority, so it can never read more than
-the run that opened it. A run the engine started with no caller at all — a
-`schedule` trigger, an embedder calling `Runtime::start` directly — carries
-*no* authority and reads no snapshot scope: an absent authority is not an
-unlimited one, and a task that needs owned data fails at its seal with the
-subject it lacks instead of being handed the data plane.
 
 ## Message face
 
@@ -367,7 +351,7 @@ Four kinds of rule, and each is checked at the layer that can express it:
 | Rule | Enforced on | By |
 | --- | --- | --- |
 | action permission | every operation, in one table | the user's `allow`/`deny` patterns (command globs and `@`catalog groups) |
-| snapshot scope ownership | `snap:*` actions, and again at seal time | the user's `snapshot` table (`$subject`) |
+| secure-variable provider | `snap:add`/`snap:rm` (`@deploy`), `snap:reply` (`@write`), and the req gate | the provider registration plus the business token |
 | resource ownership | `model:deploy`, `proc:start`, `proc:start_from_model`, `evt:start` | the user's `patterns` over the workflow's `rn` |
 | channel namespace | channel key and `msg:unsub` | the authenticated subject (the user name) |
 
@@ -488,7 +472,9 @@ acts-cli auth user rm alice
 - `--allow`/`--deny` take the command patterns and `@`catalog groups above and
   **replace** the list; `--pattern` sets the resource-name patterns (repeat it
   for several; the list replaces the previous one); `--snapshot`
-  takes `TARGET=GLOB[,GLOB]`; `--password` adds a password and
+  takes `TARGET=GLOB[,GLOB]` (a legacy grant; the secure-variable path no
+  longer consults it — the provider registration and the business token do);
+  `--password` adds a password and
   `--rm-password` removes one by its plaintext; `--disable`/`--enable` switch
   the user (login is refused and live sessions die while disabled).
 - Every `auth user …` command runs as the session's own identity: `set` and

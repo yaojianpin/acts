@@ -41,6 +41,7 @@ pub mod runtime {
     pub use crate::scheduler::{Context, Scope, ScopeNode, ScopeSpec, ScopeTask, TaskState};
 }
 
+mod channel;
 mod config;
 mod engine;
 mod env;
@@ -94,8 +95,8 @@ pub use export::error::{
     ExternalCode, ExternalError, INTERNAL_MESSAGE, new_correlation_id, safe_text,
 };
 pub use export::{
-    Channel, ChannelOptions, CpuStatus, Executor, HealthStatus, LoopStatus, MemoryStatus,
-    ProcessCounts, RunHandle, RunOutcome, StorageStatus, StoreWriterStatus, SystemStatus,
+    CpuStatus, Executor, HealthStatus, LoopStatus, MemoryStatus, ProcessCounts, RunHandle,
+    RunOutcome, StorageStatus, StoreWriterStatus, SystemStatus,
 };
 pub use ingress::{
     ActionPermit, AdmissionReject, Ingress, IngressConfig, Level, Metrics, ParsePermit, Profile,
@@ -112,7 +113,10 @@ pub use plugin::{
     TransportDrainReport,
 };
 pub use signal::Signal;
-pub use snapshot::{MAX_TTL_SECS, SnapshotEntry, SnapshotManager, SnapshotOptions, SnapshotPolicy};
+pub use snapshot::{
+    DEFAULT_TIMEOUT_MS, MAX_NAME_BYTES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, SnapProvider,
+    SnapProviderSpec,
+};
 pub use store::*;
 pub use tokio_util::sync::CancellationToken;
 pub use ui::{UiContext, UiProvider, envelope_messages};
@@ -123,3 +127,5 @@ pub(crate) use crate::scheduler::NodeKind;
 pub(crate) use crate::scheduler::TaskState;
 pub(crate) type ShareLock<T> = Arc<RwLock<T>>;
 pub(crate) use package::Package;
+
+pub use channel::{Channel, ChannelOptions};

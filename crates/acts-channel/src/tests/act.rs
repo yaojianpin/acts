@@ -37,65 +37,71 @@ async fn grpc_client_reports_a_refused_connection() {
     assert!(!err.to_string().is_empty());
 }
 
-/// The snapshot feed: an upsert lands under its scope and revision, and a
-/// remove tombstones it.
+/// The secure-variable provider surface: `snap:add` registers, the same
+/// secret updates, another is refused, and `snap:rm` deletes.
 #[tokio::test]
-async fn snapshots_upsert_and_remove() {
+async fn snap_providers_add_update_and_remove() {
     let (tx, rx) = oneshot::channel();
     let port = start_server(rx).await;
     let url = format!("http://{}:{port}", server_addr());
     let mut client = ActsChannel::connect(&url).await.unwrap();
 
     let ret = client
-        .upsert_snapshot("profile", "u1", 5, crate::Vars::new().with("val", "x"))
+        .add_snap(
+            "tenant-a",
+            vec!["profile".to_string(), "securets".to_string()],
+            Some(1500),
+            Some("error"),
+            "registration-secret",
+        )
         .await
         .unwrap();
     assert_eq!(ret.data, Some(true));
 
-    let entry: serde_json::Value = client
-        .send(
-            "snap:get",
-            crate::Vars::new()
-                .with("name", "profile")
-                .with("scope", "u1"),
-        )
+    let rows: serde_json::Value = client
+        .send("snap:ls", crate::Vars::new())
         .await
         .unwrap()
         .data
         .unwrap();
-    assert_eq!(entry["scope"], serde_json::json!("u1"));
-    assert_eq!(entry["rev"], serde_json::json!(5));
-    assert_eq!(entry["data"]["val"], serde_json::json!("x"));
+    assert_eq!(rows[0]["provider"], serde_json::json!("tenant-a"));
+    assert_eq!(rows[0]["vars"], serde_json::json!(["profile", "securets"]));
+    assert!(rows[0].get("secret").is_none());
 
-    // a revision not newer than the cached one is ignored
+    // the same secret updates; another is refused
     let ret = client
-        .upsert_snapshot(
-            "profile",
-            "u1",
-            5,
-            crate::Vars::new().with("val", "ignored"),
+        .add_snap(
+            "tenant-a",
+            vec!["profile".to_string()],
+            None,
+            None,
+            "registration-secret",
         )
         .await
         .unwrap();
     assert_eq!(ret.data, Some(true));
+    assert!(
+        client
+            .add_snap("tenant-a", vec!["profile".to_string()], None, None, "wrong",)
+            .await
+            .is_err()
+    );
 
-    let ret = client.remove_snapshot("profile", "u1").await.unwrap();
-    assert_eq!(ret.data, Some(true));
-    let entry: serde_json::Value = client
-        .send(
-            "snap:get",
-            crate::Vars::new()
-                .with("name", "profile")
-                .with("scope", "u1"),
-        )
-        .await
-        .unwrap()
-        .data
-        .unwrap();
-    assert_eq!(entry, serde_json::Value::Null);
-
-    // removing a target the server does not know is a refusal, not a panic
-    assert!(client.remove_snapshot("unknown", "u1").await.is_err());
+    assert_eq!(
+        client
+            .remove_snap("tenant-a", "registration-secret")
+            .await
+            .unwrap()
+            .data,
+        Some(true)
+    );
+    // removing a provider the server does not know is a refusal
+    assert!(
+        client
+            .remove_snap("tenant-a", "registration-secret")
+            .await
+            .is_err()
+    );
     tx.send(()).unwrap();
 }
 

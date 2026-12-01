@@ -275,7 +275,6 @@ const SMALL_ACTIONS: &[&str] = &[
     "msg:ack",
     "evt:ls",
     "evt:get",
-    "snap:get",
     "snap:ls",
     "msg:sub",
     "msg:unsub",
@@ -286,8 +285,8 @@ const SMALL_ACTIONS: &[&str] = &[
 /// External entry points (`evt:start`, the HTTP `/hooks/{event_id}` route
 /// under its `evt:start` name): attacker-shaped JSON, bounded harder.
 const EVENT_ACTIONS: &[&str] = &["evt:start"];
-/// Snapshot feed writes.
-const SNAPSHOT_ACTIONS: &[&str] = &["snap:upsert", "snap:remove", "snap:reply"];
+/// Secure-variable registrations and the provider's answer.
+const SNAPSHOT_ACTIONS: &[&str] = &["snap:add", "snap:rm", "snap:reply"];
 /// Process starts: inputs and vars, plus the model load and scheduler write
 /// they trigger.
 const START_ACTIONS: &[&str] = &["proc:start", "proc:start_from_model"];
@@ -951,7 +950,7 @@ mod tests {
             8 * 1024 * 1024
         );
         assert_eq!(ingress.profile("proc:start").class, "start");
-        assert_eq!(ingress.profile("snap:upsert").class, "snapshot");
+        assert_eq!(ingress.profile("snap:add").class, "snapshot");
         assert_eq!(ingress.profile("evt:start").class, "event");
         assert_eq!(ingress.profile("msg:ack").class, "small");
         assert_eq!(ingress.profile("totally:unknown").class, "default");

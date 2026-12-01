@@ -7,7 +7,6 @@
 
 use acts::{Engine, UserSpec, Workflow, actions::apply_as};
 use acts_acl::{ADMIN_USER, AclUsers};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// A model with a resource name (`rn`) and a single trivial step.
@@ -341,24 +340,16 @@ async fn catalog_groups_gate_whole_command_classes() {
 }
 
 #[tokio::test]
-async fn snapshot_scopes_belong_to_their_subject() {
+async fn snap_provider_registrations_are_guarded_by_their_secret() {
     let engine = engine().await;
-    for (user, scope) in [("alice", "alice"), ("bob", "bob")] {
+    for user in ["alice", "bob"] {
         engine
             .acl()
             .set_user(&UserSpec {
                 name: user.to_string(),
                 add_passwords: vec!["p".to_string()],
-                allow: Some(vec![
-                    "snap:upsert".to_string(),
-                    "snap:get".to_string(),
-                    "snap:ls".to_string(),
-                ]),
+                allow: Some(vec!["@read".to_string(), "@deploy".to_string()]),
                 patterns: Some(vec!["*".to_string()]),
-                snapshot: Some(HashMap::from([(
-                    "secrets".to_string(),
-                    vec!["$subject".to_string()],
-                )])),
                 ..Default::default()
             })
             .await
@@ -370,68 +361,52 @@ async fn snapshot_scopes_belong_to_their_subject() {
         apply_as(
             &engine,
             &principal,
-            "snap:upsert",
+            "snap:add",
             acts::Vars::new()
-                .with("name", "secrets")
-                .with("scope", scope)
-                .with("rev", 1u64)
-                .with(
-                    "data",
-                    acts::Vars::new().with("TOKEN", format!("{scope}-secret")),
-                ),
+                .with("provider", user)
+                .with("vars", vec!["secrets".to_string()])
+                .with("secret", format!("{user}-secret")),
         )
         .await
-        .expect("a subject writes its own scope");
+        .expect("a deployer registers its own provider");
     }
 
     let alice = engine
         .acl()
         .authenticate(Some(&login(&engine, "alice", "p").await))
         .unwrap();
-    // alice reads her own scope...
-    let own = apply_as(
-        &engine,
-        &alice,
-        "snap:get",
-        acts::Vars::new()
-            .with("name", "secrets")
-            .with("scope", "alice"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(own["data"]["TOKEN"], "alice-secret");
-    // ...but not bob's
-    let denied = apply_as(
-        &engine,
-        &alice,
-        "snap:get",
-        acts::Vars::new()
-            .with("name", "secrets")
-            .with("scope", "bob"),
-    )
-    .await
-    .expect_err("another subject's scope is not readable");
-    assert!(
-        matches!(denied, acts::actions::Error::Denied(_)),
-        "{denied:?}"
-    );
-
-    // the listing shows only what she owns
-    let listed = apply_as(
-        &engine,
-        &alice,
-        "snap:ls",
-        acts::Vars::new().with("name", "secrets"),
-    )
-    .await
-    .unwrap();
-    let scopes: Vec<&str> = listed
+    // the registration is listed without its secret hash
+    let listed = apply_as(&engine, &alice, "snap:ls", acts::Vars::new())
+        .await
+        .unwrap();
+    let providers: Vec<&str> = listed
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|row| row["scope"].as_str())
+        .filter_map(|row| row["provider"].as_str())
         .collect();
-    assert_eq!(scopes, vec!["alice"]);
+    assert_eq!(providers, vec!["alice", "bob"]);
+    assert!(listed[0].get("secret").is_none());
+
+    // another subject's registration cannot be updated or removed with the
+    // wrong secret
+    for action in ["snap:add", "snap:rm"] {
+        let denied = apply_as(
+            &engine,
+            &alice,
+            action,
+            acts::Vars::new()
+                .with("provider", "bob")
+                .with("vars", vec!["secrets".to_string()])
+                .with("secret", "alice-secret"),
+        )
+        .await
+        .expect_err("another provider's secret is required");
+        assert!(
+            matches!(denied, acts::actions::Error::Denied(_)),
+            "{action}: {denied:?}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -15,7 +15,7 @@ const MAX_IN_FLIGHT: usize = 65_536;
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 
 /// Floor of `[nats].max_payload_bytes`: below 1 KiB even the small actions
-/// (`msg:ack`, `snap:remove`) cannot carry their arguments.
+/// (`msg:ack`, `snap:rm`) cannot carry their arguments.
 const MIN_MAX_PAYLOAD_BYTES: usize = 1024;
 
 /// Ceiling of `[nats].max_payload_bytes`: past 64 MiB it is no cap at all.

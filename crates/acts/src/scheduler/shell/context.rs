@@ -1,10 +1,9 @@
 use crate::{
-    ActError, Executor, MissingParamAction, Result, Vars,
+    ActError, Executor, Result, Vars,
     scheduler::{
         Runtime,
         shell::{Scope, ScopeTask},
     },
-    snapshot::{SnapshotPolicy, SnapshotStore, join_scope, resolve_scope_params},
     utils::consts,
 };
 
@@ -280,109 +279,7 @@ impl Context {
     /// the run's durable state.
     pub async fn prepare(&self) -> Result<()> {
         self.init_vars(&self.task());
-        self.resolve_sealed().await?;
-        Ok(())
-    }
-
-    /// Resolve snapshot-backed sealed data for this effect prepare.
-    ///
-    /// The result lives only in the headless [`ScopeTask`]. It is never
-    /// written to the aggregate or the `vars` row, and a restart/retry
-    /// re-resolves from the in-memory snapshot cache instead of restoring an
-    /// earlier seal. See the `snapshot` module docs for the boundary.
-    pub async fn resolve_sealed(&self) -> Result<()> {
-        // Snapshot-backed sealed data — a local cache read only. Feeds
-        // (gRPC/NATS/Kafka adapters or embedders calling
-        // `engine.snapshot().upsert`) write out-of-band, so this never does
-        // network I/O. Missing params / absent data follow the target's
-        // `on_missing` action.
-        //
-        // The process's owner credential decides which scopes it may read: a
-        // process started by one caller cannot seal another subject's value,
-        // however its vars were set. Enforced here rather than at the start
-        // operation because the scope key is only resolvable on the task
-        // chain, at prepare time.
-        let owner = self.proc.owner_scope();
-        let snapshots: Vec<(String, Arc<SnapshotStore>)> = self.runtime.snapshot_registry().list();
-        for (name, store) in snapshots {
-            let task = self.task();
-            let options = &store.options;
-            // A value already resolved on this headless task wins: one
-            // prepare never re-seals a target it sealed itself. The kernel
-            // builds a fresh scope per effect, so `PerProc` has no durable
-            // lineage to inherit from — see `snapshot`'s module docs.
-            if options.policy == SnapshotPolicy::PerProc && task.sealed(&self.proc, &name).is_some()
-            {
-                continue;
-            }
-            if task.has_sealed_local(&name) {
-                continue;
-            }
-            let values = match resolve_scope_params(&task, &self.proc, options) {
-                Ok(values) if values.is_empty() && options.fetch.is_some() => {
-                    // a fetch target with no declared scope params composes
-                    // its scope key from the sealed owner context: the
-                    // provider self-filters on the same keys
-                    owner
-                        .context
-                        .values()
-                        .map(|value| serde_json::Value::from(value.as_str()))
-                        .collect::<Vec<_>>()
-                }
-                Ok(values) => values,
-                Err(missing) => match options.on_missing {
-                    MissingParamAction::Skip => continue,
-                    MissingParamAction::Error => {
-                        return Err(ActError::Runtime(format!(
-                            "snapshot '{name}' missing required params: {missing:?}"
-                        )));
-                    }
-                },
-            };
-            let scope = join_scope(&values);
-            if !owner.allows(&name, &scope) {
-                return Err(ActError::Denied(format!(
-                    "snapshot '{name}' scope '{scope}' is not owned by subject '{}'",
-                    owner.subject
-                )));
-            }
-            match store.get(&scope) {
-                Some(entry) => task.set_sealed(&name, entry.data.clone()),
-                None => {
-                    // The pull path: a fetch-enabled target asks its provider
-                    // once, bounded — and only after the scope check above
-                    // passed, so a run never fetches a scope it does not own.
-                    // No fetch configured, or no reply in time: the target's
-                    // `on_missing` decides, exactly like a push miss.
-                    let mut entry = None;
-                    if let Some(fetch) = &store.options.fetch {
-                        let fetched = crate::snapshot::snap_fetch(
-                            &self.runtime,
-                            self.proc.id(),
-                            &owner,
-                            &name,
-                            &scope,
-                            fetch.timeout(),
-                        )
-                        .await;
-                        if fetched {
-                            entry = store.get(&scope);
-                        }
-                    }
-                    match entry {
-                        Some(entry) => task.set_sealed(&name, entry.data.clone()),
-                        None => match options.on_missing {
-                            MissingParamAction::Skip => continue,
-                            MissingParamAction::Error => {
-                                return Err(ActError::Runtime(format!(
-                                    "snapshot '{name}' has no data for scope '{scope}'"
-                                )));
-                            }
-                        },
-                    }
-                }
-            }
-        }
+        self.runtime.env().resolve(self).await?;
         Ok(())
     }
 
@@ -451,8 +348,17 @@ mod tests {
                 .with_var("v", 1)
                 .with_env("declared", "from-env")
                 .with_step(|step| {
-                    step.with_id("s1")
-                        .with_uses("test.irq", Vars::new().with("p", "${{ v }}"))
+                    step.with_id("s1").with_uses(
+                        "test.irq",
+                        // the snapshot tests' target names: a declaration
+                        // that names a variable is what moves it into the
+                        // seal path
+                        Vars::new()
+                            .with("p", "${{ v }}")
+                            .with("profile", "${{ $profile.name }}")
+                            .with("skip", "${{ $skip.name }}")
+                            .with("error", "${{ $error.name }}"),
+                    )
                 }),
             pushed: None,
             vars,
@@ -540,317 +446,231 @@ mod tests {
         assert!(ctx.get_env::<String>("ACTS_SURELY_MISSING_KEY").is_none());
     }
 
-    /// A registered snapshot target seals its value onto the headless task;
-    /// the value never reaches `find`.
-    #[tokio::test]
-    async fn a_snapshot_target_seals_its_data() {
-        let runtime = new_runtime(&Config::default());
-        let options = crate::snapshot::SnapshotOptions {
-            scope: vec!["uid".into()],
-            on_missing: MissingParamAction::Error,
-            ..crate::snapshot::SnapshotOptions::per_task()
-        };
-        runtime.register_snap("profile", options, None).unwrap();
-        runtime.snapshot_store("profile").unwrap().upsert(
-            "u9",
-            1,
-            Vars::new().with("name", "sealed"),
-        );
+    fn provider_owner(provider: &str, extra: &[(&str, &str)]) -> crate::ScopePolicy {
+        let mut context =
+            std::collections::BTreeMap::from([("provider".to_string(), provider.to_string())]);
+        context.insert("token".to_string(), "business-token".to_string());
+        for (k, v) in extra {
+            context.insert((*k).to_string(), (*v).to_string());
+        }
+        crate::ScopePolicy {
+            subject: "u1".into(),
+            all: true,
+            context,
+            ..crate::ScopePolicy::default()
+        }
+    }
 
-        let ctx = ctx(
-            &runtime,
-            &spec(open_owner(), vec![("uid".into(), "\"u9\"".into())]),
-        );
+    async fn register_profile(
+        runtime: &Arc<Runtime>,
+        on_missing: MissingParamAction,
+        timeout_ms: u64,
+    ) {
+        let spec = crate::SnapProviderSpec::new(
+            "t1",
+            vec!["profile".to_string()],
+            timeout_ms,
+            on_missing,
+            "provider-secret",
+        )
+        .unwrap();
+        runtime.add_snap_provider(spec).await.unwrap();
+    }
+
+    /// A provider registered under the owner's context provider answers
+    /// `$profile` from the run's own scope when that scope already carries
+    /// it — no request is emitted.
+    #[tokio::test]
+    async fn a_scope_value_is_read_directly() {
+        let runtime = new_runtime(&Config::default());
+        register_profile(&runtime, MissingParamAction::Error, 100).await;
+
+        let owner = provider_owner("t1", &[]);
+        let spec = ScopeSpec {
+            model: Workflow::new().with_id("wf-direct").with_step(|step| {
+                step.with_id("s1")
+                    .with_uses("test.irq", Vars::new().with("p", "${{ $profile.name }}"))
+            }),
+            ..spec(
+                owner,
+                vec![("profile".into(), r#"{"name":"sealed"}"#.into())],
+            )
+        };
+        let ctx = ctx(&runtime, &spec);
         ctx.prepare().await.unwrap();
         let sealed = ctx.task().sealed(&ctx.proc, "profile").unwrap();
         assert_eq!(sealed.get::<String>("name").as_deref(), Some("sealed"));
-        assert!(ctx.task().find::<Vars>(&ctx.proc, "profile").is_none());
-
-        // A second prepare keeps the local seal instead of re-resolving.
-        ctx.prepare().await.unwrap();
         assert!(ctx.task().has_sealed_local("profile"));
+        assert!(runtime.fetch_registry().pending_keys().is_empty());
     }
 
-    /// A missing scope parameter follows the target's `on_missing`: skip the
-    /// target, or refuse the prepare with the missing names.
+    /// The owner context itself may carry the variable as a JSON object; it
+    /// is read directly and the credential fields never become variables.
     #[tokio::test]
-    async fn a_missing_scope_parameter_follows_on_missing() {
+    async fn an_owner_context_value_is_read_directly() {
         let runtime = new_runtime(&Config::default());
-        let mut skip = crate::snapshot::SnapshotOptions::per_task();
-        skip.scope = vec!["uid".into()];
-        skip.on_missing = MissingParamAction::Skip;
-        runtime.register_snap("skip", skip, None).unwrap();
-        let ctx = ctx(&runtime, &spec(open_owner(), Vec::new()));
-        ctx.prepare().await.unwrap();
-        assert!(!ctx.task().has_sealed_local("skip"));
+        register_profile(&runtime, MissingParamAction::Error, 100).await;
+        let owner = provider_owner("t1", &[("profile", r#"{"name":"ctx"}"#)]);
+        let direct = ctx(&runtime, &spec(owner, Vec::new()));
+        direct.prepare().await.unwrap();
+        let sealed = direct.task().sealed(&direct.proc, "profile").unwrap();
+        assert_eq!(sealed.get::<String>("name").as_deref(), Some("ctx"));
+        assert!(runtime.fetch_registry().pending_keys().is_empty());
 
-        let mut error = crate::snapshot::SnapshotOptions::per_task();
-        error.scope = vec!["uid".into()];
-        error.on_missing = MissingParamAction::Error;
-        runtime.register_snap("error", error, None).unwrap();
-        let failure = ctx.prepare().await.unwrap_err();
+        // `token` is a credential, not a variable, even when registered.
+        let provider = crate::SnapProviderSpec::new(
+            "t1",
+            vec!["token".to_string()],
+            100,
+            MissingParamAction::Error,
+            "provider-secret",
+        )
+        .unwrap();
+        runtime.add_snap_provider(provider).await.unwrap();
+        let token_spec = ScopeSpec {
+            model: Workflow::new().with_id("wf-token").with_step(|step| {
+                step.with_id("s1")
+                    .with_uses("test.irq", Vars::new().with("p", "${{ $token.name }}"))
+            }),
+            ..spec(provider_owner("t1", &[]), Vec::new())
+        };
+        let token_ctx = ctx(&runtime, &token_spec);
+        let failure = token_ctx.prepare().await.unwrap_err();
         assert!(
-            format!("{failure}").contains("missing required params"),
+            format!("{failure}").contains("was not answered"),
             "{failure}"
         );
     }
 
-    /// A scope the caller does not own is denied before the store is read,
-    /// and absent data follows `on_missing` like an absent parameter.
+    /// A fetch reply seals the value for this evaluation; a timeout folds
+    /// into the provider's `on_missing`.
     #[tokio::test]
-    async fn snapshot_authority_and_absent_data_are_enforced() {
+    async fn a_fetch_reply_seals_and_a_timeout_follows_on_missing() {
         let runtime = new_runtime(&Config::default());
-        let options = crate::snapshot::SnapshotOptions {
-            scope: vec!["uid".into()],
-            on_missing: MissingParamAction::Error,
-            ..crate::snapshot::SnapshotOptions::per_task()
-        };
-        runtime.register_snap("profile", options, None).unwrap();
-        runtime.snapshot_store("profile").unwrap().upsert(
-            "u9",
-            1,
-            Vars::new().with("name", "sealed"),
+        register_profile(&runtime, MissingParamAction::Error, 200).await;
+
+        let owner = provider_owner("t1", &[("tenant", "t1"), ("unit", "u9")]);
+        let scope = serde_json::json!({
+            "subject": "u1",
+            "tenant": "t1",
+            "unit": "u9",
+        })
+        .to_string();
+        let req_id = runtime
+            .fetch_registry()
+            .preannounce("t1", "profile", &scope);
+        let registry = runtime.fetch_registry().clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert!(registry.resolve(&req_id, Some("t1"), Vars::new().with("name", "fetched")));
+        });
+
+        let flow_ctx = ctx(&runtime, &spec(owner, Vec::new()));
+        flow_ctx.prepare().await.unwrap();
+        let sealed = flow_ctx.task().sealed(&flow_ctx.proc, "profile").unwrap();
+        assert_eq!(sealed.get::<String>("name").as_deref(), Some("fetched"));
+        assert!(runtime.fetch_registry().pending_keys().is_empty());
+
+        // no answer: Error refuses, Skip leaves the variable unsealed
+        let runtime = new_runtime(&Config::default());
+        register_profile(&runtime, MissingParamAction::Error, 100).await;
+        let err_ctx = ctx(&runtime, &spec(provider_owner("t1", &[]), Vec::new()));
+        let failure = err_ctx.prepare().await.unwrap_err();
+        assert!(
+            format!("{failure}").contains("was not answered"),
+            "{failure}"
         );
 
-        // deny_all: the subject may read nothing, whatever the scope key.
-        let denied = ctx(
+        let runtime = new_runtime(&Config::default());
+        register_profile(&runtime, MissingParamAction::Skip, 100).await;
+        let skip_ctx = ctx(&runtime, &spec(provider_owner("t1", &[]), Vec::new()));
+        skip_ctx.prepare().await.unwrap();
+        assert!(!skip_ctx.task().has_sealed_local("profile"));
+    }
+
+    /// An unregistered provider, or a variable the provider does not list,
+    /// resolves nothing — the ordinary unknown-variable path.
+    #[tokio::test]
+    async fn an_unregistered_provider_or_variable_is_skipped() {
+        let runtime = new_runtime(&Config::default());
+        register_profile(&runtime, MissingParamAction::Error, 100).await;
+
+        let unknown = ctx(&runtime, &spec(provider_owner("t2", &[]), Vec::new()));
+        unknown.prepare().await.unwrap();
+        assert!(!unknown.task().has_sealed_local("profile"));
+
+        // the provider is registered, but it does not answer `other`
+        let unlisted = ScopeSpec {
+            model: Workflow::new().with_id("wf-unlisted").with_step(|step| {
+                step.with_id("s1")
+                    .with_uses("test.irq", Vars::new().with("p", "${{ $other.name }}"))
+            }),
+            ..spec(provider_owner("t1", &[]), Vec::new())
+        };
+        let other = ctx(&runtime, &unlisted);
+        other.prepare().await.unwrap();
+        assert!(!other.task().has_sealed_local("other"));
+        assert!(runtime.fetch_registry().pending_keys().is_empty());
+    }
+
+    /// The reference gate: a variable the act's declaration never names is
+    /// not resolved at all — a missing provider answer under `on_missing =
+    /// error` does not fail the prepare.
+    #[tokio::test]
+    async fn an_unreferenced_variable_is_skipped_entirely() {
+        let runtime = new_runtime(&Config::default());
+        let provider = crate::SnapProviderSpec::new(
+            "t1",
+            vec!["other".to_string()],
+            100,
+            MissingParamAction::Error,
+            "provider-secret",
+        )
+        .unwrap();
+        runtime.add_snap_provider(provider).await.unwrap();
+
+        let ctx = ctx(&runtime, &spec(provider_owner("t1", &[]), Vec::new()));
+        ctx.prepare().await.unwrap();
+        assert!(!ctx.task().has_sealed_local("other"));
+    }
+
+    /// `$profile_1` is not a reference to `profile`: a prefix collision must
+    /// not seal the shorter name.
+    #[tokio::test]
+    async fn a_prefix_collision_is_not_a_reference() {
+        let runtime = new_runtime(&Config::default());
+        register_profile(&runtime, MissingParamAction::Error, 100).await;
+
+        let prefix_spec = ScopeSpec {
+            model: Workflow::new().with_id("wf-prefix").with_step(|step| {
+                step.with_id("s1")
+                    .with_uses("test.irq", Vars::new().with("p", "${{ $profile_1.uid }}"))
+            }),
+            ..spec(provider_owner("t1", &[]), Vec::new())
+        };
+        let prefix_ctx = ctx(&runtime, &prefix_spec);
+        prefix_ctx.prepare().await.unwrap();
+        assert!(!prefix_ctx.task().has_sealed_local("profile"));
+    }
+
+    /// A variable already sealed on this evaluation is not re-resolved.
+    #[tokio::test]
+    async fn a_seal_wins_for_the_whole_evaluation() {
+        let runtime = new_runtime(&Config::default());
+        register_profile(&runtime, MissingParamAction::Error, 100).await;
+        let ctx = ctx(
             &runtime,
             &spec(
-                crate::ScopePolicy::deny_all(),
-                vec![("uid".into(), "\"u9\"".into())],
+                provider_owner("t1", &[]),
+                vec![("profile".into(), r#"{"name":"first"}"#.into())],
             ),
         );
-        let failure = denied.prepare().await.unwrap_err();
-        assert!(matches!(failure, ActError::Denied(_)), "{failure:?}");
-
-        // Owned, but the store has no entry for the scope: Error refuses.
-        let missing = ctx(
-            &runtime,
-            &spec(open_owner(), vec![("uid".into(), "\"u-missing\"".into())]),
-        );
-        let failure = missing.prepare().await.unwrap_err();
-        assert!(
-            format!("{failure}").contains("has no data for scope"),
-            "{failure}"
-        );
-
-        // ...and Skip leaves the target unsealed (a fresh registry, so the
-        // Error target above does not decide this case).
-        let runtime = new_runtime(&Config::default());
-        let mut skip = crate::snapshot::SnapshotOptions {
-            scope: vec!["uid".into()],
-            ..crate::snapshot::SnapshotOptions::per_task()
-        };
-        skip.on_missing = MissingParamAction::Skip;
-        runtime.register_snap("skip", skip, None).unwrap();
-        let missing = ctx(
-            &runtime,
-            &spec(open_owner(), vec![("uid".into(), "\"u-missing\"".into())]),
-        );
-        missing.prepare().await.unwrap();
-        assert!(!missing.task().has_sealed_local("skip"));
-    }
-
-    /// A `PerProc` target already sealed on the evaluation's lineage is not
-    /// re-resolved: the first value wins for this prepare.
-    #[tokio::test]
-    async fn a_per_proc_seal_is_resolved_once_per_lineage() {
-        let runtime = new_runtime(&Config::default());
-        runtime
-            .register_snap(
-                "profile",
-                crate::snapshot::SnapshotOptions::per_proc(),
-                None,
-            )
-            .unwrap();
-        runtime
-            .snapshot_store("profile")
-            .unwrap()
-            .upsert("", 1, Vars::new().with("name", "first"));
-        let ctx = ctx(&runtime, &spec(open_owner(), Vec::new()));
         ctx.prepare().await.unwrap();
         let first = ctx.task().sealed(&ctx.proc, "profile").unwrap();
         assert_eq!(first.get::<String>("name").as_deref(), Some("first"));
 
-        runtime.snapshot_store("profile").unwrap().upsert(
-            "",
-            2,
-            Vars::new().with("name", "second"),
-        );
         ctx.prepare().await.unwrap();
         let kept = ctx.task().sealed(&ctx.proc, "profile").unwrap();
-        assert_eq!(
-            kept.get::<String>("name").as_deref(),
-            Some("first"),
-            "the local seal is the preparation's value"
-        );
-    }
-
-    /// The pull path: a fetch target with a pending request seals once its
-    /// provider answers (`snap:reply` upserts the cache, the prepare re-reads
-    /// it); an unanswered request folds into the target's `on_missing`.
-    #[tokio::test]
-    async fn a_fetch_reply_seals_and_a_timeout_folds_into_on_missing() {
-        let runtime = new_runtime(&Config::default());
-        let options = crate::snapshot::SnapshotOptions {
-            scope: vec!["uid".into()],
-            on_missing: MissingParamAction::Error,
-            fetch: Some(crate::snapshot::FetchOptions { timeout_ms: 100 }),
-            ..crate::snapshot::SnapshotOptions::default()
-        };
-        runtime.register_snap("profile", options, None).unwrap();
-
-        // pre-announce the request the leader will join, then answer it
-        let req_id = runtime.fetch_registry().preannounce("profile", "u9");
-        let store = runtime.snapshot_store("profile").unwrap();
-        let registry = runtime.fetch_registry().clone();
-        let resolver = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-            store.upsert("u9", 7, Vars::new().with("name", "fetched"));
-            assert!(registry.resolve(&req_id));
-        });
-
-        let flow_ctx = ctx(
-            &runtime,
-            &spec(open_owner(), vec![("uid".into(), "\"u9\"".into())]),
-        );
-        flow_ctx.prepare().await.unwrap();
-        resolver.await.unwrap();
-        let sealed = flow_ctx.task().sealed(&flow_ctx.proc, "profile").unwrap();
-        assert_eq!(sealed.get::<String>("name").as_deref(), Some("fetched"));
-
-        // No answer within the window: `Error` refuses with the same miss
-        // message a push target gives, `Skip` leaves the target unsealed.
-        let runtime = new_runtime(&Config::default());
-        let options = crate::snapshot::SnapshotOptions {
-            scope: vec!["uid".into()],
-            on_missing: MissingParamAction::Error,
-            fetch: Some(crate::snapshot::FetchOptions { timeout_ms: 100 }),
-            ..crate::snapshot::SnapshotOptions::default()
-        };
-        runtime.register_snap("profile", options, None).unwrap();
-        let err_ctx = ctx(
-            &runtime,
-            &spec(open_owner(), vec![("uid".into(), "\"u9\"".into())]),
-        );
-        let failure = err_ctx.prepare().await.unwrap_err();
-        assert!(
-            format!("{failure}").contains("has no data for scope"),
-            "{failure}"
-        );
-
-        let runtime = new_runtime(&Config::default());
-        let options = crate::snapshot::SnapshotOptions {
-            scope: vec!["uid".into()],
-            on_missing: MissingParamAction::Skip,
-            fetch: Some(crate::snapshot::FetchOptions { timeout_ms: 100 }),
-            ..crate::snapshot::SnapshotOptions::default()
-        };
-        runtime.register_snap("skip", options, None).unwrap();
-        let skip_ctx = ctx(
-            &runtime,
-            &spec(open_owner(), vec![("uid".into(), "\"u9\"".into())]),
-        );
-        skip_ctx.prepare().await.unwrap();
-        assert!(!skip_ctx.task().has_sealed_local("skip"));
-    }
-
-    /// A fetch target with no declared scope params composes its scope key
-    /// from the sealed owner context — the same keys a provider self-filters
-    /// its subscription on.
-    #[tokio::test]
-    async fn a_fetch_target_defaults_its_scope_to_the_owner_context() {
-        let runtime = new_runtime(&Config::default());
-        let options = crate::snapshot::SnapshotOptions {
-            on_missing: MissingParamAction::Error,
-            fetch: Some(crate::snapshot::FetchOptions { timeout_ms: 100 }),
-            ..crate::snapshot::SnapshotOptions::default()
-        };
-        runtime.register_snap("profile", options, None).unwrap();
-
-        let owner = crate::ScopePolicy {
-            subject: "u1".into(),
-            scopes: std::collections::HashMap::from([(
-                "profile".to_string(),
-                vec!["t1/u9".to_string()],
-            )]),
-            context: [
-                ("unit".to_string(), "u9".to_string()),
-                ("tenant".to_string(), "t1".to_string()),
-            ]
-            .into_iter()
-            .collect(),
-            ..crate::ScopePolicy::default()
-        };
-        // the context keys, sorted, joined with `/`: `t1/u9`
-        let req_id = runtime.fetch_registry().preannounce("profile", "t1/u9");
-        let store = runtime.snapshot_store("profile").unwrap();
-        let registry = runtime.fetch_registry().clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-            store.upsert("t1/u9", 1, Vars::new().with("uid", "who"));
-            assert!(registry.resolve(&req_id));
-        });
-
-        let ctx = ctx(&runtime, &spec(owner, Vec::new()));
-        ctx.prepare().await.unwrap();
-        let sealed = ctx.task().sealed(&ctx.proc, "profile").unwrap();
-        assert_eq!(sealed.get::<String>("uid").as_deref(), Some("who"));
-        assert!(runtime.fetch_registry().pending_scopes().is_empty());
-    }
-
-    /// The scope check precedes the fetch: a run never even asks for a scope
-    /// its owner does not read — nothing is pending after a denial.
-    #[tokio::test]
-    async fn a_denied_scope_is_never_fetched() {
-        let runtime = new_runtime(&Config::default());
-        let options = crate::snapshot::SnapshotOptions {
-            scope: vec!["uid".into()],
-            on_missing: MissingParamAction::Skip,
-            fetch: Some(crate::snapshot::FetchOptions { timeout_ms: 100 }),
-            ..crate::snapshot::SnapshotOptions::default()
-        };
-        runtime.register_snap("profile", options, None).unwrap();
-
-        // the owner reads t1 only; the params spell t2
-        let owner = crate::ScopePolicy {
-            subject: "u1".into(),
-            scopes: std::collections::HashMap::from([(
-                "profile".to_string(),
-                vec!["t1/*".to_string()],
-            )]),
-            ..crate::ScopePolicy::default()
-        };
-        let ctx = ctx(
-            &runtime,
-            &spec(owner, vec![("uid".into(), "\"t2/secret\"".into())]),
-        );
-        // the denial is unconditional (a denied scope is never skipped over
-        // into silence): the run must fail knowing why
-        let failure = ctx.prepare().await.unwrap_err();
-        assert!(matches!(failure, ActError::Denied(_)), "{failure:?}");
-        assert!(
-            runtime.fetch_registry().pending_scopes().is_empty(),
-            "a denied scope must never reach the providers"
-        );
-    }
-
-    /// A push target (no `fetch`) never emits a request: its miss is the
-    /// historical behavior, untouched.
-    #[tokio::test]
-    async fn a_push_target_never_emits_a_fetch_request() {
-        let runtime = new_runtime(&Config::default());
-        let options = crate::snapshot::SnapshotOptions {
-            scope: vec!["uid".into()],
-            ..crate::snapshot::SnapshotOptions::default()
-        };
-        runtime.register_snap("profile", options, None).unwrap();
-        let ctx = ctx(
-            &runtime,
-            &spec(open_owner(), vec![("uid".into(), "\"u9\"".into())]),
-        );
-        ctx.prepare().await.unwrap();
-        assert!(!ctx.task().has_sealed_local("profile"));
-        assert!(runtime.fetch_registry().pending_scopes().is_empty());
+        assert_eq!(kept.get::<String>("name").as_deref(), Some("first"));
     }
 }

@@ -1,13 +1,14 @@
-//! End-to-end fetch: the variable registers through `pack:publish` metadata,
-//! a workflow expression reads `$profile`, the engine's fetch request reaches
-//! only the provider subject that owns the scope (the req gate), and the
-//! provider's `snap:reply` seals the value the act finally reads.
+//! End-to-end secure-variable fetch: a provider registers through
+//! `snap:add`, a workflow expression reads `$profile`, the engine emits a
+//! `type: "req"` message carrying `{ name, scope, provider, token }`, the
+//! req gate admits it only to the provider account whose context names that
+//! provider, and the provider's `snap:reply` seals the value the act reads.
 
 use acts::{ChannelOptions, Engine, Principal, UserSpec, Vars, Workflow, actions::apply_as};
 use acts_acl::AclUsers;
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -16,10 +17,19 @@ use std::{
 };
 
 const TARGET: &str = "profile";
+const PROVIDER: &str = "tenant-a";
+const SECRET: &str = "registration-secret";
+
+fn context(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+        .collect()
+}
 
 /// The engine with the store-backed user registry, the admin past its
-/// initial-state password, and a provider account that owns the target's
-/// `t1/*` scopes only.
+/// initial-state password, and a provider account whose context names the
+/// registered provider.
 async fn engine_with_provider() -> (Engine, Principal, Principal) {
     let engine = Engine::builder()
         .with_user_acl()
@@ -28,8 +38,6 @@ async fn engine_with_provider() -> (Engine, Principal, Principal) {
         .await
         .unwrap();
 
-    // the builtin admin answers its default password and must change it
-    // before any other action goes through
     engine
         .acl()
         .set_user(&UserSpec {
@@ -42,15 +50,15 @@ async fn engine_with_provider() -> (Engine, Principal, Principal) {
     let tokens = engine.acl().login("admin", "root-pw").await.unwrap();
     let admin = engine.acl().authenticate(Some(&tokens.token)).unwrap();
 
-    // the provider: `@write` (a snap:reply is a data-plane write) and the
-    // target's t1 scopes only
+    // subscriptions are reads, `snap:reply` is a write; the context provider
+    // is what the req gate compares against the message's `uses`
     engine
         .acl()
         .set_user(&UserSpec {
             name: "provider".into(),
             add_passwords: vec!["provider-pw".into()],
-            allow: Some(vec!["@write".into()]),
-            snapshot: Some(HashMap::from([(TARGET.into(), vec!["t1/*".into()])])),
+            allow: Some(vec!["@read".into(), "@write".into()]),
+            context: Some(context(&[("provider", PROVIDER)])),
             ..Default::default()
         })
         .await
@@ -61,27 +69,16 @@ async fn engine_with_provider() -> (Engine, Principal, Principal) {
     (engine, admin, provider)
 }
 
-fn snapshot_patterns(target: &str, pattern: &str) -> Option<HashMap<String, Vec<String>>> {
-    Some(HashMap::from([(target.into(), vec![pattern.into()])]))
-}
-
-fn context_pairs(pairs: [(&str, &str); 2]) -> BTreeMap<String, String> {
-    pairs
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect()
-}
-
-/// The provider channel: answers every `req` for the target it receives, and
-/// counts the replies it managed to land (and the ones its grants refuse).
+/// The provider channel: answers every `req` it receives and counts the
+/// replies it managed to land (and the ones refused).
 fn serve_provider(engine: &Engine, provider: &Principal) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let replied = Arc::new(AtomicUsize::new(0));
     let denied = Arc::new(AtomicUsize::new(0));
     let chan = engine.channel_with_options(&ChannelOptions {
-        id: "provider".into(),
+        id: provider.subject().to_string(),
         ack: false,
         r#type: "req".into(),
-        uses: TARGET.into(),
+        uses: PROVIDER.into(),
         ..Default::default()
     });
     let engine = engine.clone();
@@ -98,17 +95,22 @@ fn serve_provider(engine: &Engine, provider: &Principal) -> (Arc<AtomicUsize>, A
             if msg.r#type != "req" {
                 return;
             }
-            let req_id = msg.inputs.get::<String>("req_id").unwrap_or_default();
-            let scope = msg.inputs.get::<String>("scope").unwrap_or_default();
+            let params = msg.inputs.get::<Vars>("params").unwrap_or_default();
+            // the provider's own authorization input: the business token
+            let token = params.get::<String>("token").unwrap_or_default();
+            if token != "token-op" {
+                denied.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
             let payload = Vars::new()
-                .with("req_id", req_id)
-                .with("name", TARGET)
-                .with("scope", scope.clone())
-                .with("rev", 1u64)
+                .with("req_id", msg.id.clone())
                 .with("data", Vars::new().with("uid", "who"));
             match apply_as(&engine, &provider, "snap:reply", payload).await {
-                Ok(_) => {
+                Ok(serde_json::Value::Bool(true)) => {
                     replied.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(_) => {
+                    denied.fetch_add(1, Ordering::SeqCst);
                 }
                 Err(err) => {
                     eprintln!("reply refused: {err}");
@@ -161,33 +163,31 @@ fn fetch_workflow(id: &str, rn: &str) -> Workflow {
     })
 }
 
-async fn publish_variable(engine: &Engine, admin: &Principal, on_missing: &str, timeout: u64) {
+async fn register_provider(engine: &Engine, admin: &Principal, on_missing: &str, timeout: u64) {
     apply_as(
         engine,
         admin,
-        "pack:publish",
+        "snap:add",
         Vars::new()
-            .with("id", "acts.clientA.profile")
-            .with("run_as", "irq")
-            .with("catalog", "app")
-            .with(
-                "options",
-                json!({"var": TARGET, "timeout_ms": timeout, "on_missing": on_missing}),
-            ),
+            .with("provider", PROVIDER)
+            .with("vars", vec![TARGET.to_string()])
+            .with("timeout_ms", timeout)
+            .with("on_missing", on_missing)
+            .with("secret", SECRET),
     )
     .await
     .unwrap();
 }
 
-/// The one registration knob each scenario needs: the run's owner reads only
-/// its own tenant's snapshot scopes and may start only its tenant's
-/// workflows (`rn` `t1:*`/`t2:*`).
+/// One runner: `@execute` to start, and the owner context that carries the
+/// provider and the business token the provider validates.
 async fn add_runner(
     engine: &Engine,
     name: &str,
     password: &str,
     tenant: &str,
-    context: Option<BTreeMap<String, String>>,
+    provider: &str,
+    token: &str,
 ) -> Principal {
     engine
         .acl()
@@ -196,8 +196,11 @@ async fn add_runner(
             add_passwords: vec![password.into()],
             allow: Some(vec!["@execute".into(), "msg:ack".into()]),
             patterns: Some(vec![format!("{tenant}:*")]),
-            snapshot: snapshot_patterns(TARGET, &format!("{tenant}/*")),
-            context,
+            context: Some(context(&[
+                ("provider", provider),
+                ("token", token),
+                ("tenant", tenant),
+            ])),
             ..Default::default()
         })
         .await
@@ -207,15 +210,13 @@ async fn add_runner(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_fetch_reaches_only_the_owner_and_the_reply_seals_the_expression() {
+async fn a_fetch_reaches_only_its_provider_and_the_reply_seals_the_expression() {
     let (engine, admin, provider) = engine_with_provider().await;
-    publish_variable(&engine, &admin, "error", 2000).await;
+    register_provider(&engine, &admin, "error", 2000).await;
 
     let (replied, _denied) = serve_provider(&engine, &provider);
     let seen = watch_act(&engine);
 
-    // the registration is the publish: `options.var` names the variable and
-    // its pull parameters
     let workflow = fetch_workflow("fetch-e2e", "t1:fetch");
     engine
         .executor(&admin)
@@ -224,15 +225,7 @@ async fn a_fetch_reaches_only_the_owner_and_the_reply_seals_the_expression() {
         .await
         .unwrap();
 
-    // the owner's context composes the scope key: `t1/u9`
-    let op = add_runner(
-        &engine,
-        "op",
-        "op-pw",
-        "t1",
-        Some(context_pairs([("tenant", "t1"), ("unit", "u9")])),
-    )
-    .await;
+    let op = add_runner(&engine, "op", "op-pw", "t1", PROVIDER, "token-op").await;
     let handle = engine
         .executor(&op)
         .proc()
@@ -260,7 +253,6 @@ async fn a_fetch_reaches_only_the_owner_and_the_reply_seals_the_expression() {
         _denied.load(Ordering::SeqCst)
     );
 
-    // complete through the action table: the run settles completed
     apply_as(
         &engine,
         &admin,
@@ -276,31 +268,42 @@ async fn a_fetch_reaches_only_the_owner_and_the_reply_seals_the_expression() {
     assert_eq!(outcome, acts::RunOutcome::Completed, "{outcome:?}");
     assert_eq!(replied.load(Ordering::SeqCst), 1);
 
-    // the registration names its provider packages: an operator can tell
-    // who serves a same-named variable
-    let rows = apply_as(&engine, &admin, "snap:ls", Vars::new().with("name", TARGET))
+    // the registration lists its provider and the variables it answers
+    let rows = apply_as(&engine, &admin, "snap:ls", Vars::new())
         .await
         .unwrap();
-    assert_eq!(
-        rows[0]["providers"],
-        json!(["acts.clientA.profile"]),
-        "{rows}"
-    );
+    assert_eq!(rows[0]["provider"], json!(PROVIDER));
+    assert_eq!(rows[0]["vars"], json!([TARGET]));
     engine.close().await;
 }
 
-/// A run whose scope the provider cannot read: the req gate withholds the
-/// request from the provider's channel entirely, the fetch times out, and —
-/// with `on_missing = error` — the run fails instead of leaking the name.
+/// A provider whose context names another provider is withheld by the req
+/// gate: the request never reaches it, the fetch times out and — with
+/// `on_missing = error` — the run fails instead of leaking the name.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_request_outside_the_provider_scopes_is_withheld_and_the_run_fails() {
+async fn a_request_is_withheld_from_another_provider_and_the_run_fails() {
     let (engine, admin, provider) = engine_with_provider().await;
-    publish_variable(&engine, &admin, "error", 300).await;
+    register_provider(&engine, &admin, "error", 300).await;
 
-    let (replied, denied) = serve_provider(&engine, &provider);
+    // the provider account subscribes to tenant-a but its context names
+    // tenant-b, so the gate withholds the request
+    engine
+        .acl()
+        .set_user(&UserSpec {
+            name: "impostor".into(),
+            add_passwords: vec!["impostor-pw".into()],
+            allow: Some(vec!["@read".into(), "@write".into()]),
+            context: Some(context(&[("provider", "tenant-b")])),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let tokens = engine.acl().login("impostor", "impostor-pw").await.unwrap();
+    let impostor = engine.acl().authenticate(Some(&tokens.token)).unwrap();
+    let (replied, denied) = serve_provider(&engine, &impostor);
     let _seen = watch_act(&engine);
 
-    let workflow = fetch_workflow("fetch-denied", "t2:fetch");
+    let workflow = fetch_workflow("fetch-withheld", "t1:fetch");
     engine
         .executor(&admin)
         .model()
@@ -308,10 +311,9 @@ async fn a_request_outside_the_provider_scopes_is_withheld_and_the_run_fails() {
         .await
         .unwrap();
 
-    // the run's owner reads t2 — the provider does not
-    let op2 = add_runner(&engine, "op2", "op2-pw", "t2", None).await;
+    let op = add_runner(&engine, "op2", "op2-pw", "t1", PROVIDER, "token-op").await;
     let handle = engine
-        .executor(&op2)
+        .executor(&op)
         .proc()
         .start(&workflow.id, Vars::new())
         .await
@@ -325,15 +327,14 @@ async fn a_request_outside_the_provider_scopes_is_withheld_and_the_run_fails() {
         matches!(outcome, acts::RunOutcome::Errored { .. }),
         "the withheld fetch must fail the seal, not leak: {outcome:?}"
     );
-    assert_eq!(
-        replied.load(Ordering::SeqCst),
-        0,
-        "the provider must never land a reply for a scope it cannot read"
-    );
+    assert_eq!(replied.load(Ordering::SeqCst), 0);
     assert_eq!(
         denied.load(Ordering::SeqCst),
         0,
-        "the provider must never even be asked"
+        "the impostor must never even be asked"
     );
+    // keep the original provider principal alive for symmetry; it never saw
+    // the request either
+    assert_eq!(provider.subject(), "provider");
     engine.close().await;
 }

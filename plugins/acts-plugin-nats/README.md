@@ -63,13 +63,13 @@ waits for the reply on its NATS request inbox:
 
 ```json
 {
-  "name": "snap:upsert",
+  "name": "snap:add",
   "seq": "req-1",
   "data": {
-    "name": "profile",
-    "scope": "u1",
-    "rev": 7,
-    "data": { "val": "x" }
+    "provider": "tenant-a",
+    "vars": ["profile"],
+    "timeout_ms": 3000,
+    "secret": "registration-secret"
   }
 }
 ```
@@ -80,7 +80,7 @@ dispatch table (the same one the gRPC plugin uses — `proc:start`,
 to the request's reply subject:
 
 ```json
-{ "name": "snap:upsert", "ack": "req-1", "data": true }
+{ "name": "snap:add", "ack": "req-1", "data": true }
 ```
 
 Failures reply with `err` filled (`data` is `null`); a message without a
@@ -90,13 +90,13 @@ reply subject is still executed but produces no reply.
 let client = async_nats::connect("nats://127.0.0.1:4222").await?;
 
 let cmd = serde_json::json!({
-    "name": "snap:upsert",
+    "name": "snap:add",
     "seq": "req-1",
     "data": {
-        "name": "profile",
-        "scope": "u1",
-        "rev": 7,
-        "data": { "val": "x" }
+        "provider": "tenant-a",
+        "vars": ["profile"],
+        "timeout_ms": 3000,
+        "secret": "registration-secret"
     }
 });
 let reply = client.request("acts.cmd", cmd.to_string().into()).await?;
@@ -104,7 +104,7 @@ let resp: serde_json::Value = serde_json::from_slice(&reply.payload)?;
 assert_eq!(resp["data"], true);
 ```
 
-Snapshot deletion uses `snap:remove` with `{ name, scope }`.
+Secure-variable removal uses `snap:rm` with `{ provider, secret }`; `snap:ls` lists the registrations and `snap:reply` answers a pending fetch.
 
 ## Events
 

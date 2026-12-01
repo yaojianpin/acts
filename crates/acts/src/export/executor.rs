@@ -23,7 +23,7 @@ use std::sync::Arc;
 /// operation below and used on both sides.
 ///
 /// The principal also decides what an operation *seals*: `proc().start()` and
-/// `evt().start()` put its [`crate::ScopePolicy`] (snapshot scopes, workdir
+/// `evt().start()` put its [`crate::ScopePolicy`] (owner context, workdir
 /// root) into the run they start, so a caller cannot widen a run's reading by
 /// passing an authority as an input.
 ///
@@ -46,24 +46,17 @@ pub struct Executor {
 
 /// Publish one package and drop the compiled-schema cache entry the write
 /// invalidates. Both `pack:publish` and `ext:register_package` run exactly
-/// this, so the two entry points cannot drift apart.
-///
-/// A package whose `options` metadata declares `{"var": …}` is the
-/// registration of a snapshot variable: the metadata is validated **before**
-/// the store write (a rejected variable must not leave a definition behind)
-/// and the target registers after the publish lands.
+/// this, so the two entry points cannot drift apart. A package's `options`
+/// are free-form metadata: secure-variable providers register through
+/// `snap:add` (or [`Engine::register_snap`](crate::Engine::register_snap)),
+/// never by the package that carries them.
 pub(super) async fn publish_package(
     runtime: &Arc<Runtime>,
     pack: &crate::data::Package,
 ) -> crate::Result<bool> {
-    let variable = crate::snapshot::variable_target(pack)?;
     let published = runtime.store().publish(pack).await?;
     if published {
         runtime.schema_cache().invalidate_package(&pack.id);
-        if let Some((var, options)) = variable {
-            runtime.register_snap(&var, options, Some(&pack.id))?;
-            tracing::info!(package = %pack.id, variable = %var, "snapshot variable registered");
-        }
     }
     Ok(published)
 }
@@ -333,7 +326,7 @@ mod tests {
     }
 
     /// The executor seals the caller's authority into the run it starts: the
-    /// run's snapshot scopes are the caller's, and a start option naming a
+    /// run's owner context is the caller's, and a start option naming a
     /// different authority cannot override them.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_started_run_carries_the_callers_authority() {

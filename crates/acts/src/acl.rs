@@ -12,12 +12,13 @@
 //!   A `deny` always wins, and the default is *deny*: a request without a
 //!   token (or with an unknown or expired one) is refused — the
 //!   [`ANONYMOUS_ROLE`] principal holds no grant; logging in is the way in.
-//! - **Whose data a process may touch** — a user owns the snapshot scopes it
-//!   may read (per target, `$subject` allowed) and the *resources*
+//! - **Whose data a process may touch** — a user owns the *resources*
 //!   (`patterns`) it may deploy and run: a workflow declares its resource
 //!   name as `rn` (`orders:eu`), and a user may only deploy and start
 //!   workflows whose `rn` matches one of its patterns — the Redis
-//!   key-pattern shape.
+//!   key-pattern shape. Secure variables are not ACL-scoped: the provider
+//!   registration (`snap:add`) and the business `token` in the user's
+//!   context decide whether a run may fetch them.
 //!
 //! This module holds *policy only*: the users and live sessions — their
 //! storage, passwords, login and expiry — are the [`AccessControl`]
@@ -27,11 +28,11 @@
 //!
 //! Transport plugins authenticate a request into a [`Principal`] and hand it
 //! to [`actions::apply_as`](crate::actions::apply_as), which enforces the
-//! action check. Snapshot scope ownership is enforced at two points: on the
-//! `snap:*` operations themselves (feed/query APIs), and at seal time — the
-//! scheduler re-checks the *process owner* before freezing a snapshot value
-//! into a task, so a workflow cannot reach another subject's data by reading
-//! `secrets.TOKEN` from a process started with someone else's `uid`.
+//! action check. A secure-variable fetch additionally checks the run owner's
+//! context: the registration must name the provider and the req gate admits
+//! the request only to that provider, which validates the business token
+//! before answering. The legacy per-target `snapshot` grant table is kept in
+//! stored policies but is not consulted by this path.
 
 use crate::store::Store;
 use crate::{ActError, Result};
@@ -93,7 +94,8 @@ pub fn carries_own_credential(action: &str) -> bool {
     matches!(action, ACTION_LOGIN | ACTION_REFRESH | ACTION_LOGOUT)
 }
 /// `acl:setuser` — create or update one user (passwords, command/catalog
-/// patterns, resource patterns, snapshot scopes).
+/// patterns, resource patterns; the legacy snapshot scopes are stored but
+/// no longer gate secure variables).
 pub const ACTION_SETUSER: &str = "acl:setuser";
 /// `acl:deluser` — delete one user (never the builtin admin).
 pub const ACTION_DELUSER: &str = "acl:deluser";
@@ -452,11 +454,11 @@ pub fn action_catalog(action: &str) -> &'static str {
         "sys:status" => "write",
         "model:ls" | "model:get" | "pack:ls" | "pack:get" | "proc:ls" | "proc:get"
         | "proc:graph" | "task:ls" | "task:get" | "msg:ls" | "msg:get" | "msg:channels"
-        | "msg:channel" | "evt:ls" | "evt:get" | "snap:get" | "snap:ls" | ACTION_WHOAMI
-        | ACTION_GETUSER | ACTION_USERS | ACTION_SUBSCRIBE | ACTION_UI_FETCH | ACTION_UI_DATA => {
-            "read"
-        }
-        "model:deploy" | "pack:publish" => "deploy",
+        | "msg:channel" | "evt:ls" | "evt:get" | "snap:ls" | ACTION_WHOAMI | ACTION_GETUSER
+        | ACTION_USERS | ACTION_SUBSCRIBE | ACTION_UI_FETCH | ACTION_UI_DATA => "read",
+        // A provider registration is control plane, like the publishes it
+        // sits beside; `snap:reply` is the provider's data-plane answer.
+        "model:deploy" | "pack:publish" | "snap:add" | "snap:rm" => "deploy",
         "proc:start"
         | "proc:start_from_model"
         | "evt:start"
@@ -687,6 +689,13 @@ impl Principal {
     /// disabled ACL).
     pub fn is_unrestricted(&self) -> bool {
         self.all
+    }
+
+    /// The organization vocabulary the principal carries. The secure-variable
+    /// fetch gate reads `provider` from here, and every scope/rn pattern
+    /// substitutes `$ctx.<key>` from it.
+    pub fn context(&self) -> &BTreeMap<String, String> {
+        &self.context
     }
 
     /// Whether a token resolved to this principal.
@@ -1218,7 +1227,9 @@ mod tests {
         assert_eq!(action_catalog("msg:redo"), "write");
         assert_eq!(action_catalog("msg:redo_all"), "write");
         assert_eq!(action_catalog("model:rm"), "write");
-        assert_eq!(action_catalog("snap:upsert"), "write");
+        assert_eq!(action_catalog("snap:add"), "deploy");
+        assert_eq!(action_catalog("snap:rm"), "deploy");
+        assert_eq!(action_catalog("snap:ls"), "read");
         assert_eq!(action_catalog("snap:reply"), "write");
         assert_eq!(action_catalog("acl:setuser"), "write");
         assert_eq!(action_catalog("acl:login"), "write");
@@ -1262,7 +1273,9 @@ mod tests {
         assert!(principal.check("act:transfer").is_err());
         // @write denies every removal and feed, named or not
         assert!(principal.check("model:rm").is_err());
-        assert!(principal.check("snap:upsert").is_err());
+        assert!(principal.check("snap:add").is_err());
+        assert!(principal.check("snap:rm").is_err());
+        principal.check("snap:ls").unwrap();
         assert!(principal.check("acl:setuser").is_err());
         // resources
         principal.check_rn("orders:eu").unwrap();

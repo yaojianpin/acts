@@ -2,6 +2,10 @@
 
 依据：`design/scope-context-and-snap-fetch.md`。
 
+> 历史计划：其中 `snap:publish`、推送缓存、TTL、`resolve_sealed` 与 ACL snapshot scope
+> 部分已被 2026-12-01 的重构取代（`snap:add` / `snap:rm`、`Environment::resolve`、
+> 不缓存）。以设计文档为准。
+
 ## P1 授权上下文（context）进入 ACL 与封存
 
 | # | 改动 | 验收 |

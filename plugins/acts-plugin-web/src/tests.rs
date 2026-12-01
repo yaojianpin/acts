@@ -438,8 +438,8 @@ async fn web_server_binds_the_configured_host() {
 // ── routes: model surface ──
 
 use crate::routes::{
-    self, PacakgeGet, PacakgeId, PacakgePublish, PacakgeStart, PackageIdRequest, SnapRef,
-    SnapUpsert,
+    self, PacakgeGet, PacakgeId, PacakgePublish, PacakgeStart, PackageIdRequest, SnapAdd, SnapList,
+    SnapRm,
 };
 use crate::sse::{self, MessageAck, MessageQuery};
 use acts::query::Query as ActsQuery;
@@ -934,76 +934,57 @@ async fn routes_cover_the_package_surface() {
     engine.close().await;
 }
 
-/// The snapshot routes are the feed write surface: upsert, read, list and
-/// tombstone, with the scope defaulting to the empty one.
+/// The secure-variable routes: register, list and remove a provider.
 #[tokio::test(flavor = "multi_thread")]
 async fn routes_cover_the_snapshot_surface() {
     let engine = unrestricted_engine().await;
     let state = State(Arc::new(engine.clone()));
     let principal = Extension(engine.acl().authenticate(None).unwrap());
 
-    for (scope, rev) in [(Some("u1".to_string()), 3u64), (None, 7u64)] {
-        let resp = routes::snap_upsert(
-            state.clone(),
-            principal.clone(),
-            Json(SnapUpsert {
-                name: "profile".to_string(),
-                scope: scope.clone(),
-                rev,
-                data: Vars::new().with("val", rev as i64),
-            }),
-        )
-        .await
-        .expect("snap:upsert must run");
-        assert_eq!(resp.into_response().status(), StatusCode::OK);
-
-        let resp = routes::snap_get(
-            state.clone(),
-            principal.clone(),
-            Json(SnapRef {
-                name: "profile".to_string(),
-                scope: scope.clone(),
-            }),
-        )
-        .await
-        .expect("snap:get must run");
-        assert_eq!(resp.into_response().status(), StatusCode::OK);
-
-        let resp = routes::snap_remove(
-            state.clone(),
-            principal.clone(),
-            Json(SnapRef {
-                name: "profile".to_string(),
-                scope,
-            }),
-        )
-        .await
-        .expect("snap:remove must run");
-        assert_eq!(resp.into_response().status(), StatusCode::OK);
-    }
-
-    // a missing value answers null, and the listing still runs
-    let resp = routes::snap_get(
+    let resp = routes::snap_add(
         state.clone(),
         principal.clone(),
-        Json(SnapRef {
-            name: "profile".to_string(),
-            scope: Some("nobody".to_string()),
+        Json(SnapAdd {
+            provider: "tenant-a".to_string(),
+            vars: vec!["profile".to_string(), "securets".to_string()],
+            timeout_ms: Some(1500),
+            on_missing: Some("error".to_string()),
+            secret: "registration-secret".to_string(),
         }),
     )
     .await
-    .expect("snap:get must answer");
+    .expect("snap:add must run");
     assert_eq!(resp.into_response().status(), StatusCode::OK);
+
     let resp = routes::snap_ls(
         state.clone(),
         principal.clone(),
-        Json(SnapRef {
-            name: "profile".to_string(),
-            scope: None,
+        Json(SnapList {
+            provider: Some("tenant-a".to_string()),
         }),
     )
     .await
     .expect("snap:ls must run");
+    let body = resp.into_response();
+    assert_eq!(body.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(body.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let rows = &body["data"];
+    assert_eq!(rows[0]["provider"], serde_json::json!("tenant-a"));
+    assert!(rows[0].get("secret").is_none());
+
+    let resp = routes::snap_rm(
+        state.clone(),
+        principal.clone(),
+        Json(SnapRm {
+            provider: "tenant-a".to_string(),
+            secret: "registration-secret".to_string(),
+        }),
+    )
+    .await
+    .expect("snap:rm must run");
     assert_eq!(resp.into_response().status(), StatusCode::OK);
 
     engine.close().await;

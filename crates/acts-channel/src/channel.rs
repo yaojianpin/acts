@@ -318,37 +318,56 @@ impl ActsChannel {
 
         self.send("pack:publish", options).await
     }
-    /// Update or insert one snapshot value on the server (feed write). An
-    /// unknown snapshot target is auto-registered on the server with default
-    /// options (`snap:upsert`), so feeding a name that is missing from the
-    /// server config still lands; scope key and revision are supplied by the
-    /// caller, and a revision not newer than the server's cached one for that
-    /// scope is ignored.
-    pub async fn upsert_snapshot(
+    /// Register or update one secure-variable provider (`snap:add`). The
+    /// provider identity is any stable business key (tenant id, unit id, …);
+    /// `vars` names the variables it answers, `secret` guards updates and
+    /// removal (only its hash is stored). Values are never sent here: a run
+    /// fetches them on demand through `type: "req"` messages.
+    pub async fn add_snap(
         &mut self,
-        name: &str,
-        scope: &str,
-        rev: u64,
-        data: Vars,
+        provider: &str,
+        vars: Vec<String>,
+        timeout_ms: Option<u64>,
+        on_missing: Option<&str>,
+        secret: &str,
     ) -> Result<ActionResult<bool>, Status> {
-        let options = Vars::new()
-            .with("name", name)
-            .with("scope", scope)
-            .with("rev", rev)
-            .with("data", data);
-        self.send("snap:upsert", options).await
+        let mut options = Vars::new()
+            .with("provider", provider)
+            .with("vars", vars)
+            .with("secret", secret);
+        if let Some(timeout_ms) = timeout_ms {
+            options = options.with("timeout_ms", timeout_ms);
+        }
+        if let Some(on_missing) = on_missing {
+            options = options.with("on_missing", on_missing);
+        }
+        self.send("snap:add", options).await
     }
 
-    /// Remove one snapshot value on the server (tombstone). Fails when the
-    /// snapshot target is not registered on the server — unlike
-    /// [`upsert_snapshot`](Self::upsert_snapshot), a remove never registers.
-    pub async fn remove_snapshot(
+    /// Remove one secure-variable provider (`snap:rm`). The secret
+    /// the registration was created with must match; an unknown provider is
+    /// an error.
+    pub async fn remove_snap(
         &mut self,
-        name: &str,
-        scope: &str,
+        provider: &str,
+        secret: &str,
     ) -> Result<ActionResult<bool>, Status> {
-        let options = Vars::new().with("name", name).with("scope", scope);
-        self.send("snap:remove", options).await
+        let options = Vars::new()
+            .with("provider", provider)
+            .with("secret", secret);
+        self.send("snap:rm", options).await
+    }
+
+    /// Answer one secure-variable fetch (`snap:reply`): `req_id` is the
+    /// message id the provider received, `data` is the value to seal. The
+    /// answer is `true` while the requesting evaluation still waits.
+    pub async fn reply_snap(
+        &mut self,
+        req_id: &str,
+        data: Vars,
+    ) -> Result<ActionResult<bool>, Status> {
+        let options = Vars::new().with("req_id", req_id).with("data", data);
+        self.send("snap:reply", options).await
     }
 
     pub async fn start(&mut self, id: &str, vars: Vars) -> Result<ActionResult<String>, Status> {
