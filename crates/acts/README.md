@@ -599,7 +599,7 @@ acts:
   - [x] in-flight run cap (`cache_cap`)
   - [x] plugin register
   - [x] package register
-  - [x] secure-variable provider register (`snap:add`)
+  - [x] snapshot register
   - [x] message channel
 
 - triggers
