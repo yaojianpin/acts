@@ -88,7 +88,7 @@ globset = { version = "0.4", default-features = false }
 nanoid = "0.5"
 parking_lot = "0.12"
 # cron expressions; the jiff backend keeps the engine's scheduling off chrono.
-croner = { version = "4.0", default-features = false, features = ["jiff"] }
+croner = { version = "5.0", default-features = false, features = ["jiff"] }
 strum = { version = "0.28", features = ["derive"] }
 # expression language (the engine's `${{ }}` / `if` evaluator).
 #
