@@ -25,7 +25,7 @@ repository root:
 cargo clippy --all-targets --all-features --workspace --locked -- -D warnings
 cargo fmt
 cargo deny --locked check
-cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2025-0057 --ignore RUSTSEC-2024-0384
+cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2025-0057 --ignore RUSTSEC-2024-0384 --ignore RUSTSEC-2026-0543
 ```
 
 - Clippy runs exactly what CI runs (`.github/workflows/rust.yml`); any warning

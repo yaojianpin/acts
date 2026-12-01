@@ -78,5 +78,8 @@ jobs:
       #   leaves of the sled 0.34 subtree, which is itself archived upstream; no
       #   fixed upgrade exists for either. They sit behind acts-store's optional
       #   `sled` feature.
+      # - RUSTSEC-2026-0543 (chrono): bashkit, the shell package's interpreter,
+      #   depends on chrono 0.4 unconditionally and no fixed upgrade exists. The
+      #   engine itself keeps its scheduling on jiff (croner's jiff backend).
       - name: Audit Check
-        run: cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2025-0057 --ignore RUSTSEC-2024-0384
+        run: cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2025-0057 --ignore RUSTSEC-2024-0384 --ignore RUSTSEC-2026-0543
