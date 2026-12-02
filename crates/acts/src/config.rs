@@ -496,7 +496,8 @@ fn merge_table(base: &mut Table, over: Table) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MissingParamAction {
-    /// Leave the variable unsealed; the expression reads nothing.
+    /// Leave the variable out of the snap cache; the expression reads
+    /// nothing.
     #[default]
     Skip,
     /// Fail the effect, naming the variable and the provider timeout.

@@ -11,13 +11,14 @@
 用户的 `context`（`provider`、`token` 以及 tenant/unit 等）。流程表达式读取
 `$profile`、`$securets` 这类安全变量时：
 
-1. 引擎不持久化变量内容；值只进入等待它的那次求值（另有进程内去重窗口，
-   避免 effect 的 resolve/run 两次 prepare 重复拉取）；
-2. 流程自己的 scope 已带该变量时直接读取；
-3. 否则按用户 context 的 `provider` 查 `snap` 注册表，命中则向 provider 发
-   `type: "req"` 消息，携带 `{ name, scope, provider, token }`；
-4. provider 校验用户安全（provider/token）后用 `snap:reply` 回答，值被 seal 到
-   当前 effect 的 headless task；
+1. 引擎不把变量内容写入 store 或流程聚合；值只存在进程内的 snap 缓存里
+   （按 run + provider + 变量名，随注册的 fetch timeout 过期，因此 effect 的
+   resolve/run 两次 prepare 不会重复拉取）；
+2. snap 缓存未命中时，按用户 context 的 `provider` 查 `snap` 注册表，命中则向
+   provider 发 `type: "req"` 消息，携带 `{ name, scope, provider, token }`；
+3. provider 校验用户安全（provider/token）后用 `snap:reply` 回答，值进入
+   snap 缓存的当前 effect 条目，表达式从缓存读取；
+4. task data 与 owner context 都不是安全变量来源；
 5. 注册、更新、删除 provider 分别走 `snap:add`、`snap:rm`，注册项持久化在
    `snap` 集合。
 
@@ -59,10 +60,10 @@ snapshot 目标。新设计中 `Context::prepare` 只调用
 2. 在 `SnapRegistry` 里查该 provider；没有注册或变量不在 `vars` 里则跳过；
 3. 只处理本 act 声明里真正引用了的变量（`$profile` 的标识符边界检查），
    避免为未读变量拉取；
-4. 每个变量：先读流程 scope（task 链）或 owner context 中的同名 JSON 对象；
-   命中则直接 `set_sealed`；
-5. 未命中则单飞（同 `(provider, name, scope)` 只外呼一次）发 `req`，等待
-   `timeout_ms`；`snap:reply` 的数据直接返回给等待者并 seal；
+4. 每个变量：先看 snap 缓存；未命中则直接发 provider 请求，任务数据与 owner
+   context 不作为安全变量来源；
+5. 单飞（同 `(provider, name, scope)` 只外呼一次）发 `req`，等待
+   `timeout_ms`；`snap:reply` 的数据进入该 run 的 snap 缓存；
 6. 超时按 `on_missing`：`skip` 跳过，`error` 让本次 effect 失败。
 
 求值本身仍然同步、无 I/O；异步只发生在 prepare 的拉取段。
@@ -75,13 +76,13 @@ sequenceDiagram
 
     B->>E: 启动流程（context: provider/token/tenant/unit）
     E->>E: prepare → env::resolve
-    alt 流程 scope 已带 $profile
-        E->>E: 直接 seal
+    alt snap 缓存已有 $profile
+        E->>E: 直接读取
     else 已注册
         E->>P: type=req, inputs.params={name,scope,provider,token}
         P->>P: 校验 provider/token
         P->>E: snap:reply {req_id,data}
-        E->>E: seal 到当前求值（不持久化）
+        E->>E: 放进 snap 缓存（不落盘）
     else 未注册或超时
         E->>E: on_missing（skip/error）
     end
@@ -117,8 +118,8 @@ sequenceDiagram
 - `Engine::snapshot()` / `SnapshotManager` / `SnapshotOptions` / `SnapshotEntry` /
   `MAX_TTL_SECS` 删除；嵌入式调用者改用 `Engine::register_snap(SnapProviderSpec)` 与
   `Engine::remove_snap(provider, secret)`。
-- `snap` 变量内容不再有任何缓存路径，因此 snapshot TTL 清理定时器与
-  `snapshot_interval_secs` 配置一并删除。
+- `snap` 变量不再有持久化缓存路径；值只在进程内 snap 缓存中按注册的 fetch
+  timeout 保留，因此 snapshot TTL 清理定时器与 `snapshot_interval_secs` 配置一并删除。
 - `pack:publish` 的 `options.var` 元数据不再注册变量；发布包与安全变量注册解耦。
-- ACL 用户的 `snapshot` scope 表不再参与安全变量路径；是否有权读取由 provider 注册和
+- ACL 用户的 `snapshot` scope 表已删除；是否有权读取由 provider 注册和
   业务 token 决定。

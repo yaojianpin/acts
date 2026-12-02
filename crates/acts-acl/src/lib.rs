@@ -339,9 +339,6 @@ pub struct AclUser {
     /// resource-name (`rn`) patterns: which workflow resources this user may
     /// deploy and run
     pub patterns: Vec<String>,
-    /// per snapshot target, the scope patterns the user owns
-    /// (json `HashMap<String, Vec<String>>`; `$subject` allowed)
-    pub snapshot: String,
     /// organization vocabulary (json `BTreeMap<String, String>`; the
     /// `$ctx.<key>` substitution source), empty string = none
     #[serde(default)]
@@ -362,16 +359,6 @@ impl AclUser {
             allow: self.allow.clone(),
             deny: self.deny.clone(),
             patterns: self.patterns.clone(),
-            snapshot: if self.snapshot.trim().is_empty() {
-                HashMap::new()
-            } else {
-                serde_json::from_str(&self.snapshot).map_err(|err| {
-                    ActError::Store(format!(
-                        "acl user '{}' has an invalid snapshot rule: {err}",
-                        self.id
-                    ))
-                })?
-            },
             context: if self.context.trim().is_empty() {
                 Default::default()
             } else {
@@ -1180,7 +1167,7 @@ impl AccessControl for UserAcl {
     }
 
     /// The store-backed registry manages users: the fetch-request gate may
-    /// ask it for a subject's scopes.
+    /// ask it for a subject's grants.
     fn manages_users(&self) -> bool {
         true
     }
@@ -1533,10 +1520,6 @@ impl AccessControl for UserAcl {
         if let Some(patterns) = &spec.patterns {
             row.patterns = normalize_list(patterns);
         }
-        if let Some(snapshot) = &spec.snapshot {
-            row.snapshot = serde_json::to_string(snapshot)
-                .map_err(|err| ActError::Config(format!("invalid snapshot rule: {err}")))?;
-        }
         if let Some(context) = &spec.context {
             row.context = serde_json::to_string(context)
                 .map_err(|err| ActError::Config(format!("invalid context rule: {err}")))?;
@@ -1667,7 +1650,6 @@ impl AccessControl for UserAcl {
             "allow": row.allow,
             "deny": row.deny,
             "patterns": row.patterns,
-            "snapshot": row.policy().map(|p| p.snapshot).unwrap_or_default(),
             "context": row.policy().map(|p| p.context).unwrap_or_default(),
             "passwords": row.passwords.len(),
             "must_change_password": row.must_change_password,
@@ -1723,7 +1705,6 @@ fn admin_row_with(password: &str, must_change_password: bool) -> Result<AclUser>
         allow: vec!["*".to_string()],
         deny: Vec::new(),
         patterns: vec!["*".to_string()],
-        snapshot: "{}".to_string(),
         context: String::new(),
         create_time: now,
         update_time: now,
@@ -1833,10 +1814,7 @@ mod tests {
             UserSpec {
                 name: "op".to_string(),
                 add_passwords: vec!["op-pass".to_string()],
-                snapshot: Some(HashMap::from([(
-                    "profile".to_string(),
-                    vec!["$ctx.tenant/$ctx.unit/*".to_string()],
-                )])),
+                patterns: Some(vec!["orders:$ctx.tenant:*".to_string()]),
                 context: Some(BTreeMap::from([
                     ("tenant".to_string(), "t1".to_string()),
                     ("unit".to_string(), "u9".to_string()),
@@ -1847,11 +1825,11 @@ mod tests {
         .await;
 
         // the stored row compiles into a principal that substitutes the
-        // vocabulary; the pattern without its key would read nothing
+        // vocabulary; the pattern without its key would match nothing
         let tokens = acl.login("op", "op-pass").await.unwrap();
         let principal = acl.authenticate(Some(&tokens.token)).unwrap();
-        principal.check_scope("profile", "t1/u9/uid").unwrap();
-        assert!(principal.check_scope("profile", "t2/u9/uid").is_err());
+        principal.check_rn("orders:t1:flow").unwrap();
+        assert!(principal.check_rn("orders:t2:flow").is_err());
 
         // whoami carries the vocabulary back to the caller
         let who = principal.to_value();
@@ -1876,9 +1854,9 @@ mod tests {
         let principal = acl
             .authenticate(Some(&acl.login("op", "op-pass").await.unwrap().token))
             .unwrap();
-        assert!(principal.check_scope("profile", "t7/u9/uid").is_ok());
+        assert!(principal.check_rn("orders:t7:flow").is_ok());
         assert!(
-            principal.check_scope("profile", "t1/u9/uid").is_err(),
+            principal.check_rn("orders:t1:flow").is_err(),
             "the old context must not survive a replacement"
         );
     }
@@ -1908,15 +1886,15 @@ mod tests {
             UserSpec {
                 name: "op".into(),
                 add_passwords: vec!["pw".into()],
-                snapshot: Some(HashMap::from([("profile".into(), vec!["t1/*".into()])])),
+                allow: Some(vec!["@read".into()]),
                 ..Default::default()
             },
         )
         .await;
 
         let principal = acl.principal_of("op").await.unwrap();
-        principal.check_scope("profile", "t1/x").unwrap();
-        assert!(principal.check_scope("profile", "t2/x").is_err());
+        assert_eq!(principal.subject(), "op");
+        principal.check("model:ls").unwrap();
         assert!(acl.principal_of("nobody").await.is_none());
 
         // a disabled user answers nothing: its channel would be silent
@@ -2018,10 +1996,6 @@ mod tests {
                 add_passwords: vec!["p".to_string()],
                 allow: Some(vec!["model:ls".to_string()]),
                 patterns: Some(vec!["orders:*".to_string()]),
-                snapshot: Some(HashMap::from([(
-                    "secrets".to_string(),
-                    vec!["$subject".to_string()],
-                )])),
                 ..Default::default()
             },
         )
@@ -2036,8 +2010,6 @@ mod tests {
         assert_eq!(principal.subject(), "op");
         principal.check("model:ls").unwrap();
         principal.check_rn("orders:eu").unwrap();
-        assert!(principal.scope_policy().allows("secrets", "op"));
-        assert!(!principal.scope_policy().allows("secrets", "other"));
         assert!(reloaded.login("op", "p").await.is_ok());
     }
 

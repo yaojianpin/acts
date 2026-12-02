@@ -209,17 +209,18 @@ never stored by the engine. A business system registers a provider through
 The registration (`SnapProvider`) is persisted in the `snap` collection; only
 a salted hash of the secret is kept, and the same secret is required to update
 or remove it (`snap:rm`). A run reads `$profile` only when its owner context
-names the provider (`context.provider`); the value is taken from the run's own
-scope when present, otherwise the engine emits a `type: "req"` message with
+names the provider (`context.provider`); a cache hit answers directly,
+otherwise the engine emits a `type: "req"` message with
 `inputs.params = { name, scope, provider, token }` and waits `timeout_ms`.
+Task data and the owner context are not secure-variable sources.
 The provider subscribes with `uses: "<provider>"`, validates the business
 token (it travels in the acts user's `context`, together with the provider),
 and answers through `snap:reply` (`{ req_id, data }`). The engine's req gate
 admits the request only to a subscriber whose context names the same
 provider. A timeout follows `on_missing` (`skip` or `error`). The answer lives
-only in the evaluation that waited for it; a short process-local dedupe
-window bridges the effect's `resolve` and `run` prepares, but nothing is
-persisted.
+only in the in-memory snap cache for that run (keyed by run, provider and
+variable, expiring with the registration's fetch timeout); it is never
+written to the task data or the durable aggregate.
 
 ## Build & run (development)
 

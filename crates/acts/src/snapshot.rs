@@ -6,17 +6,18 @@
 //! answers (`profile`, `securets`, …), a fetch timeout, the miss policy and a
 //! secret. The registration, [`SnapProvider`], is persisted in the `snap`
 //! collection and replayed on engine start. **Values are never persisted**:
-//! a fetch answer lives in the headless scope of the evaluation that waited
-//! for it, plus a process-local deduplication window (one registration's
-//! fetch timeout) so the effect's `resolve` and `run` prepares do not ask the
-//! provider twice.
+//! a resolved answer lives in the snap variable cache — in memory, keyed by
+//! `(pid, provider, name)` — for the registration's fetch timeout, so the
+//! effect's `resolve` and `run` prepares and the expressions between them
+//! read the same value. It is never written to the headless task or the
+//! durable aggregate.
 //!
 //! A run reads `$profile.x` only when its sealed owner context names a
-//! provider (`context.provider`) whose registration lists `profile`. The
-//! value is taken from the run's own scope when that scope already carries
-//! `profile`; otherwise the engine emits a `type: "req"` message to the
-//! provider, waits `timeout_ms` and seals the matching `snap:reply` data for
-//! that evaluation. A timeout folds into `on_missing`.
+//! provider (`context.provider`) whose registration lists `profile`. A value
+//! in the snap cache is reused; otherwise the engine emits a `type: "req"`
+//! message to the provider, waits `timeout_ms` and remembers the matching
+//! `snap:reply` data in the same cache. A timeout folds into `on_missing`.
+//! Task data and the owner context are never read as secure variables.
 //!
 //! ```text
 //! inputs.params = { name, scope, provider, token }
@@ -33,8 +34,8 @@
 //! `shell/context` no longer loads snapshot data at every prepare: the
 //! reference-driven load lives in `Environment::resolve`, which scans the
 //! act's declaration for the names the registered provider answers and
-//! resolves only those. Sealing is still per evaluation and per effect;
-//! nothing about a fetched value rides the durable aggregate.
+//! resolves only those. The snap cache is per run and refreshed by each
+//! prepare; nothing about a fetched value rides the durable aggregate.
 
 use crate::{
     ActError, Context, Result, ScopePolicy, ShareLock, Vars,
@@ -323,23 +324,18 @@ pub(crate) fn user_scope(owner: &ScopePolicy) -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
-/// A value the run's own scope already carries: the acting execution's
-/// variable chain first, then the owner context (a JSON object). Credential
-/// fields are never readable as variables.
+/// The resolved secure-variable value of this run: the snap cache, and
+/// nothing else. A cache miss answers `None`; a value the run's task data or
+/// owner context carries is not a secure variable and must never be read as
+/// one.
 pub(crate) fn direct_value(ctx: &Context, owner: &ScopePolicy, name: &str) -> Option<Vars> {
-    if matches!(name, "provider" | "token") {
+    let provider = owner.context.get("provider")?.trim();
+    if provider.is_empty() {
         return None;
     }
-    if let Some(value) = ctx
-        .task()
-        .find::<serde_json::Value>(&ctx.proc, name)
-        .filter(serde_json::Value::is_object)
-    {
-        return Some(Vars::from(value));
-    }
-    let raw = owner.context.get(name)?;
-    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
-    value.is_object().then(|| Vars::from(value))
+    ctx.runtime
+        .fetch_registry()
+        .var(ctx.proc.id(), provider, name)
 }
 
 /// Whether `declared` names `$name`. The reference must end at an identifier
@@ -355,13 +351,19 @@ pub(crate) fn referenced(declared: &str, name: &str) -> bool {
     })
 }
 
-/// Single-flight coordinator of the fetch path.
+/// Single-flight coordinator of the fetch path and the in-memory cache of
+/// the values it resolves.
 ///
 /// One prepare per `(provider, name, scope)` becomes the **leader**: it
 /// emits the request message and waits a bounded time; concurrent prepares
 /// of the same key **join** the same wait instead of calling out again. The
 /// reply resolves the slot with the provider's data; a late reply after the
 /// leader gave up finds no waiter and answers `false`.
+///
+/// The resolved values live here, keyed by `(pid, provider, name)`, never on
+/// the headless task — the task's scope is what gets folded into the
+/// aggregate, so a secure value must not travel there. An entry expires with
+/// the registration's fetch window and is never written to the store.
 #[derive(Clone, Default)]
 pub(crate) struct SnapFetchRegistry {
     pending: ShareLock<HashMap<FetchKey, Arc<FetchWaiter>>>,
@@ -370,9 +372,15 @@ pub(crate) struct SnapFetchRegistry {
     /// only for the registration's fetch timeout, is never persisted, and is
     /// bounded (the oldest entries are dropped when the map fills).
     completed: ShareLock<HashMap<FetchKey, (Vars, std::time::Instant)>>,
+    /// Resolved values of a run, keyed by `(pid, provider, name)`. The
+    /// expression seam and `Environment::resolve` read the value from here;
+    /// no headless-task variable carries it. Entries expire with the
+    /// registration's fetch window and are bounded like `completed`.
+    vars: ShareLock<HashMap<VarKey, (Vars, std::time::Instant)>>,
 }
 
 type FetchKey = (String, String, String);
+type VarKey = (String, String, String);
 
 #[derive(Debug)]
 struct FetchWaiter {
@@ -389,11 +397,13 @@ impl SnapFetchRegistry {
         Self {
             pending: Arc::new(RwLock::new(HashMap::new())),
             completed: Arc::new(RwLock::new(HashMap::new())),
+            vars: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
-    /// One bounded fetch. `Some` = a provider answered: the caller seals the
-    /// data. `emit` runs once, on the leader only, with the request id.
+    /// One bounded fetch. `Some` = a provider answered: the caller remembers
+    /// the data in the run's snap cache. `emit` runs once, on the leader only,
+    /// with the request id.
     async fn fetch(
         &self,
         key: FetchKey,
@@ -538,10 +548,53 @@ impl SnapFetchRegistry {
         completed.insert(key.clone(), (data, now + ttl));
     }
 
-    /// Drop the deduplication window of one provider (its registration
-    /// changed or was removed).
+    /// The value resolved for `(pid, provider, name)`, if it has not expired.
+    /// An expired entry is dropped on read.
+    pub(crate) fn var(&self, pid: &str, provider: &str, name: &str) -> Option<Vars> {
+        let key = (pid.to_string(), provider.to_string(), name.to_string());
+        let now = std::time::Instant::now();
+        let mut vars = self.vars.write();
+        match vars.get(&key) {
+            Some((data, expires)) if now < *expires => Some(data.clone()),
+            Some(_) => {
+                vars.remove(&key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Remember one resolved value for a run. This is the snap cache the
+    /// expression seam and the next prepare read; it is never persisted.
+    pub(crate) fn remember_var(
+        &self,
+        pid: &str,
+        provider: &str,
+        name: &str,
+        data: Vars,
+        ttl: Duration,
+    ) {
+        const MAX_VARS: usize = 1024;
+        let key = (pid.to_string(), provider.to_string(), name.to_string());
+        let now = std::time::Instant::now();
+        let mut vars = self.vars.write();
+        vars.retain(|_, (_, expires)| now < *expires);
+        if vars.len() >= MAX_VARS
+            && let Some(oldest) = vars
+                .iter()
+                .min_by(|a, b| a.1.1.cmp(&b.1.1))
+                .map(|(key, _)| key.clone())
+        {
+            vars.remove(&oldest);
+        }
+        vars.insert(key, (data, now + ttl));
+    }
+
+    /// Drop the deduplication window and the resolved values of one provider
+    /// (its registration changed or was removed).
     pub(crate) fn forget_provider(&self, provider: &str) {
         self.completed.write().retain(|key, _| key.0 != provider);
+        self.vars.write().retain(|key, _| key.1 != provider);
     }
 
     #[cfg(test)]
@@ -731,6 +784,32 @@ mod tests {
         assert!(!registry.resolve(&req_id, Some("t2"), Vars::new()));
         assert!(registry.resolve(&req_id, Some("t1"), Vars::new().with("uid", "u1")));
         assert!(!registry.resolve("unknown", None, Vars::new()));
+    }
+
+    /// The resolved-value cache is scoped to one run and one provider, expires
+    /// with its TTL, and is dropped when its provider changes.
+    #[test]
+    fn the_var_cache_is_scoped_and_expires() {
+        let registry = SnapFetchRegistry::new();
+        let value = Vars::new().with("uid", "u1");
+        registry.remember_var("p1", "t1", "profile", value, Duration::from_secs(60));
+
+        let cached = registry.var("p1", "t1", "profile").unwrap();
+        assert_eq!(cached.get::<String>("uid").as_deref(), Some("u1"));
+        assert!(registry.var("p2", "t1", "profile").is_none());
+        assert!(registry.var("p1", "t2", "profile").is_none());
+
+        registry.forget_provider("t1");
+        assert!(registry.var("p1", "t1", "profile").is_none());
+
+        registry.remember_var(
+            "p1",
+            "t1",
+            "profile",
+            Vars::new().with("uid", "u2"),
+            Duration::ZERO,
+        );
+        assert!(registry.var("p1", "t1", "profile").is_none());
     }
 
     #[test]

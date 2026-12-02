@@ -126,13 +126,15 @@ Engine start (manages_users) ──► Emitter.msg_gate: MsgGate(subject, messag
   and stay outside the gate. A transport that serves callers must build its
   streams here; the shipped gRPC and web transports do.
 - The fetch-request path (`emit_req`) keeps its own gate: a snapshot
-  request is authorized by the **scope** it names, not by the resource of
-  the run that asks — a subject may answer for a scope it owns from a run it
-  cannot run. UI envelopes ride that path to stay transient (no ack rows),
-  but they are not scope requests: `envelope_messages` stamps the act's
-  `rn` and its owner/assignee, and `Channel::deliver` applies the resource
-  gate to `type: "ui"` exactly as to a workflow message. The owner/assignee
-  rule keeps the act's decision-maker's render flowing; any other subscriber
+  request is authorized by the **provider identity** it names, not by the
+  resource of the run that asks — the subscriber's sealed context must carry
+  the same `provider`, so a subject may answer only for the provider it
+  registered, even from a run it cannot run. UI envelopes ride that path to
+  stay transient (no ack rows), but they are not provider requests:
+  `envelope_messages` stamps the act's `rn` and its owner/assignee, and
+  `Channel::deliver` applies the resource gate to `type: "ui"` exactly as to
+  a workflow message. The owner/assignee rule keeps the act's
+  decision-maker's render flowing; any other subscriber
   needs the run's `rn` grant.
 
 ## 4. Cost

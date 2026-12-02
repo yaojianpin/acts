@@ -167,9 +167,8 @@ port = 10082
 # without one is anonymous and reads the model/package catalogue only.
 #
 # Grants per user: `allow`/`deny` command patterns (`model:*`, `@read`,
-# `@deploy`, `@execute`), `patterns` over a workflow's `rn` resource name, and
-# per-target `snapshot` scope patterns (`$subject` = the user). See
-# doc/src/access.md.
+# `@deploy`, `@execute`) and `patterns` over a workflow's `rn` resource name.
+# See doc/src/access.md.
 
 # shell package — acts-package-shell. The script runs in bashkit's virtual bash
 # (`shell: bash` is the only accepted value) with the run's own directory as its

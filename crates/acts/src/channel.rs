@@ -629,7 +629,6 @@ fn compile_glob(pattern: &str, field: &str) -> globset::GlobMatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -655,7 +654,6 @@ mod tests {
             allow: vec!["@read".to_string()],
             deny: Vec::new(),
             patterns: patterns.iter().map(|p| (*p).to_string()).collect(),
-            snapshot: HashMap::new(),
             context: Default::default(),
         })
         .unwrap()

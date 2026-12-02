@@ -68,8 +68,9 @@ pub(crate) struct ProcessSpec {
     /// step carries its declared vars.
     pub(crate) seed_variables: Vec<(Option<String>, String, String)>,
     /// The caller authority the run carries — the legacy process env's
-    /// `PROC_OWNER` value. The effect seam's headless scope re-seals snapshot
-    /// data under it, so a run reads only the scopes its starter owns.
+    /// `PROC_OWNER` value. The effect seam's headless scope seals snapshot
+    /// fetches under it, so a run fetches only through the provider and
+    /// vocabulary its starter carries.
     /// [`crate::ScopePolicy::default`] (deny_all) is what a run nobody
     /// authenticated carries, exactly like the legacy process without the env
     /// key.
@@ -453,8 +454,9 @@ impl ProcessSpec {
     }
 
     /// Carry the run's caller authority (the legacy process env's
-    /// `PROC_OWNER`): the effect seam seals snapshot data under it, so a run
-    /// started by a restricted caller reads only that caller's scopes.
+    /// `PROC_OWNER`): the effect seam seals snapshot fetches under it, so a
+    /// run started by a restricted caller fetches only through that caller's
+    /// provider and vocabulary.
     pub(crate) fn with_owner(mut self, owner: crate::ScopePolicy) -> Self {
         self.owner = owner;
         self
@@ -685,8 +687,9 @@ impl ProcessSpec {
                 .insert((key, name.clone()), value.clone());
         }
         // The run's caller authority, on the root scope like the legacy
-        // process env's `PROC_OWNER`: the effect seam's headless scope re-seals
-        // snapshot data under it (and a run nobody sealed carries deny_all).
+        // process env's `PROC_OWNER`: the snap fetch path reads the provider
+        // and business context from it (and a run nobody sealed carries
+        // deny_all).
         snapshot.variables.insert(
             (root.clone(), crate::utils::consts::PROC_OWNER.to_string()),
             serde_json::to_string(&self.owner).map_err(runtime)?,
@@ -900,10 +903,7 @@ mod tests {
         let workflow = crate::model::Workflow::new().with_step(|step| step.with_id("step1"));
         let owner = crate::ScopePolicy {
             subject: "u1".to_string(),
-            scopes: std::collections::HashMap::from([(
-                "profile".to_string(),
-                vec!["$subject".to_string()],
-            )]),
+            rn: vec!["orders:*".to_string()],
             ..crate::ScopePolicy::deny_all()
         };
         let spec = spec(&workflow).unwrap().with_owner(owner.clone());

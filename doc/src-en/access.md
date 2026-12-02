@@ -65,7 +65,7 @@ their own:
 
 | Prefix | One document per | Holds |
 | --- | --- | --- |
-| `acl_users` | user | the name (also the subject), the salted password hashes (`salt$sha256(salt:password)`), the allow/deny/patterns/snapshot grants, an on/off flag |
+| `acl_users` | user | the name (also the subject), the salted password hashes (`salt$sha256(salt:password)`), the allow/deny/patterns grants, an on/off flag |
 | `acl_sessions` | live login | the sha256 digests of the access and refresh tokens with both expiries (the access digest is the row id) |
 
 They are ordinary store documents, written through the same store the workflow
@@ -87,7 +87,7 @@ A user is a row in the store (`acl:setuser` creates or updates it,
 takes an `acts::UserSpec` — the same fields as below, where `None` means "leave
 this setting alone" and a list replaces the current one — and writes an
 `acts_acl::AclUser` row. `acl:getuser` answers the policy without the password
-hashes: name, `enabled`, `allow`, `deny`, `patterns`, `snapshot`, the number of
+hashes: name, `enabled`, `allow`, `deny`, `patterns`, the number of
 passwords, and whether the user is unrestricted. A user carries:
 
 | Field | Meaning |
@@ -95,7 +95,6 @@ passwords, and whether the user is unrestricted. A user carries:
 | `passwords` | one or more passwords; each is stored salted (sha256 with a per-password salt), never in clear text. Several entries let you rotate without downtime: add the new one, then remove the old. |
 | `allow` / `deny` | the command and catalog patterns that decide which **actions** the user may run (`deny` wins). |
 | `patterns` | resource-name (`rn`) patterns, over the workflows the user may deploy and start. |
-| `snapshot` | legacy per-target scope grants, retained for stored policies; the secure-variable path authorizes by provider registration and the business token. |
 | `enabled` | a disabled user cannot log in and its live sessions die. |
 
 The engine always starts with the builtin administrator `admin`:
@@ -156,7 +155,7 @@ A caller becomes someone by logging in:
   nowhere on the server.
 - `acl:whoami` needs no grant either: it answers the identity the server
   resolved for the request — `{user, subject, authenticated, unrestricted,
-  allow, deny, patterns, scopes, workdir_root}`. An anonymous caller is answered
+  allow, deny, patterns, workdir_root}`. An anonymous caller is answered
   too, with `"authenticated": false`, which is what makes it usable as a
   startup check. `workdir_root` is the principal's own filesystem root; it is
   reserved and stays `null`, because the directory root is the engine's global
@@ -250,8 +249,10 @@ and an embedder that drives the model directly are held to it.
 
 ### Secure variables (`snap`)
 
-Secure-variable values are never stored or cached: the business system answers
-them on demand. It registers a provider with `snap:add` (a `@deploy` action):
+Secure-variable values are never written to the store: they live only in the
+engine's in-memory snap cache, keyed by run, provider and variable and expiring
+with the registration's fetch timeout. The business system answers them on
+demand. It registers a provider with `snap:add` (a `@deploy` action):
 
 ```json
 { "provider": "tenant-a", "vars": ["profile", "securets"],
@@ -263,11 +264,13 @@ salted hash of the secret is kept, and the same secret is required to update
 (`snap:add`) or remove (`snap:rm`) it. When a run's owner context names that
 provider (`context.provider`), an expression reading `$profile`:
 
-1. reads `profile` from the run's own scope when it already carries it;
+1. reads the value from the snap cache when it is still there; task data and
+   the owner context are not secure-variable sources;
 2. otherwise emits a `type: "req"` message with
    `inputs.params = { name, scope, provider, token }` — `scope` is the owner
    context (`subject` plus tenant/unit/…), `token` is the business credential;
-3. seals the provider's `snap:reply` data into that evaluation only.
+3. remembers the provider's `snap:reply` data in the snap cache for this run's
+   expressions only — never in the task data or the durable aggregate.
 
 The req gate delivers a request only to a subscriber whose `context.provider`
 matches the message's provider, so the token never reaches an unrelated
@@ -381,7 +384,7 @@ process id becomes a path segment — so a pid that is not one safe component
 than placing the run outside the root it was given. An empty `workdir` is a
 config error rather than "no directory control".
 
-The root travels the same private route as the scope authority — it is part of
+The root travels the same private route as the owner authority — it is part of
 it: sealed into the process env under a key `$env` never exposes, persisted
 with the process, and never a start option, so a caller cannot name the
 directory a run is confined to. The **run's own directory** (`<root>/<pid>`)
@@ -462,7 +465,6 @@ acts-cli auth user set alice \
     --allow @read --allow @deploy --allow @execute \
     --deny 'model:rm' \
     --pattern 'orders:*' \
-    --snapshot 'secrets=$subject' --snapshot 'profile=$subject/*' \
     --password s3cret
 acts-cli auth user set alice --rm-password old-secret --disable
 acts-cli auth user set alice --enable
@@ -471,12 +473,10 @@ acts-cli auth user rm alice
 
 - `--allow`/`--deny` take the command patterns and `@`catalog groups above and
   **replace** the list; `--pattern` sets the resource-name patterns (repeat it
-  for several; the list replaces the previous one); `--snapshot`
-  takes `TARGET=GLOB[,GLOB]` (a legacy grant; the secure-variable path no
-  longer consults it — the provider registration and the business token do);
-  `--password` adds a password and
-  `--rm-password` removes one by its plaintext; `--disable`/`--enable` switch
-  the user (login is refused and live sessions die while disabled).
+  for several; the list replaces the previous one); `--password` adds a
+  password and `--rm-password` removes one by its plaintext;
+  `--disable`/`--enable` switch the user (login is refused and live sessions
+  die while disabled).
 - Every `auth user …` command runs as the session's own identity: `set` and
   `rm` need the `admin` grant and `ls`/`get` a read grant. A caller without one
   is refused by the server, never by the client.

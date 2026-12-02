@@ -605,7 +605,7 @@ async fn the_auth_commands_manage_the_engines_users() {
         // enable/disable flags are mutually exclusive
         cli.run(
             "auth user set editor --allow @read --deny 'model:rm' --pattern 'orders:*' \
-             --snapshot 'secrets=$subject,team=*' --password s3cret --rm-password old --disable",
+             --password s3cret --rm-password old --disable",
         )
         .await?;
         let editor = engine
@@ -616,10 +616,6 @@ async fn the_auth_commands_manage_the_engines_users() {
         assert_eq!(editor["deny"], json!(["model:rm"]));
         assert_eq!(editor["patterns"], json!(["orders:*"]));
         assert_eq!(editor["enabled"], json!(false));
-        assert!(
-            editor["snapshot"].to_string().contains("secrets"),
-            "the snapshot grants must be saved: {editor}"
-        );
         cli.run("auth user set editor --enable").await?;
         assert_eq!(
             engine.acl().get_user("editor").await.expect("still there")["enabled"],

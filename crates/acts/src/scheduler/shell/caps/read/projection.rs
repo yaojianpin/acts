@@ -948,10 +948,11 @@ impl RowProjector {
             pid: snapshot.process_id.clone(),
             tid: wire.to_string(),
             data: serde_json::Value::Object(data).to_string(),
-            // The aggregate carries no sealed scope: a snapshot seal is a
-            // per-effect resolution, not durable run state (see `effects`).
-            // The field stays in the fixed row shape and is written empty on
-            // purpose; no reader consumes it (`proc:get` answers `data`).
+            // The aggregate carries no secure-variable values: a resolved
+            // snap value lives in the in-memory snap cache, not durable run
+            // state. The field stays in the fixed row shape and is written
+            // empty on purpose; no reader consumes it (`proc:get` answers
+            // `data`).
             sealed: String::new(),
             v: data::TaskVars::version(),
         };

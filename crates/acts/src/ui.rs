@@ -846,7 +846,6 @@ mod tests {
             allow: allow.iter().map(|a| a.to_string()).collect(),
             deny: Vec::new(),
             patterns: vec!["*".to_string()],
-            snapshot: HashMap::new(),
             context: Default::default(),
         })
         .unwrap()
@@ -950,7 +949,6 @@ mod tests {
             allow: Vec::new(),
             deny: Vec::new(),
             patterns: patterns.iter().map(|p| (*p).to_string()).collect(),
-            snapshot: HashMap::new(),
             context: Default::default(),
         })
         .unwrap()

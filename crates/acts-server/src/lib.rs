@@ -469,17 +469,12 @@ port = 10082
 #              deploy and start models whose resource name it matches. A model
 #              without an `rn` claims nothing, so only an unrestricted user may
 #              run it.
-#   snapshot   per target, the scope patterns the user owns; `$subject` is the
-#              user name, so `["$subject"]` means "my own scope only". A run
-#              carries its starter's scopes and the scheduler re-checks them at
-#              every seal — a workflow cannot read another subject's sealed
-#              data even when started with someone else's `uid`.
 #
 # The CLI drives it: `auth login <user>`, `auth user set <user> --allow '@read'
-# --pattern 'orders:*' --snapshot 'secrets=$subject' --password <pw>`,
-# `auth user ls`. Over the wire the actions are `acl:login`, `acl:refresh`,
-# `acl:logout`, `acl:whoami`, `acl:setuser`, `acl:deluser`, `acl:logout_user`,
-# `acl:disable_user`, `acl:enable_user`, `acl:getuser` and `acl:users`.
+# --pattern 'orders:*' --password <pw>`, `auth user ls`. Over the wire the
+# actions are `acl:login`, `acl:refresh`, `acl:logout`, `acl:whoami`,
+# `acl:setuser`, `acl:deluser`, `acl:logout_user`, `acl:disable_user`,
+# `acl:enable_user`, `acl:getuser` and `acl:users`.
 #
 # The process directory root is a global engine setting (see `workdir` above):
 # `<workdir>/<pid>` is the run's own directory, what `Context::workdir()` and

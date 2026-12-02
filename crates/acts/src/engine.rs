@@ -453,16 +453,16 @@ impl Engine {
                 move |chan_id: String, msg: crate::Message| {
                     let acl = acl.clone();
                     Box::pin(async move {
-                        // The ui envelope stream is not a scope request: its
-                        // render was already admitted at `ui:fetch` (the
+                        // The ui envelope stream is not a provider request:
+                        // its render was already admitted at `ui:fetch` (the
                         // task-level owner/assignee/grant check), and the
-                        // message names no snapshot scope — the scope check
-                        // below would withhold it from every scoped subject,
-                        // including the one that asked for it. Admission here
-                        // is not delivery: `Channel::deliver` still applies
-                        // the resource gate to the envelope's rn/owner/
-                        // assignee, so a render only reaches subscribers the
-                        // run's resource policy admits.
+                        // message names no provider — the provider check
+                        // below would withhold it from every provider-named
+                        // subject, including the one that asked for it.
+                        // Admission here is not delivery: `Channel::deliver`
+                        // still applies the resource gate to the envelope's
+                        // rn/owner/assignee, so a render only reaches
+                        // subscribers the run's resource policy admits.
                         if msg.r#type == crate::ui::MESSAGE_TYPE {
                             return true;
                         }

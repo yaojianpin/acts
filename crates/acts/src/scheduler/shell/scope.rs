@@ -11,10 +11,10 @@
 //! holds exactly that (plus the cancellation token) and [`Scope`] the run
 //! identity, env and directory, so an effect/predicate hop builds no tree.
 //!
-//! The sealed map [`ScopeTask::set_sealed`] fills is per evaluation: it is
-//! resolved at an effect's prepare and dropped with this scope. It is never
-//! written to the aggregate or projected into a row; see the `snapshot`
-//! module docs for the durability boundary.
+//! Secure-variable values are not part of this carrier: they live in the
+//! snap cache (`snapshot::SnapFetchRegistry`), keyed by run and variable, so a
+//! value can never be folded into the aggregate through the task's data. See
+//! the `snapshot` module docs for the durability boundary.
 
 use crate::{
     NodeKind, Result, ScopePolicy, Vars, Workflow,
@@ -74,8 +74,8 @@ pub struct ScopeSpec {
     /// shared by every task.
     pub(crate) env: Vec<(String, serde_json::Value)>,
     /// The run's caller authority: the legacy process's `PROC_OWNER`. The
-    /// headless scope seals snapshot data under it (a run nobody sealed
-    /// carries `deny_all`, so it reads nothing).
+    /// snap fetch path takes its provider and business context from here (a
+    /// run nobody sealed carries `deny_all`, so it reads nothing).
     pub(crate) owner: ScopePolicy,
 }
 
@@ -408,19 +408,17 @@ impl ScopeNode {
 /// The lightweight task-side view a headless scope needs.
 ///
 /// It is equivalent to the task surface the seams read: `pid`/`id`,
-/// `options`/`node`/`params`, `data` and `sealed`, the cancellation token,
-/// and the small read helpers (`inputs`, `outputs`, `find`). No task graph,
-/// no runtime handle, no snapshot/restore surface.
+/// `options`/`node`/`params`, `data` and the cancellation token, and the
+/// small read helpers (`inputs`, `outputs`, `find`). No task graph, no
+/// runtime handle, no snapshot/restore surface.
 pub struct ScopeTask {
     pub pid: String,
     pub id: String,
-    /// The execution's durable identity (node + generation), the anchor of
-    /// the shared parent → root lookup.
+    /// The execution's durable identity, which is the anchor of the parent →
+    /// root lookup a context variable walks.
     task_id: crate::scheduler::core::model::task_graph::TaskId,
     node: Arc<ScopeNode>,
     data: crate::ShareLock<Vars>,
-    /// Snapshot data sealed for this evaluation only; never persisted.
-    sealed: crate::ShareLock<Vars>,
     state: Option<TaskState>,
     start_time: i64,
     end_time: i64,
@@ -444,7 +442,6 @@ impl ScopeTask {
             task_id,
             node: Arc::new(node),
             data: Arc::new(RwLock::new(Vars::new())),
-            sealed: Arc::new(RwLock::new(Vars::new())),
             state: None,
             start_time: 0,
             end_time: 0,
@@ -480,14 +477,6 @@ impl ScopeTask {
         }
     }
 
-    pub(crate) fn set_sealed(&self, name: &str, value: Vars) {
-        self.sealed.write().set(name, value);
-    }
-
-    pub(crate) fn has_sealed_local(&self, name: &str) -> bool {
-        self.sealed.read().get_value(name).is_some()
-    }
-
     /// The acting node's declaration as one JSON blob: every string this
     /// effect may evaluate (params, guard, outputs, options, ui) rides in
     /// it. A caller that only needs to know whether an expression names
@@ -495,10 +484,6 @@ impl ScopeTask {
     /// field — a field added later cannot be missed.
     pub(crate) fn declaration_json(&self) -> String {
         serde_json::to_string(&self.node.content).unwrap_or_default()
-    }
-
-    pub fn sealed(&self, _scope: &Arc<Scope>, name: &str) -> Option<Vars> {
-        self.sealed.read().get::<Vars>(name)
     }
 
     pub fn find<T>(&self, scope: &Arc<Scope>, name: &str) -> Option<T>
@@ -899,8 +884,8 @@ mod tests {
         assert!(node_content(&model(), "missing").is_none());
     }
 
-    /// The headless task answers inputs, outputs, params, data, sealed data
-    /// and its engine handles exactly like the tree task did.
+    /// The headless task answers inputs, outputs, params, data and its
+    /// engine handles exactly like the tree task did.
     #[tokio::test]
     async fn a_headless_task_answers_the_task_surface() {
         let runtime = runtime();
@@ -973,25 +958,6 @@ mod tests {
         let (_scope, task, ctx) = headless_scope(&runtime, &spec("opt")).unwrap();
         let outputs = task.outputs(&ctx);
         assert_eq!(outputs.get::<i32>("from_options"), Some(5));
-    }
-
-    /// A sealed value is local to the headless task: it is readable and never
-    /// leaks through `find`.
-    #[tokio::test]
-    async fn sealed_data_is_local_to_the_evaluation() {
-        let runtime = runtime();
-        let (scope, task, _ctx) = headless_scope(&runtime, &spec("s1")).unwrap();
-        assert!(!task.has_sealed_local("profile"));
-        task.set_sealed("profile", Vars::new().with("uid", "u1"));
-        assert!(task.has_sealed_local("profile"));
-        assert_eq!(
-            task.sealed(&scope, "profile")
-                .unwrap()
-                .get::<String>("uid")
-                .as_deref(),
-            Some("u1")
-        );
-        assert!(task.find::<Vars>(&scope, "profile").is_none());
     }
 
     /// An aggregate model without the acting node is an engine error naming

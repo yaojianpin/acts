@@ -17,7 +17,7 @@
 //! idempotency token instead of a fresh random one.
 //!
 //! The runner drives the package through a *headless* scope: the acting
-//! node's content, its data/sealed values and the run's env, with no
+//! node's content, its data values and the run's env, with no
 //! `Process` or node tree. Packages read the context they always read — the params
 //! resolve through the same `fill_params` path — and nothing the headless
 //! scope touches is durably written: outputs come back as values and land
@@ -243,9 +243,10 @@ impl PackageEffectRunner {
     /// The headless scope the legacy run evaluated in: a bare in-memory
     /// process over the declaring model with one task on the acting node (see
     /// [`super::scope`]). The run's caller authority travels with it, so the
-    /// seal below reads the scopes its starter owns and no others; the run's
-    /// own directory (`<workdir>/<pid>`) and the workflow's declared env are
-    /// seeded, so `$env.WORK_DIR` and `$env.X` answer read-only values.
+    /// seal below fetches secure variables only under the provider context its
+    /// starter carries; the run's own directory (`<workdir>/<pid>`) and the
+    /// workflow's declared env are seeded, so `$env.WORK_DIR` and `$env.X`
+    /// answer read-only values.
     fn headless(&self, request: &EffectRequest) -> Result<(Arc<Scope>, Arc<ScopeTask>, Context)> {
         crate::scheduler::shell::scope::headless_scope(&self.runtime, &request.scope)
     }

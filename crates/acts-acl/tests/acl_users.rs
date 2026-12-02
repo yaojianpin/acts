@@ -1,5 +1,5 @@
-//! End-to-end access control: users, sessions, resource (`rn`) grants and
-//! snapshot scope ownership, exercised through the public engine API.
+//! End-to-end access control: users, sessions and resource (`rn`) grants,
+//! exercised through the public engine API.
 //!
 //! These cases go through `acts::actions::apply_as` — the same entry point
 //! every transport uses — so what a gRPC or HTTP caller can do is what these
@@ -504,7 +504,6 @@ async fn an_admin_writes_users_over_the_wire() {
                 "add_passwords": ["dp"],
                 "allow": ["model:deploy", "@read"],
                 "patterns": ["app:*"],
-                "snapshot": {"secrets": ["$subject"]},
             }),
         ),
     )
@@ -521,7 +520,6 @@ async fn an_admin_writes_users_over_the_wire() {
     .unwrap();
     assert_eq!(view["name"], "deployer");
     assert_eq!(view["patterns"][0], "app:*");
-    assert_eq!(view["snapshot"]["secrets"][0], "$subject");
 
     let names = apply_as(&engine, &admin, "acl:users", acts::Vars::new())
         .await

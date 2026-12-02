@@ -146,7 +146,7 @@ pub struct AclUser {
     pub passwords: Vec<PasswordCredential>,
     pub max_sessions: Option<u32>,   // None = 全局默认
     pub allow: Vec<String>, pub deny: Vec<String>,
-    pub patterns: Vec<String>, pub snapshot: String,
+    pub patterns: Vec<String>,
     pub create_time: i64, pub update_time: i64, pub timestamp: i64, pub v: i32,
 }
 

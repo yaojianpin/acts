@@ -53,10 +53,11 @@ impl EventExecutor {
     ///   its outputs
     ///
     /// A trigger reaches a model's own start inputs, so the run it starts
-    /// carries the *firing caller's* authority: a model reading secure variables is
-    /// read under the scopes of whoever fired the trigger. A `schedule`
-    /// trigger has no caller at all and is fired by the runtime itself, which
-    /// seals nothing — see [`crate::ScopePolicy::default`].
+    /// carries the *firing caller's* authority: a model reading secure
+    /// variables fetches them under the provider context of whoever fired the
+    /// trigger. A `schedule` trigger has no caller at all and is fired by the
+    /// runtime itself, which seals nothing — see
+    /// [`crate::ScopePolicy::default`].
     #[instrument(skip(self, params), fields(event_id = %event_id))]
     pub async fn start(&self, event_id: &str, params: &JsonValue) -> Result<Option<Vars>> {
         self.principal.check(START)?;

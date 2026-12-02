@@ -2,7 +2,8 @@
 //! `snap:add`, a workflow expression reads `$profile`, the engine emits a
 //! `type: "req"` message carrying `{ name, scope, provider, token }`, the
 //! req gate admits it only to the provider account whose context names that
-//! provider, and the provider's `snap:reply` seals the value the act reads.
+//! provider, and the provider's `snap:reply` lands in the snap cache the act
+//! reads.
 
 use acts::{ChannelOptions, Engine, Principal, UserSpec, Vars, Workflow, actions::apply_as};
 use acts_acl::AclUsers;
@@ -123,7 +124,7 @@ fn serve_provider(engine: &Engine, provider: &Principal) -> (Arc<AtomicUsize>, A
 }
 
 /// The act watcher: records the first `created` step message — its params
-/// prove the fetch sealed before the params fill evaluated — plus the
+/// prove the fetch resolved before the params fill evaluated — plus the
 /// pid/tid the completion action needs.
 fn watch_act(
     engine: &Engine,
@@ -210,7 +211,7 @@ async fn add_runner(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_fetch_reaches_only_its_provider_and_the_reply_seals_the_expression() {
+async fn a_fetch_reaches_only_its_provider_and_the_reply_reaches_the_expression() {
     let (engine, admin, provider) = engine_with_provider().await;
     register_provider(&engine, &admin, "error", 2000).await;
 
@@ -325,7 +326,7 @@ async fn a_request_is_withheld_from_another_provider_and_the_run_fails() {
         .unwrap();
     assert!(
         matches!(outcome, acts::RunOutcome::Errored { .. }),
-        "the withheld fetch must fail the seal, not leak: {outcome:?}"
+        "the withheld fetch must fail the resolution, not leak: {outcome:?}"
     );
     assert_eq!(replied.load(Ordering::SeqCst), 0);
     assert_eq!(

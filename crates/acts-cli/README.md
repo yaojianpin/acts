@@ -75,7 +75,6 @@ acts-cli auth user set alice \
     --allow 'model:*' --allow @read \
     --deny 'model:rm' \
     --pattern 'orders:*' \
-    --snapshot 'secrets=$subject' --snapshot 'profile=$subject/*' \
     --password s3cret
 acts-cli auth user set alice --rm-password old-secret --disable
 acts-cli auth user set alice --enable
@@ -88,10 +87,6 @@ acts-cli auth user rm alice
 - `--pattern` sets the resource-name (`rn`) patterns a workflow must match to
   be deployed or started by this user (repeat it for several; the list replaces
   the previous one).
-- `--snapshot TARGET=GLOB[,GLOB]` stores the legacy per-target scope grants (not
-  consulted by the secure-variable path; the provider registration and the
-  business token decide);
-  `$subject` is the user name.
 - `--password` adds a password, `--rm-password` removes one by its plaintext,
   `--disable`/`--enable` switch the user (login is refused and live sessions
   die while disabled).

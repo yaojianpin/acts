@@ -54,7 +54,7 @@ let engine = Engine::builder().with_user_acl().start().await?;
 
 | 前缀 | 一行代表 | 保存的内容 |
 | --- | --- | --- |
-| `acl_users` | 一个用户 | 名字（同时是主体）、加盐后的密码哈希（`salt$sha256(salt:password)`）、allow/deny/patterns/snapshot 授权、启用开关 |
+| `acl_users` | 一个用户 | 名字（同时是主体）、加盐后的密码哈希（`salt$sha256(salt:password)`）、allow/deny/patterns 授权、启用开关 |
 | `acl_sessions` | 一次存活登录 | 该会话访问 token 与刷新 token 的 sha256 摘要，以及两者的过期时间（访问摘要就是行 id） |
 
 它们就是普通的存储文档，走的是工作流行所用的同一个存储——同一个后端、同一套数据库租约与
@@ -73,14 +73,13 @@ let engine = Engine::builder().with_user_acl().start().await?;
 `acts::UserSpec`——字段就是下面这些，
 其中 `None` 表示"该项保持不变"，清单字段则整体替换——写入的是一行 `acts_acl::AclUser`。
 `acl:getuser` 返回策略本身，但不含密码哈希：name、`enabled`、`allow`、`deny`、`patterns`、
-`snapshot`、密码条数，以及该用户是否不受限。一个用户带着：
+密码条数，以及该用户是否不受限。一个用户带着：
 
 | 字段 | 含义 |
 | --- | --- |
 | `passwords` | 一个或多个密码；每个都带独立盐做哈希（sha256）后存储，绝不存明文。存多个即可不停机轮换：先加新的，再删旧的。 |
 | `allow` / `deny` | 决定该用户能执行哪些**动作**的命令模式与目录（catalog）模式（`deny` 优先）。 |
 | `patterns` | 资源名（`rn`）模式，限定该用户能部署与启动哪些工作流。 |
-| `snapshot` | 遗留的按 target scope 授权，保留给已存储的策略；安全变量路径按 provider 注册与业务 token 鉴权。 |
 | `enabled` | 被禁用的用户无法登录，其存活会话一并失效。 |
 
 引擎总是自带内置管理员 `admin`：
@@ -130,7 +129,7 @@ let engine = Engine::builder().with_user_acl().start().await?;
 - token 是不透明的随机串；存储里只保存它们的 sha256 摘要，因此明文只存在于传输途中和
   客户端自己的会话文件里，服务端不留。
 - `acl:whoami` 同样不需要授权：它返回服务端为本次请求解析出的身份——`{user, subject,
-  authenticated, unrestricted, allow, deny, patterns, scopes, workdir_root}`。匿名调用者
+  authenticated, unrestricted, allow, deny, patterns, workdir_root}`。匿名调用者
   也会得到应答，只是 `"authenticated": false`——正因如此它可以当启动自检用。
   `workdir_root` 是该主体自己的文件系统根：它是预留字段，恒为 `null`，因为目录根是引擎的
   全局 `workdir` 设置（见[流程目录](#流程目录)）。
@@ -210,7 +209,8 @@ steps:
 
 ### 安全变量（snap）
 
-安全变量不持久化、不缓存：它们的值由业务系统在请求时提供。业务系统用
+安全变量不落盘，只在进程内 snap 缓存中短暂保留（按 run + provider + 变量名，
+随注册的 fetch timeout 过期）：它们的值由业务系统在请求时提供。业务系统用
 `snap:add`（`@deploy`）注册一个 provider：
 
 ```json
@@ -222,11 +222,11 @@ steps:
 （`snap:add`）与删除（`snap:rm`）都必须用同一个 secret。流程的所有者上下文
 （`context.provider`）指名 provider 后，表达式读 `$profile` 时引擎会：
 
-1. 先看流程自己的 scope 是否已带 `profile`，有则直接读取；
-2. 否则发 `type: "req"` 消息，`inputs.params = { name, scope, provider, token }`；
+1. 先看 snap 缓存是否已有该值；task data 与 owner context 都不是安全变量来源；
+2. 未命中则发 `type: "req"` 消息，`inputs.params = { name, scope, provider, token }`；
    `scope` 是所有者上下文（`subject` + tenant/unit 等），`token` 是业务凭据；
-3. provider 校验 token 后用 `snap:reply` 回答 `{ req_id, data }`，值只进入等待它的
-   那次求值。
+3. provider 校验 token 后用 `snap:reply` 回答 `{ req_id, data }`，值进入 snap 缓存，
+   只供本次 run 的表达式读取——不写 task data，也不进流程聚合。
 
 req 门禁只把请求投给 `context.provider` 与消息 `uses` 相同的订阅者，因此 token 不会
 落到无关通道。超时按 `on_missing`（`skip`/`error`）处理。
@@ -386,7 +386,6 @@ acts-cli auth user set alice \
     --allow @read --allow @deploy --allow @execute \
     --deny 'model:rm' \
     --pattern 'orders:*' \
-    --snapshot 'secrets=$subject' --snapshot 'profile=$subject/*' \
     --password s3cret
 acts-cli auth user set alice --rm-password old-secret --disable
 acts-cli auth user set alice --enable
@@ -394,9 +393,7 @@ acts-cli auth user rm alice
 ```
 
 - `--allow`/`--deny` 取上面那两类模式（命令模式与 `@`目录分组）并**整体替换**清单；
-  `--pattern` 设定资源模式（可重复给出；该清单整体替换旧的）；`--snapshot` 取
-  `TARGET=GLOB[,GLOB]`（遗留授权；安全变量路径不再读取它，由 provider 注册和业务
-  token 决定）；`--password`
+  `--pattern` 设定资源模式（可重复给出；该清单整体替换旧的）；`--password`
   追加一个密码，`--rm-password` 按明文删除一个密码；`--disable`/`--enable` 切换启停
   （禁用期间登录被拒，存活会话失效）。
 - 每条 `auth user …` 都以会话自身的身份发出：`set` 与 `rm` 需要 `@write` 授权，

@@ -51,7 +51,7 @@ Three collections in the engine's store, under prefixes of their own:
 
 | Prefix | Row | Holds |
 | --- | --- | --- |
-| `acl_users` | `AclUser` | a name, its immutable `subject_id`, the `security_version`/`document_revision`, Argon2id PHC password strings, the command/catalog/resource/snapshot grants, an on/off flag |
+| `acl_users` | `AclUser` | a name, its immutable `subject_id`, the `security_version`/`document_revision`, Argon2id PHC password strings, the command/catalog/resource grants, an on/off flag |
 | `acl_sessions` | `AclSession` | one session: sha256 digests of its access and refresh tokens, the `session_id`/`family_id` rotation lineage, the subject it was issued for, and its `Active`/`Consumed`/`Revoked` state |
 | `acl_tombstones` | `AclTombstone` | the record a deleted user generation leaves behind (subject, name, last security version) |
 
@@ -100,9 +100,8 @@ Change the admin's password — or anything else about it — with `acl:setuser`
 
 An operator writes users with the `acl:setuser` action, whose payload is an
 `acts::UserSpec`: `enabled`, passwords to add and to remove by plaintext,
-`force_logout`, and the `allow`/`deny` command or catalog patterns, the `rn`
-patterns and the legacy per-target snapshot scopes (stored, but no longer
-consulted by the secure-variable path). A user's grants are stored on the
+`force_logout`, and the `allow`/`deny` command or catalog patterns and the
+`rn` patterns. A user's grants are stored on the
 row and compiled into a principal through `acts::UserPolicy` and
 `acts::Principal::from_policy`, so a malformed policy is refused when the user
 is written rather than silently ignored at request time.
@@ -120,7 +119,7 @@ re-created account is a new security subject and no old session or refresh
 token ever binds to it.
 
 `acl:getuser` answers the policy without the hashes: name, `enabled`, `allow`,
-`deny`, `patterns`, `snapshot`, the number of passwords and whether the user is
+`deny`, `patterns`, the number of passwords and whether the user is
 unrestricted.
 
 ## Login budget

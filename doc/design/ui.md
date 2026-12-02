@@ -395,7 +395,7 @@ The simple sequence for §2.1/§2.2 renders as:
   transient render payload outside the ack/redelivery system; subscriptions
   are advised `ack=false`. The user-ACL fetch-request gate admits `type:
   "ui"` up front (the render was already admitted by `ui:fetch`'s
-  task-level check and the message names no snapshot scope), and the
+  task-level check and the message names no provider), and the
   resource gate then decides **per subscriber** from the message's
   `rn`/owner/assignee: the act's people and subjects holding the run's
   resource grant receive the envelopes; a subscriber the run's resource

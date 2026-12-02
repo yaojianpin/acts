@@ -3,7 +3,7 @@
 //! Nothing is injected that the expression does not name. The compiled
 //! expression reports the names it references ([`acts_expr::Expr`]), and each
 //! one is resolved here on demand — so the whole `$env` snapshot, every step's
-//! data and the sealed chain cost nothing to an expression that never reads
+//! data and the snap cache cost nothing to an expression that never reads
 //! them, where the previous evaluator built the complete scope for every
 //! evaluation whether or not the expression looked at any of it.
 
@@ -33,11 +33,11 @@ pub(crate) fn inject(
 /// One referenced name.
 ///
 /// The precedence is the one the engine has always injected them in, where the
-/// last written won: a sealed `$name` over a built-in of the same name, and
-/// step data over the user vars over the task's own vars.
+/// last written won: a resolved secure `$name` over a built-in of the same
+/// name, and step data over the user vars over the task's own vars.
 fn resolve(env: &super::Environment, name: &str) -> Option<Value> {
-    if let Some(sealed) = name.strip_prefix('$') {
-        if let Some(value) = sealed_data(sealed) {
+    if let Some(snap) = name.strip_prefix('$') {
+        if let Some(value) = snap_data(snap) {
             return Some(value);
         }
         if let Some(value) = builtin(name) {
@@ -82,9 +82,10 @@ fn plugin_function(function: Arc<dyn crate::ActFunction>) -> Value {
     })
 }
 
-/// A sealed `$name` of this task or of an ancestor (child overrides parent).
-fn sealed_data(name: &str) -> Option<Value> {
-    Context::try_with_current(|ctx| ctx.task().sealed(&ctx.proc, name))
+/// A resolved secure variable `$name` of this run, read from the snap cache
+/// (never from the task scope, which is folded into the aggregate).
+fn snap_data(name: &str) -> Option<Value> {
+    Context::try_with_current(|ctx| ctx.snap_var(name))
         .ok()
         .flatten()
         .map(|data| from_json(JsonValue::from(data)))

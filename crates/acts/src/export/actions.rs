@@ -218,12 +218,12 @@ pub async fn apply_as(
         }
     } else {
         // The action check for the operations the executor does not own: the
-        // snapshot data plane (checked here and by `check_scope` below) and
-        // `msg:sub` (which answers a channel key rather than touching the
-        // engine). Every operation that does go through the executor is
-        // checked again there, against the same principal — one policy,
-        // enforced at each entry point, so a caller that reaches the executor
-        // directly is held to exactly what this table would grant it.
+        // snapshot data plane (checked here) and `msg:sub` (which answers a
+        // channel key rather than touching the engine). Every operation that
+        // does go through the executor is checked again there, against the
+        // same principal — one policy, enforced at each entry point, so a
+        // caller that reaches the executor directly is held to exactly what
+        // this table would grant it.
         //
         // `ui:fetch`/`ui:data` gate themselves (`crate::ui::prepare`): an
         // explicit grant is one way in, being the act's owner or active
@@ -533,8 +533,8 @@ pub async fn apply_as(
             let params = options.get::<JsonValue>("params").unwrap_or_default();
             // Firing a trigger is an action like any other, and the run it
             // starts carries this caller's authority: whoever may fire the
-            // trigger decides which scopes the run reads, exactly as a
-            // `proc:start` does.
+            // trigger decides which resources and provider context the run
+            // carries, exactly as a `proc:start` does.
             value(executor.evt().start(&id, &params).await)
         }
         // secure variables — registrations are control plane, the reply is

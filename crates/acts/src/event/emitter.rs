@@ -284,11 +284,10 @@ async fn dispatch_key_event(
 }
 
 /// Deliver a `req` to the channels the req gate admits — the gate answers
-/// "may the subject of this channel read the scope this request names?" (see
-/// [`ReqGate`]). Without a gate — an engine without a user registry — every
-/// matching channel sees the request. A withheld request does not reach the
-/// channel handler at all: the provider never learns of a scope it may not
-/// read.
+/// "may the subject of this channel see this request?" (see [`ReqGate`]).
+/// Without a gate — an engine without a user registry — every matching
+/// channel sees the request. A withheld request does not reach the channel
+/// handler at all: the provider never learns of a request it may not answer.
 async fn dispatch_req_event(
     handlers: &ShareLock<HashMap<String, ActWorkflowMessageHandle>>,
     req_gate: &ShareLock<Option<ReqGate>>,
@@ -320,9 +319,9 @@ async fn dispatch_req_event(
 
 /// The fetch-request admission gate: may the channel of this subject see
 /// this request? Wired by the engine when its ACL manages users — the gate
-/// answers the subject's snapshot scopes against the request's
-/// `(target, scope)`, so a request never reaches a provider that may not
-/// read the scope it names. See [`crate::acl::AccessControl::principal_of`].
+/// answers whether the subject's context names the provider the request
+/// asks, so a request never reaches a provider of another identity. See
+/// [`crate::acl::AccessControl::principal_of`].
 pub(crate) type ReqGate =
     Arc<dyn Fn(String, Message) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
@@ -756,8 +755,7 @@ mod tests {
     }
 
     /// The fetch-request gate: a `req` reaches only the channels its gate
-    /// admits (the subject may read the scope the request names); without a
-    /// gate every matching channel sees it.
+    /// admits; without a gate every matching channel sees it.
     #[tokio::test]
     async fn a_req_reaches_only_the_channels_the_gate_admits() {
         let emitter = Emitter::new();

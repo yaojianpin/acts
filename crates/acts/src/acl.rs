@@ -31,15 +31,14 @@
 //! action check. A secure-variable fetch additionally checks the run owner's
 //! context: the registration must name the provider and the req gate admits
 //! the request only to that provider, which validates the business token
-//! before answering. The legacy per-target `snapshot` grant table is kept in
-//! stored policies but is not consulted by this path.
+//! before answering.
 
 use crate::store::Store;
 use crate::{ActError, Result};
 use globset::{Glob, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -94,8 +93,7 @@ pub fn carries_own_credential(action: &str) -> bool {
     matches!(action, ACTION_LOGIN | ACTION_REFRESH | ACTION_LOGOUT)
 }
 /// `acl:setuser` — create or update one user (passwords, command/catalog
-/// patterns, resource patterns; the legacy snapshot scopes are stored but
-/// no longer gate secure variables).
+/// patterns, resource patterns).
 pub const ACTION_SETUSER: &str = "acl:setuser";
 /// `acl:deluser` — delete one user (never the builtin admin).
 pub const ACTION_DELUSER: &str = "acl:deluser";
@@ -167,9 +165,6 @@ pub struct UserPolicy {
     pub deny: Vec<String>,
     /// resource-name (`rn`) patterns the user may deploy and run
     pub patterns: Vec<String>,
-    /// per snapshot target, the scope patterns the user owns
-    /// (`$subject` is replaced by the user name)
-    pub snapshot: HashMap<String, Vec<String>>,
     /// Organization-dimension vocabulary (`tenant`, `unit`, `department`, …)
     /// the user's patterns may substitute as `$ctx.<key>`. Keys are
     /// `[a-z][a-z0-9_]{0,31}`, values non-empty and at most 128 bytes, at
@@ -243,9 +238,6 @@ pub struct UserSpec {
     pub deny: Option<Vec<String>>,
     /// Resource (`rn`) patterns; replaces the current list.
     pub patterns: Option<Vec<String>>,
-    /// Per snapshot target, the scope patterns the user owns; replaces the
-    /// current map. `$subject` is allowed.
-    pub snapshot: Option<HashMap<String, Vec<String>>>,
     /// Organization-dimension vocabulary (`$ctx.<key>` substitution source);
     /// replaces the current map. `None` leaves it unchanged.
     #[serde(default)]
@@ -285,9 +277,9 @@ fn mask_token(token: &str) -> String {
     format!("{head}…(len={})", token.chars().count())
 }
 
-/// The authority carried by a process: which snapshot targets the process
-/// *owner* may read and under which scope, which workflow resources (`rn`)
-/// it may deploy and run, plus the directory root its filesystem access is
+/// The authority carried by a process: which workflow resources (`rn`) the
+/// process *owner* may deploy and run, the organization vocabulary its
+/// patterns substitute, plus the directory root its filesystem access is
 /// confined to. It is sealed into the process env at start (under
 /// [`crate::utils::consts::PROC_OWNER`]) and re-checked by the scheduler at
 /// every seal, so a model deployed by anyone cannot widen its own reading
@@ -303,12 +295,9 @@ pub struct ScopePolicy {
     /// Subject the policy belongs to; substituted into `$subject` patterns.
     #[serde(default)]
     pub subject: String,
-    /// Unrestricted: every target, scope and resource passes.
+    /// Unrestricted: every resource passes.
     #[serde(default)]
     pub all: bool,
-    /// target -> raw scope patterns (`$subject` allowed).
-    #[serde(default)]
-    pub scopes: HashMap<String, Vec<String>>,
     /// Raw resource-name (`rn`) patterns. A model's `rn` must match one of
     /// them — an empty `rn` only passes when `all`.
     #[serde(default)]
@@ -317,11 +306,10 @@ pub struct ScopePolicy {
     /// came from a caller (a [`Principal`]) enforces it; the policy a run
     /// carries when nobody sealed one — an engine-internal start, a schedule
     /// trigger, a subflow inheriting a parent that had no caller either —
-    /// does not, because there is no user whose resources it could name. The
-    /// same asymmetry as the snapshot scopes, read the other way: an absent
-    /// *caller* cannot restrict resources without inventing a user, while an
-    /// absent *scope grant* still reads nothing. Absent in older process rows,
-    /// which is why it defaults to false.
+    /// does not, because there is no user whose resources it could name. An
+    /// absent *caller* cannot restrict resources without inventing a user, so
+    /// the run starts and reads none; a policy compiled from a caller decides.
+    /// Absent in older process rows, which is why it defaults to false.
     #[serde(default)]
     pub enforce_rn: bool,
     /// Filesystem root this process runs under: its own directory is
@@ -348,12 +336,12 @@ impl Default for ScopePolicy {
     /// An absent authority is not an unlimited one. The three alternative
     /// readings are all wrong: *unrestricted* hands every run the whole data
     /// plane, *inherit the model's deployer* is not something a start can
-    /// know, and *fail the start* would refuse runs that read no snapshot at
-    /// all. So the run starts and reads nothing — it may still execute every
-    /// task that needs no owned data, and a task that does need it fails at
-    /// its seal with the subject it lacks, which is a readable error rather
-    /// than a silent grant. Only a policy that came from a caller is ever
-    /// unrestricted: a disabled ACL resolves every caller to
+    /// know, and *fail the start* would refuse runs that read no secure
+    /// variable at all. So the run starts and reads nothing — it may still
+    /// execute every task that needs no owned data, and a task that does need
+    /// it fails at its seal with the subject it lacks, which is a readable
+    /// error rather than a silent grant. Only a policy that came from a
+    /// caller is ever unrestricted: a disabled ACL resolves every caller to
     /// [`Principal::unrestricted`], and that principal's
     /// [`Principal::scope_policy`] is where one comes from.
     fn default() -> Self {
@@ -362,14 +350,13 @@ impl Default for ScopePolicy {
 }
 
 impl ScopePolicy {
-    /// Every target, scope and resource passes. Only a policy compiled from a
-    /// principal is ever this — the anonymous role is not, and neither is
+    /// Every resource passes. Only a policy compiled from a principal is ever
+    /// this — the anonymous role is not, and neither is
     /// [`ScopePolicy::default`].
     pub fn unrestricted() -> Self {
         Self {
             subject: String::new(),
             all: true,
-            scopes: HashMap::new(),
             rn: Vec::new(),
             enforce_rn: true,
             workdir_root: None,
@@ -383,25 +370,10 @@ impl ScopePolicy {
         Self {
             subject: String::new(),
             all: false,
-            scopes: HashMap::new(),
             rn: Vec::new(),
             enforce_rn: false,
             workdir_root: None,
             context: BTreeMap::new(),
-        }
-    }
-
-    /// Whether `scope` of `target` is within this policy.
-    pub fn allows(&self, target: &str, scope: &str) -> bool {
-        if self.all {
-            return true;
-        }
-        match self.scopes.get(target) {
-            Some(patterns) => patterns.iter().any(|pattern| {
-                substitute(pattern, &self.subject, &self.context)
-                    .is_some_and(|pattern| scope_matches(&pattern, scope))
-            }),
-            None => false,
         }
     }
 
@@ -429,7 +401,8 @@ impl ScopePolicy {
 /// - `read` — the catalogue and row reads, `acl:whoami`/`acl:getuser`/
 ///   `acl:users`, and `msg:sub` (a subscription is a read of the stream)
 /// - `deploy` — putting work into the catalogues: `model:deploy`,
-///   `pack:publish`
+///   `pack:publish`, and the secure-variable provider registrations
+///   `snap:add`/`snap:rm`
 /// - `execute` — running and driving that work: `proc:start`,
 ///   `proc:start_from_model`, `evt:start`, the decision `act:*` actions, and
 ///   `msg:ack`
@@ -438,7 +411,8 @@ impl ScopePolicy {
 ///   `@execute`: running a flow must not imply moving someone else's approval,
 ///   and a task's owner may manage its assignment without either grant.
 /// - `write` — changing or destroying stored state: every `*:rm`,
-///   `msg:redo`/`msg:redo_all`/`msg:clear`, the snapshot feeds, and the user management —
+///   `msg:redo`/`msg:redo_all`/`msg:clear`, the provider's data-plane answer
+///   `snap:reply`, and the user management —
 ///   plus `sys:status`, a read that is kept here on purpose (it echoes the
 ///   server's own configuration, which may carry credentials; see below)
 /// - `all` — every action (`@all` in a list is the unrestricted grant, like
@@ -561,7 +535,6 @@ pub struct Principal {
     deny_cats: Vec<String>,
     allow_pat: Vec<String>,
     deny_pat: Vec<String>,
-    scopes: HashMap<String, Vec<String>>,
     rn: Vec<String>,
     /// Filesystem root this principal's processes run under; `None` when the
     /// policy declares none (no directory control). A process's own directory
@@ -591,7 +564,6 @@ impl Principal {
             deny_cats: Vec::new(),
             allow_pat: vec!["*".to_string()],
             deny_pat: Vec::new(),
-            scopes: HashMap::new(),
             rn: Vec::new(),
             workdir_root: None,
             context: BTreeMap::new(),
@@ -614,7 +586,6 @@ impl Principal {
             deny_cats: Vec::new(),
             allow_pat: Vec::new(),
             deny_pat: Vec::new(),
-            scopes: HashMap::new(),
             rn: Vec::new(),
             workdir_root: None,
             context: BTreeMap::new(),
@@ -651,16 +622,6 @@ impl Principal {
                     ))
                 })?;
         }
-        for (target, patterns) in &policy.snapshot {
-            if target.trim().is_empty() {
-                return Err(ActError::Config(format!(
-                    "acl user '{name}' has a snapshot rule without a target name"
-                )));
-            }
-            // Validate the patterns now; a bad one must not degrade into
-            // "matches nothing" at seal time.
-            compile_patterns(patterns, name, "snapshot")?;
-        }
         validate_context(&policy.context)?;
 
         Ok(Self {
@@ -673,7 +634,6 @@ impl Principal {
             deny_cats,
             allow_pat: policy.allow.clone(),
             deny_pat: policy.deny.clone(),
-            scopes: policy.snapshot.clone(),
             rn: policy.patterns.clone(),
             workdir_root: None,
             context: policy.context.clone(),
@@ -692,7 +652,7 @@ impl Principal {
     }
 
     /// The organization vocabulary the principal carries. The secure-variable
-    /// fetch gate reads `provider` from here, and every scope/rn pattern
+    /// fetch gate reads `provider` from here, and every `rn` pattern
     /// substitutes `$ctx.<key>` from it.
     pub fn context(&self) -> &BTreeMap<String, String> {
         &self.context
@@ -740,21 +700,6 @@ impl Principal {
         )))
     }
 
-    pub fn check_scope(&self, target: &str, scope: &str) -> std::result::Result<(), AclError> {
-        if !self.authenticated {
-            return Err(AclError::Unauthenticated(
-                "a session token is required; login first (acl:login)".to_string(),
-            ));
-        }
-        if self.scope_policy().allows(target, scope) {
-            return Ok(());
-        }
-        Err(AclError::Denied(format!(
-            "scope '{scope}' of snapshot '{target}' is not owned by subject '{}'",
-            self.subject
-        )))
-    }
-
     /// Whether the workflow resource name `rn` is within this principal's
     /// grants (see [`ScopePolicy::allows_rn`]).
     pub fn check_rn(&self, rn: &str) -> std::result::Result<(), AclError> {
@@ -793,12 +738,11 @@ impl Principal {
         })
     }
 
-    /// The scope authority to seal into a process started by this principal.
+    /// The authority to seal into a process started by this principal.
     pub fn scope_policy(&self) -> ScopePolicy {
         ScopePolicy {
             subject: self.subject.clone(),
             all: self.all,
-            scopes: self.scopes.clone(),
             rn: self.rn.clone(),
             // compiled from a caller: its resource patterns decide
             enforce_rn: true,
@@ -817,7 +761,6 @@ impl Principal {
             "allow": self.allow_pat,
             "deny": self.deny_pat,
             "patterns": self.rn,
-            "scopes": self.scopes,
             "workdir_root": self.workdir_root.as_ref().map(|dir| dir.display().to_string()),
             "context": self.context,
         })
@@ -886,7 +829,7 @@ pub trait AccessControl: Send + Sync + fmt::Debug {
     /// question can be asked of. `false` — the anonymous registry knows no
     /// users — keeps the fetch-request gate open: channel filters are then
     /// all that decides who sees a request (an engine without users has no
-    /// subject scopes to leak).
+    /// provider identity to check).
     fn manages_users(&self) -> bool {
         false
     }
@@ -895,8 +838,7 @@ pub trait AccessControl: Send + Sync + fmt::Debug {
     /// a subscription under `subject` may read. `None` — unknown or disabled
     /// user. Answered by two gates: the fetch-request gate
     /// (`Emitter::emit_req` withholds a request from channels whose subject
-    /// may not read the scope it names — a request carries no data, but its
-    /// scope name need not reach subjects that cannot read it) and the
+    /// context does not name the requested provider) and the
     /// message-delivery gate (a workflow message reaches only the
     /// subscriptions whose subject holds the resource its run declares, see
     /// `Emitter::msg_gate` and `doc/design/message-rn-scope.md`). Both read
@@ -1126,27 +1068,12 @@ impl AccessControl for DisabledAcl {
     }
 }
 
-fn compile_patterns(patterns: &[String], user: &str, field: &str) -> Result<Vec<GlobMatcher>> {
-    patterns
-        .iter()
-        .map(|pattern| {
-            Glob::new(pattern)
-                .map(|glob| glob.compile_matcher())
-                .map_err(|err| {
-                    ActError::Config(format!(
-                        "acl user '{user}' has an invalid {field} pattern '{pattern}': {err}"
-                    ))
-                })
-        })
-        .collect()
-}
-
 /// Replace every `$subject` and `$ctx.<key>` in a pattern.
 ///
 /// `None` means the pattern names a context key the policy does not carry:
 /// the pattern must then match **nothing** (fail-closed). Substituting an
 /// empty string instead could let `""` combine with the rest of the pattern
-/// into a scope it was never meant to name. `$subject` is always present.
+/// into a resource it was never meant to name. `$subject` is always present.
 fn substitute(pattern: &str, subject: &str, context: &BTreeMap<String, String>) -> Option<String> {
     if !pattern.contains('$') {
         return Some(pattern.to_string());
@@ -1250,7 +1177,6 @@ mod tests {
             ],
             deny: vec!["@write".to_string(), "msg:ack".to_string()],
             patterns: vec!["orders:*".to_string()],
-            snapshot: HashMap::from([("secrets".to_string(), vec!["$subject".to_string()])]),
             ..Default::default()
         })
         .unwrap();
@@ -1284,10 +1210,6 @@ mod tests {
             principal.check_rn("").is_err(),
             "a model that claims no resource is outside every pattern"
         );
-        // snapshot scopes
-        let policy = principal.scope_policy();
-        assert!(policy.allows("secrets", "operator"));
-        assert!(!policy.allows("secrets", "someone-else"));
     }
 
     #[test]
@@ -1405,14 +1327,6 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("names no catalog group"), "{err}");
-        // an empty snapshot target names nothing either
-        assert!(
-            Principal::from_policy(&UserPolicy {
-                snapshot: HashMap::from([(String::new(), vec!["$subject".to_string()])]),
-                ..policy("x")
-            })
-            .is_err()
-        );
     }
 
     #[test]
@@ -1440,13 +1354,11 @@ mod tests {
     #[test]
     fn scope_policies_deny_by_default() {
         let policy = ScopePolicy::default();
-        assert!(!policy.allows("secrets", "alice"));
         // ...but an internal policy decides no resources: nobody named them
         assert!(policy.allows_rn("orders:eu"));
         assert!(policy.allows_rn(""));
 
         let policy = ScopePolicy::unrestricted();
-        assert!(policy.allows("secrets", "alice"));
         assert!(policy.allows_rn(""));
 
         // a caller's policy decides resources, and refuses what no pattern
@@ -1525,25 +1437,8 @@ mod tests {
     }
 
     #[test]
-    fn an_invalid_snapshot_pattern_is_refused() {
-        let err = Principal::from_policy(&UserPolicy {
-            snapshot: HashMap::from([("secrets".to_string(), vec!["[invalid".to_string()])]),
-            ..policy("x")
-        })
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("invalid snapshot pattern"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn an_unauthenticated_scope_and_rn_check_asks_for_login() {
+    fn an_unauthenticated_rn_check_asks_for_login() {
         let principal = Principal::anonymous();
-        assert!(matches!(
-            principal.check_scope("secrets", "anonymous"),
-            Err(AclError::Unauthenticated(_))
-        ));
         assert!(matches!(
             principal.check_rn("orders:eu"),
             Err(AclError::Unauthenticated(_))
@@ -1621,15 +1516,11 @@ mod tests {
     }
 
     #[test]
-    fn context_patterns_confine_scopes_per_tenant() {
+    fn context_patterns_confine_resources_per_tenant() {
         let owner = |tenant: &str| {
             Principal::from_policy(&UserPolicy {
                 name: format!("op-{tenant}"),
                 enabled: true,
-                snapshot: HashMap::from([(
-                    "profile".to_string(),
-                    vec!["$ctx.tenant/$ctx.unit/*".to_string()],
-                )]),
                 patterns: vec!["orders:$ctx.tenant:*".to_string()],
                 context: BTreeMap::from([
                     ("tenant".to_string(), tenant.to_string()),
@@ -1642,23 +1533,18 @@ mod tests {
         let alice = owner("t1");
         let bob = owner("t2");
 
-        // each tenant reads only its own scope key
-        assert!(alice.check_scope("profile", "t1/u9/uid").is_ok());
-        assert!(
-            alice.check_scope("profile", "t2/u9/uid").is_err(),
-            "another tenant's scope must be denied"
-        );
+        // each tenant reads only its own resource namespace
         assert!(alice.check_rn("orders:t1:flow").is_ok());
         assert!(alice.check_rn("orders:t2:flow").is_err());
-        assert!(bob.check_scope("profile", "t2/u9/uid").is_ok());
-        assert!(bob.check_scope("profile", "t1/u9/uid").is_err());
+        assert!(bob.check_rn("orders:t2:flow").is_ok());
+        assert!(bob.check_rn("orders:t1:flow").is_err());
 
         // the sealed policy carries the vocabulary, so subflows and the
         // seal-time re-check substitute against the starter's context
         let sealed = alice.scope_policy();
         assert_eq!(sealed.context.get("tenant").map(String::as_str), Some("t1"));
-        assert!(sealed.allows("profile", "t1/u9/x"));
-        assert!(!sealed.allows("profile", "t2/u9/x"));
+        assert!(sealed.allows_rn("orders:t1:x"));
+        assert!(!sealed.allows_rn("orders:t2:x"));
 
         // whoami answers the vocabulary back to its own caller
         let who = alice.to_value();
@@ -1671,20 +1557,17 @@ mod tests {
         let policy = Principal::from_policy(&UserPolicy {
             name: "op".to_string(),
             enabled: true,
-            snapshot: HashMap::from([(
-                "profile".to_string(),
-                vec!["$ctx.department/*".to_string()],
-            )]),
+            patterns: vec!["orders:$ctx.department:*".to_string()],
             // the policy carries no `department`
             context: BTreeMap::from([("tenant".to_string(), "t1".to_string())]),
             ..Default::default()
         })
         .unwrap();
         assert!(
-            policy.check_scope("profile", "d3").is_err(),
+            policy.check_rn("orders:dep:flow").is_err(),
             "an absent $ctx key must fail closed, never widen"
         );
-        assert!(!policy.scope_policy().allows("profile", ""));
+        assert!(!policy.scope_policy().allows_rn("orders:"));
     }
 
     #[test]

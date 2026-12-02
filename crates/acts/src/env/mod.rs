@@ -256,9 +256,10 @@ impl Environment {
     ///
     /// The run's sealed owner context names the provider (`context.provider`);
     /// only a registered provider that lists the variable opens the path. A
-    /// value the run's own scope already carries is read directly, otherwise
-    /// one bounded `req` asks the provider and the answer is sealed for this
-    /// evaluation only. Values are never persisted.
+    /// value the snap cache already holds is reused; otherwise one bounded
+    /// `req` asks the provider and the answer is remembered in the same
+    /// cache. Values are never read from the task data and never written to
+    /// it or the durable aggregate.
     pub(crate) async fn resolve(&self, ctx: &Context) -> Result<()> {
         let owner = ctx.proc.owner_scope();
         let Some(provider) = owner
@@ -280,14 +281,13 @@ impl Environment {
         // provider key already selected the registration, and the token is
         // forwarded to it for its own user check.
         let token = owner.context.get("token").cloned().unwrap_or_default();
+        let ttl = registered.timeout();
         let declared = ctx.task().declaration_json();
         let mut scope = None;
         for name in &registered.vars {
-            if !crate::snapshot::referenced(&declared, name) || ctx.task().has_sealed_local(name) {
-                continue;
-            }
-            if let Some(value) = crate::snapshot::direct_value(ctx, &owner, name) {
-                ctx.task().set_sealed(name, value);
+            if !crate::snapshot::referenced(&declared, name)
+                || crate::snapshot::direct_value(ctx, &owner, name).is_some()
+            {
                 continue;
             }
             let user_scope = scope
@@ -303,7 +303,15 @@ impl Environment {
             )
             .await;
             match data {
-                Some(data) => ctx.task().set_sealed(name, data),
+                Some(data) => {
+                    ctx.runtime.fetch_registry().remember_var(
+                        ctx.proc.id(),
+                        provider,
+                        name,
+                        data,
+                        ttl,
+                    );
+                }
                 None => match registered.on_missing {
                     crate::MissingParamAction::Skip => continue,
                     crate::MissingParamAction::Error => {

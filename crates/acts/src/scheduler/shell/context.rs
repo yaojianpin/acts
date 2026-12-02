@@ -126,6 +126,13 @@ impl Context {
         self.task.read().clone()
     }
 
+    /// The resolved secure-variable value of this run, read from the snap
+    /// cache. `None` when the run's owner context names no provider or the
+    /// entry has expired; the next prepare re-resolves it.
+    pub(crate) fn snap_var(&self, name: &str) -> Option<Vars> {
+        crate::snapshot::direct_value(self, &self.proc.owner_scope(), name)
+    }
+
     /// The stable idempotency key of the effect this call is executing, when
     /// the call is a package effect (A1c).
     ///
@@ -273,10 +280,11 @@ impl Context {
         self.task().cancellation_token()
     }
 
-    /// Seed this evaluation's inputs and resolve snapshot-backed sealed data.
+    /// Seed this evaluation's inputs and resolve snapshot-backed variables
+    /// into the snap cache.
     ///
-    /// Both writes land in the headless scope only; nothing here is part of
-    /// the run's durable state.
+    /// Both writes are per-evaluation; nothing here is part of the run's
+    /// durable state.
     pub async fn prepare(&self) -> Result<()> {
         self.init_vars(&self.task());
         self.runtime.env().resolve(self).await?;
@@ -477,16 +485,16 @@ mod tests {
         runtime.add_snap_provider(spec).await.unwrap();
     }
 
-    /// A provider registered under the owner's context provider answers
-    /// `$profile` from the run's own scope when that scope already carries
-    /// it — no request is emitted.
+    /// Task data and the owner context are not secure-variable sources: the
+    /// resolved value lives only in the snap cache, so a run that merely
+    /// carries `profile` still asks the provider.
     #[tokio::test]
-    async fn a_scope_value_is_read_directly() {
+    async fn task_data_and_owner_context_do_not_seed_the_snap_cache() {
         let runtime = new_runtime(&Config::default());
         register_profile(&runtime, MissingParamAction::Error, 100).await;
 
         let owner = provider_owner("t1", &[]);
-        let spec = ScopeSpec {
+        let start_spec = ScopeSpec {
             model: Workflow::new().with_id("wf-direct").with_step(|step| {
                 step.with_id("s1")
                     .with_uses("test.irq", Vars::new().with("p", "${{ $profile.name }}"))
@@ -496,28 +504,28 @@ mod tests {
                 vec![("profile".into(), r#"{"name":"sealed"}"#.into())],
             )
         };
-        let ctx = ctx(&runtime, &spec);
-        ctx.prepare().await.unwrap();
-        let sealed = ctx.task().sealed(&ctx.proc, "profile").unwrap();
-        assert_eq!(sealed.get::<String>("name").as_deref(), Some("sealed"));
-        assert!(ctx.task().has_sealed_local("profile"));
-        assert!(runtime.fetch_registry().pending_keys().is_empty());
+        let start_ctx = ctx(&runtime, &start_spec);
+        let failure = start_ctx.prepare().await.unwrap_err();
+        assert!(
+            format!("{failure}").contains("was not answered"),
+            "{failure}"
+        );
+        assert!(start_ctx.snap_var("profile").is_none());
+
+        let owner = provider_owner("t1", &[("profile", r#"{"name":"ctx"}"#)]);
+        let owner_ctx = ctx(&runtime, &spec(owner, Vec::new()));
+        let failure = owner_ctx.prepare().await.unwrap_err();
+        assert!(
+            format!("{failure}").contains("was not answered"),
+            "{failure}"
+        );
+        assert!(owner_ctx.snap_var("profile").is_none());
     }
 
-    /// The owner context itself may carry the variable as a JSON object; it
-    /// is read directly and the credential fields never become variables.
+    /// `token` is a credential, not a variable, even when a provider lists it.
     #[tokio::test]
-    async fn an_owner_context_value_is_read_directly() {
+    async fn a_credential_is_never_a_snap_variable() {
         let runtime = new_runtime(&Config::default());
-        register_profile(&runtime, MissingParamAction::Error, 100).await;
-        let owner = provider_owner("t1", &[("profile", r#"{"name":"ctx"}"#)]);
-        let direct = ctx(&runtime, &spec(owner, Vec::new()));
-        direct.prepare().await.unwrap();
-        let sealed = direct.task().sealed(&direct.proc, "profile").unwrap();
-        assert_eq!(sealed.get::<String>("name").as_deref(), Some("ctx"));
-        assert!(runtime.fetch_registry().pending_keys().is_empty());
-
-        // `token` is a credential, not a variable, even when registered.
         let provider = crate::SnapProviderSpec::new(
             "t1",
             vec!["token".to_string()],
@@ -542,10 +550,10 @@ mod tests {
         );
     }
 
-    /// A fetch reply seals the value for this evaluation; a timeout folds
-    /// into the provider's `on_missing`.
+    /// A fetch reply lands in the snap cache; a timeout folds into the
+    /// provider's `on_missing`.
     #[tokio::test]
-    async fn a_fetch_reply_seals_and_a_timeout_follows_on_missing() {
+    async fn a_fetch_reply_is_cached_and_a_timeout_follows_on_missing() {
         let runtime = new_runtime(&Config::default());
         register_profile(&runtime, MissingParamAction::Error, 200).await;
 
@@ -567,11 +575,11 @@ mod tests {
 
         let flow_ctx = ctx(&runtime, &spec(owner, Vec::new()));
         flow_ctx.prepare().await.unwrap();
-        let sealed = flow_ctx.task().sealed(&flow_ctx.proc, "profile").unwrap();
-        assert_eq!(sealed.get::<String>("name").as_deref(), Some("fetched"));
+        let value = flow_ctx.snap_var("profile").unwrap();
+        assert_eq!(value.get::<String>("name").as_deref(), Some("fetched"));
         assert!(runtime.fetch_registry().pending_keys().is_empty());
 
-        // no answer: Error refuses, Skip leaves the variable unsealed
+        // no answer: Error refuses, Skip leaves the variable out of the cache
         let runtime = new_runtime(&Config::default());
         register_profile(&runtime, MissingParamAction::Error, 100).await;
         let err_ctx = ctx(&runtime, &spec(provider_owner("t1", &[]), Vec::new()));
@@ -585,7 +593,7 @@ mod tests {
         register_profile(&runtime, MissingParamAction::Skip, 100).await;
         let skip_ctx = ctx(&runtime, &spec(provider_owner("t1", &[]), Vec::new()));
         skip_ctx.prepare().await.unwrap();
-        assert!(!skip_ctx.task().has_sealed_local("profile"));
+        assert!(skip_ctx.snap_var("profile").is_none());
     }
 
     /// An unregistered provider, or a variable the provider does not list,
@@ -597,7 +605,7 @@ mod tests {
 
         let unknown = ctx(&runtime, &spec(provider_owner("t2", &[]), Vec::new()));
         unknown.prepare().await.unwrap();
-        assert!(!unknown.task().has_sealed_local("profile"));
+        assert!(unknown.snap_var("profile").is_none());
 
         // the provider is registered, but it does not answer `other`
         let unlisted = ScopeSpec {
@@ -609,7 +617,7 @@ mod tests {
         };
         let other = ctx(&runtime, &unlisted);
         other.prepare().await.unwrap();
-        assert!(!other.task().has_sealed_local("other"));
+        assert!(other.snap_var("other").is_none());
         assert!(runtime.fetch_registry().pending_keys().is_empty());
     }
 
@@ -631,11 +639,11 @@ mod tests {
 
         let ctx = ctx(&runtime, &spec(provider_owner("t1", &[]), Vec::new()));
         ctx.prepare().await.unwrap();
-        assert!(!ctx.task().has_sealed_local("other"));
+        assert!(ctx.snap_var("other").is_none());
     }
 
     /// `$profile_1` is not a reference to `profile`: a prefix collision must
-    /// not seal the shorter name.
+    /// not resolve the shorter name.
     #[tokio::test]
     async fn a_prefix_collision_is_not_a_reference() {
         let runtime = new_runtime(&Config::default());
@@ -650,27 +658,29 @@ mod tests {
         };
         let prefix_ctx = ctx(&runtime, &prefix_spec);
         prefix_ctx.prepare().await.unwrap();
-        assert!(!prefix_ctx.task().has_sealed_local("profile"));
+        assert!(prefix_ctx.snap_var("profile").is_none());
     }
 
-    /// A variable already sealed on this evaluation is not re-resolved.
+    /// A value already in the snap cache is not re-resolved by a second
+    /// prepare of the same run.
     #[tokio::test]
-    async fn a_seal_wins_for_the_whole_evaluation() {
+    async fn a_cached_value_wins_for_the_whole_evaluation() {
         let runtime = new_runtime(&Config::default());
         register_profile(&runtime, MissingParamAction::Error, 100).await;
-        let ctx = ctx(
-            &runtime,
-            &spec(
-                provider_owner("t1", &[]),
-                vec![("profile".into(), r#"{"name":"first"}"#.into())],
-            ),
+        let ctx = ctx(&runtime, &spec(provider_owner("t1", &[]), Vec::new()));
+        runtime.fetch_registry().remember_var(
+            ctx.proc.id(),
+            "t1",
+            "profile",
+            Vars::new().with("name", "first"),
+            std::time::Duration::from_secs(60),
         );
         ctx.prepare().await.unwrap();
-        let first = ctx.task().sealed(&ctx.proc, "profile").unwrap();
+        let first = ctx.snap_var("profile").unwrap();
         assert_eq!(first.get::<String>("name").as_deref(), Some("first"));
 
         ctx.prepare().await.unwrap();
-        let kept = ctx.task().sealed(&ctx.proc, "profile").unwrap();
+        let kept = ctx.snap_var("profile").unwrap();
         assert_eq!(kept.get::<String>("name").as_deref(), Some("first"));
     }
 }

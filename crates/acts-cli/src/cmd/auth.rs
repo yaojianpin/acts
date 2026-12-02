@@ -86,14 +86,6 @@ pub enum UserCommands {
                     example: --pattern 'orders:*'"
         )]
         patterns: Vec<String>,
-        #[arg(
-            long = "snapshot",
-            value_name = "TARGET=GLOB[,GLOB]",
-            value_parser = util::parse_snapshot,
-            help = "snapshot scopes the user owns, per target; $subject is the user name. \
-                    example: --snapshot 'secrets=$subject'"
-        )]
-        snapshot: Vec<(String, Vec<String>)>,
         #[arg(long, value_name = "PASSWORD", help = "add a password (repeatable)")]
         password: Vec<String>,
         #[arg(
@@ -142,7 +134,6 @@ pub async fn process(parent: &mut Command<'_>, command: &AuthCommands) -> anyhow
                 allow,
                 deny,
                 patterns,
-                snapshot,
                 password,
                 rm_password,
                 disable,
@@ -154,7 +145,6 @@ pub async fn process(parent: &mut Command<'_>, command: &AuthCommands) -> anyhow
                     allow,
                     deny,
                     patterns,
-                    snapshot,
                     password,
                     rm_password,
                     *disable,
@@ -287,7 +277,6 @@ pub async fn set(
     allow: &[String],
     deny: &[String],
     patterns: &[String],
-    snapshot: &[(String, Vec<String>)],
     password: &[String],
     rm_password: &[String],
     disable: bool,
@@ -305,13 +294,6 @@ pub async fn set(
     }
     if !patterns.is_empty() {
         spec.insert("patterns".to_string(), json!(patterns));
-    }
-    if !snapshot.is_empty() {
-        let scopes: serde_json::Map<String, serde_json::Value> = snapshot
-            .iter()
-            .map(|(target, modes)| (target.clone(), json!(modes)))
-            .collect();
-        spec.insert("snapshot".to_string(), json!(scopes));
     }
     if !password.is_empty() {
         spec.insert("add_passwords".to_string(), json!(password));

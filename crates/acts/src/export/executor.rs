@@ -339,17 +339,13 @@ mod tests {
                 "proc:start".to_string(),
                 "proc:get".to_string(),
             ],
-            patterns: vec!["*".to_string()],
-            snapshot: std::collections::HashMap::from([(
-                "secrets".to_string(),
-                vec!["$subject".to_string()],
-            )]),
+            patterns: vec!["orders:*".to_string()],
             ..Default::default()
         });
         let executor = engine.executor(&u1);
         let model = Workflow::new()
             .with_id("m1")
-            .with_rn("m1")
+            .with_rn("orders:eu")
             .with_step(|step| {
                 step.with_id("step1")
                     .with_uses(crate::utils::test::USES_SET, Vars::new().with("k", 1))
@@ -389,8 +385,8 @@ mod tests {
             .unwrap()
             .expect("the run is live");
         assert_eq!(proc.owner_scope().subject, "u1");
-        assert!(proc.owner_scope().allows("secrets", "u1"));
-        assert!(!proc.owner_scope().allows("secrets", "u2"));
+        assert!(proc.owner_scope().allows_rn("orders:eu"));
+        assert!(!proc.owner_scope().allows_rn("billing:eu"));
         assert!(done.recv().await);
     }
 
