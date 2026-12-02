@@ -1018,7 +1018,7 @@ async fn the_event_commands_read_and_fire_a_manual_trigger() {
             .await?;
         cli.run("proc ls").await?;
         cli.run("task ls").await?;
-        cli.run("snapshot ls nothing").await?;
+        cli.run("snap ls").await?;
 
         let err = evt::start(&mut cli, "missing", &None).await.unwrap_err();
         let text = format!("{err:#}");

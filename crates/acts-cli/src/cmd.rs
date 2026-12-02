@@ -52,8 +52,8 @@ pub enum Commands {
     Act(ActArgs),
     #[command(about = "execute event commands")]
     Event(EventArgs),
-    #[command(about = "execute snapshot commands")]
-    Snapshot(SnapshotArgs),
+    #[command(about = "execute snap commands")]
+    Snap(SnapshotArgs),
     #[command(
         about = "show the server's status: memory, cpu, storage, processes, health and config"
     )]
@@ -213,7 +213,7 @@ impl<'a> CommandRunner<'a> {
             Commands::Event(args) => {
                 evt::process(self, &args.command).await?;
             }
-            Commands::Snapshot(args) => {
+            Commands::Snap(args) => {
                 snap::process(self, &args.command).await?;
             }
             Commands::Status(_) => {
@@ -243,8 +243,8 @@ mod tests {
         let cli = parse("model get approve").unwrap();
         assert!(matches!(cli.command, Commands::Model(_)));
 
-        let cli = parse("snapshot add tenant-a --vars profile --secret s3cret").unwrap();
-        assert!(matches!(cli.command, Commands::Snapshot(_)));
+        let cli = parse("snap add tenant-a --vars profile --secret s3cret").unwrap();
+        assert!(matches!(cli.command, Commands::Snap(_)));
 
         let Commands::Proc(args) = parse("proc start approve --pid p1").unwrap().command else {
             panic!("a proc line must parse into a proc command");

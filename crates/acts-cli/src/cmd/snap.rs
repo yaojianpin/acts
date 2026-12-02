@@ -14,14 +14,14 @@ pub struct SnapshotArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum SnapshotCommands {
-    #[command(about = "register or update one secure-variable provider")]
+    #[command(about = "register or update one secret-variable provider")]
     Add {
         #[arg(help = "provider identity, e.g. a tenant id or a unit id")]
         provider: String,
         #[arg(
             long,
             value_delimiter = ',',
-            help = "variable names the provider answers (comma separated), e.g. profile,securets"
+            help = "variable names the provider answers (comma separated), e.g. profile,secrets"
         )]
         vars: Vec<String>,
         #[arg(long, help = "fetch wait bound in milliseconds (100..=30000)")]
@@ -34,14 +34,14 @@ pub enum SnapshotCommands {
         )]
         secret: String,
     },
-    #[command(about = "remove one secure-variable provider")]
+    #[command(about = "remove one secret-variable provider")]
     Rm {
         #[arg(help = "provider identity, e.g. a tenant id or a unit id")]
         provider: String,
         #[arg(long, help = "the secret the registration was created with")]
         secret: String,
     },
-    #[command(about = "list secure-variable providers")]
+    #[command(about = "list secret-variable providers")]
     Ls {
         #[arg(long, help = "answer only this provider")]
         provider: Option<String>,
