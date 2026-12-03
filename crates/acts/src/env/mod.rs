@@ -189,11 +189,12 @@ impl Environment {
         Ok(())
     }
 
-    /// The provider the running context prefers, if its sealed owner context
-    /// names one (`context.provider`). Read through the ambient scope like
-    /// every other context-dependent resolution.
+    /// The provider the running context prefers: the acting execution's own
+    /// sealed authority (`context.provider` of an `act:push`'s caller) when
+    /// it carries one, else the run owner's. Read through the ambient scope
+    /// like every other context-dependent resolution.
     fn preferred_provider() -> Option<String> {
-        Context::try_with_current(|ctx| ctx.proc.owner_scope().context.get("provider").cloned())
+        Context::try_with_current(|ctx| ctx.proc.acting_scope().context.get("provider").cloned())
             .ok()
             .flatten()
     }
@@ -254,14 +255,16 @@ impl Environment {
 
     /// Resolve the secure (`snap`) variables this evaluation references.
     ///
-    /// The run's sealed owner context names the provider (`context.provider`);
-    /// only a registered provider that lists the variable opens the path. A
-    /// value the snap cache already holds is reused; otherwise one bounded
-    /// `req` asks the provider and the answer is remembered in the same
-    /// cache. Values are never read from the task data and never written to
-    /// it or the durable aggregate.
+    /// The acting execution's sealed authority names the provider
+    /// (`context.provider`) — the caller whose external action created the
+    /// execution (`act:push`) when it sealed one, else the run owner's; only
+    /// a registered provider that lists the variable opens the path. A value
+    /// the snap cache already holds is reused; otherwise one bounded `req`
+    /// asks the provider and the answer is remembered in the same cache.
+    /// Values are never read from the task data and never written to it or
+    /// the durable aggregate.
     pub(crate) async fn resolve(&self, ctx: &Context) -> Result<()> {
-        let owner = ctx.proc.owner_scope();
+        let owner = ctx.proc.acting_scope();
         let Some(provider) = owner
             .context
             .get("provider")
@@ -308,6 +311,7 @@ impl Environment {
                         ctx.proc.id(),
                         provider,
                         name,
+                        &crate::snapshot::scope_identity(&owner),
                         data,
                         ttl,
                     );

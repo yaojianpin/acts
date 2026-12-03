@@ -127,7 +127,7 @@ impl ApplyAction {
     /// which keeps the operation's own commit as its bare remainder.
     // Like `task_operation_plan`, the planner mirrors the aggregate's own facts
     // (operation, execution, claim) as separate parameters; bundling them
-    // into a struct would only rename the same eight fields.
+    // into a struct would only rename the same nine fields.
     #[allow(clippy::too_many_arguments)]
     async fn completion_plan(
         host: &Workers,
@@ -141,6 +141,7 @@ impl ApplyAction {
         effect: Option<&caps::effect::EffectOutcome>,
         subject: Option<&str>,
         actor: Option<&str>,
+        owner: Option<&crate::ScopePolicy>,
     ) -> Result<TransitionPlan> {
         match action {
             None => {
@@ -278,7 +279,9 @@ impl ApplyAction {
                     kind,
                     crate::scheduler::core::commit::command::ActionKind::Push
                 ) {
-                    return Self::push_plan(host, snapshot, id, task_id, task, claim, &inputs);
+                    return Self::push_plan(
+                        host, snapshot, id, task_id, task, claim, &inputs, owner,
+                    );
                 }
                 // A client `Remind` decides nothing either: it records the
                 // urge (and announces an `acts.core.msg` on a transferred
@@ -931,6 +934,10 @@ impl ApplyAction {
     /// its own act) and parks for the child when its own act is answered —
     /// the legacy `auto_complete` counted every child task — so the join
     /// finishes it once the pushed act settles.
+    // The planner mirrors the aggregate's own facts (operation, execution,
+    // claim) as separate parameters; bundling them would only rename the same
+    // eight fields.
+    #[allow(clippy::too_many_arguments)]
     fn push_plan(
         host: &Workers,
         snapshot: &crate::scheduler::core::commit::aggregate::ProcessSnapshot,
@@ -939,6 +946,7 @@ impl ApplyAction {
         task: &crate::scheduler::core::commit::aggregate::TaskSnapshot,
         claim: &OperationCommit,
         inputs: &[(String, String)],
+        owner: Option<&crate::ScopePolicy>,
     ) -> Result<TransitionPlan> {
         // An added-approvers push: the client names approvers (`owners`,
         // `mode`) against a single-owner act — the kernel drives a sequential
@@ -964,7 +972,7 @@ impl ApplyAction {
         let msg = run_as == Some(crate::ActRunAs::Msg);
 
         let (writes, create, operation) =
-            Self::dynamic_child_facts(snapshot, task_id, &node, act, auto, msg)?;
+            Self::dynamic_child_facts(snapshot, task_id, &node, act, auto, msg, owner)?;
         let mut plan = host.task_operation_plan(
             snapshot,
             id,
@@ -987,7 +995,11 @@ impl ApplyAction {
     /// built for declared nodes (`auto_decision`/`msg_decision` refuse a
     /// missing one), the `Ready` execution and its start operation. A plain
     /// push and an approver-chain leaf share this; the remind's `acts.core.msg`
-    /// announcement does too.
+    /// announcement does too. `owner` — the caller whose external action
+    /// created the child — is pinned on the child's scope when the decision
+    /// carries one, so the child fetches secure variables as its requester;
+    /// a chain leaf (decided by other users) and every engine-internal
+    /// creation leave it `None` and keep the run's authority.
     fn dynamic_child_facts(
         snapshot: &crate::scheduler::core::commit::aggregate::ProcessSnapshot,
         parent: &crate::scheduler::core::model::task_graph::TaskId,
@@ -995,6 +1007,7 @@ impl ApplyAction {
         act: crate::scheduler::shell::action::PushedAct,
         auto: bool,
         msg: bool,
+        owner: Option<&crate::ScopePolicy>,
     ) -> Result<(
         Vec<VariableWrite>,
         crate::scheduler::core::model::transition_plan::TaskCreate,
@@ -1003,12 +1016,19 @@ impl ApplyAction {
         let child = TaskId::new(node, 0).map_err(runtime)?;
         let root = crate::scheduler::core::decision::root_task(snapshot)
             .ok_or_else(|| ActError::Runtime("the run has no root".to_string()))?;
-        let mut writes = Vec::with_capacity(4);
+        let mut writes = Vec::with_capacity(5);
         writes.push(VariableWrite {
             scope: child.clone(),
             name: crate::scheduler::shell::action::PUSH_ACT_VAR.to_string(),
             value: act.fact(),
         });
+        if let Some(policy) = owner {
+            writes.push(VariableWrite {
+                scope: child.clone(),
+                name: crate::utils::consts::TASK_OWNER.to_string(),
+                value: serde_json::to_string(policy).map_err(runtime)?,
+            });
+        }
         writes.push(VariableWrite {
             scope: child.clone(),
             name: "auto".to_string(),
@@ -1266,7 +1286,7 @@ impl ApplyAction {
                 assign: None,
             };
             let (writes, create, operation) =
-                Self::dynamic_child_facts(snapshot, task_id, &child_node, act, true, true)?;
+                Self::dynamic_child_facts(snapshot, task_id, &child_node, act, true, true, None)?;
             plan.variable_writes.extend(writes);
             plan.task_creates.push(create);
             plan.operations.push(operation);
@@ -2195,13 +2215,15 @@ pub(in crate::scheduler::shell) enum Effect {
     /// A durable client decision to replay. `subject` is the authenticated
     /// ACL subject the fact persisted (the audit trail); `actor` is the
     /// business actor it recorded (`$actor`, `$previous_approver` and the
-    /// payload attribution). Both are absent for engine-originated decisions
-    /// and for facts an older kernel wrote.
+    /// payload attribution); `owner` is the caller's sealed authority, which
+    /// a push pins on the execution it creates. All three are absent for
+    /// engine-originated decisions and for facts an older kernel wrote.
     Decision {
         action: crate::scheduler::core::commit::command::ActionKind,
         inputs: Vec<(String, String)>,
         subject: Option<String>,
         actor: Option<String>,
+        owner: Option<crate::ScopePolicy>,
     },
     /// The auto-completion operation: the act's own package ran, or its node carries
     /// no package at all.
@@ -2243,7 +2265,7 @@ impl ActOperation for ApplyAction {
             .cloned();
         let effect = match fact {
             Some(fact) => {
-                let (action, inputs, subject, actor) = decode_action_fact(&fact)?;
+                let (action, inputs, subject, actor, owner) = decode_action_fact(&fact)?;
                 // The step is already deciding a caught error (the sign its
                 // failure operation pinned): no later operation may complete, fail or fan
                 // it out — the catch join decides it. The client path refuses
@@ -2289,6 +2311,7 @@ impl ActOperation for ApplyAction {
                         inputs,
                         subject,
                         actor,
+                        owner,
                     }
                 }
             }
@@ -2388,10 +2411,11 @@ impl ActOperation for ApplyAction {
                                                 ),
                                                 // A package's deferred decision is
                                                 // engine-originated: no client
-                                                // subject or actor is attributed
-                                                // to it.
+                                                // subject, actor or sealed authority
+                                                // is attributed to it.
                                                 subject: None,
                                                 actor: None,
+                                                owner: None,
                                             }
                                         }
                                         Ok(kind) => Effect::Failed(crate::ActError::Action(
@@ -2470,6 +2494,7 @@ impl ActOperation for ApplyAction {
                 inputs,
                 subject,
                 actor,
+                owner,
             } => {
                 Self::completion_plan(
                     host,
@@ -2483,6 +2508,7 @@ impl ActOperation for ApplyAction {
                     None,
                     subject.as_deref(),
                     actor.as_deref(),
+                    owner.as_ref(),
                 )
                 .await
             }
@@ -2499,6 +2525,7 @@ impl ActOperation for ApplyAction {
                     None,
                     Vec::new(),
                     effect.as_ref(),
+                    None,
                     None,
                     None,
                 )
@@ -2552,7 +2579,9 @@ pub(super) fn approver_leaf_facts(
             ..Default::default()
         }),
     };
-    ApplyAction::dynamic_child_facts(snapshot, parent, &node, act, false, false)
+    // A chain leaf is decided by the user the chain names, not by the pusher:
+    // it carries no sealed authority of its own and fetches as the run's.
+    ApplyAction::dynamic_child_facts(snapshot, parent, &node, act, false, false, None)
 }
 
 #[cfg(test)]
@@ -2647,6 +2676,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -2683,6 +2713,7 @@ mod tests {
             &claim,
             Some(ActionKind::Back),
             vec![(crate::utils::consts::ACT_TO.to_string(), "s1".into())],
+            None,
             None,
             None,
             None,
@@ -2728,6 +2759,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2762,6 +2794,7 @@ mod tests {
             &claim,
             None,
             Vec::new(),
+            None,
             None,
             None,
             None,
@@ -2814,6 +2847,7 @@ mod tests {
             Some(&outcome),
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2862,6 +2896,7 @@ mod tests {
             None,
             Vec::new(),
             Some(&EffectOutcome::empty()),
+            None,
             None,
             None,
         )
@@ -2919,6 +2954,7 @@ mod tests {
             Some(&outcome),
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2952,6 +2988,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2982,6 +3019,7 @@ mod tests {
                 message: "boom".into(),
             }),
             Vec::new(),
+            None,
             None,
             None,
             None,
@@ -3513,6 +3551,7 @@ mod tests {
                 ],
                 None,
                 None,
+                None,
             ),
         );
         let id = id("a", 0);
@@ -3581,6 +3620,7 @@ mod tests {
                     ("reason".to_string(), "holiday".to_string()),
                 ],
                 Some("alice"),
+                None,
                 None,
             ),
         );
@@ -3669,7 +3709,7 @@ mod tests {
         );
         snapshot.variables.insert(
             (task_id.clone(), action_fact_var(0)),
-            action_fact(&ActionKind::Complete, &[], Some("bob"), None),
+            action_fact(&ActionKind::Complete, &[], Some("bob"), None, None),
         );
         let id = id("a", 0);
         let claim = commit(&id);
@@ -3721,7 +3761,7 @@ mod tests {
         snapstate(&mut snapshot, &task_id, TaskState::Completed);
         snapshot.variables.insert(
             (task_id.clone(), action_fact_var(0)),
-            action_fact(&ActionKind::Complete, &[], None, None),
+            action_fact(&ActionKind::Complete, &[], None, None, None),
         );
         let id = id("a", 0);
         let claim = commit(&id);
@@ -3808,7 +3848,7 @@ mod tests {
         );
         snapshot.variables.insert(
             (task_id.clone(), action_fact_var(0)),
-            action_fact(&ActionKind::Complete, &[], None, None),
+            action_fact(&ActionKind::Complete, &[], None, None, None),
         );
         let id = id("s1", 0);
         let claim = commit(&id);
@@ -3888,6 +3928,7 @@ mod tests {
             &claim,
             None,
             Vec::new(),
+            None,
             None,
             None,
             None,

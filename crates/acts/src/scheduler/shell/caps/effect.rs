@@ -470,6 +470,7 @@ mod coverage_tests {
                 snapshot: None,
                 env: Vec::new(),
                 owner: crate::ScopePolicy::deny_all(),
+                task_owner: None,
             },
             package: package.into(),
             binding: None,

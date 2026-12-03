@@ -546,6 +546,86 @@ async fn sch_act_push_adds_an_act_the_step_waits_for() {
     fixture.close().await;
 }
 
+/// A pushed act seals its requester's authority: the external action that
+/// creates the execution may belong to a user other than the run owner, and
+/// the pushed execution carries that caller's `ScopePolicy` (`#task_owner`)
+/// so its secure-variable fetch asks the provider as its requester — falling
+/// back to the run's authority only when no caller sealed one.
+#[serial]
+#[tokio::test(flavor = "multi_thread")]
+async fn sch_act_push_seals_the_requesters_scope_policy() {
+    let workflow = irq_workflow("flow-act-push-owner", "s1", "act1");
+    let mut fixture = FlowFixture::deploy(&workflow).await;
+    fixture.start(Vars::new()).await;
+    let created = fixture.wait_created("s1").await;
+
+    // The pusher is not the run's owner and carries a business context of
+    // its own (provider, token, tenant).
+    let pusher = Principal::from_policy(&UserPolicy {
+        name: "pusher".to_string(),
+        enabled: true,
+        allow: vec!["act:push".to_string()],
+        context: std::collections::BTreeMap::from([
+            ("provider".to_string(), "tenant-b".to_string()),
+            ("token".to_string(), "tok-b".to_string()),
+            ("tenant".to_string(), "t9".to_string()),
+        ]),
+        ..Default::default()
+    })
+    .unwrap();
+    fixture
+        .engine()
+        .executor(&pusher)
+        .act()
+        .push(
+            &created.pid,
+            &created.tid,
+            Vars::new()
+                .with("uses", crate::utils::test::USES_IRQ)
+                .with("params", Vars::new().with("key", "act2")),
+        )
+        .await
+        .unwrap();
+
+    let snapshot = fixture.snapshot().await;
+    let pushed = snapshot
+        .tasks
+        .keys()
+        .find(|id| id.node.as_str() == "s1#push1")
+        .expect("the pushed execution")
+        .clone();
+    let raw = snapshot
+        .variables
+        .get(&(pushed, crate::utils::consts::TASK_OWNER.to_string()))
+        .expect("the pushed execution seals its requester's authority");
+    let policy: crate::ScopePolicy = serde_json::from_str(raw).unwrap();
+    assert_eq!(policy.subject, "pusher");
+    assert_eq!(
+        policy.context.get("provider").map(String::as_str),
+        Some("tenant-b")
+    );
+    assert_eq!(
+        policy.context.get("token").map(String::as_str),
+        Some("tok-b")
+    );
+
+    // The run's own authority is untouched: the root carries no task policy
+    // and the run owner's is what it started with.
+    let root = snapshot
+        .tasks
+        .keys()
+        .find(|id| id.node.as_str() == crate::utils::consts::TASK_ROOT_TID)
+        .expect("the run root")
+        .clone();
+    assert!(
+        !snapshot
+            .variables
+            .contains_key(&(root, crate::utils::consts::TASK_OWNER.to_string())),
+        "the run root carries no task authority"
+    );
+    fixture.close().await;
+}
+
 /// `Remove` drops an act: the removed act is decided `Removed` and the
 /// flow continues — a step whose added approver is removed completes once its
 /// own act was answered.

@@ -607,6 +607,7 @@ impl Runtime {
                 actor: actor.as_deref(),
                 rev: action.rev,
                 can_assign: action.can_assign,
+                scope_policy: action.scope_policy.as_ref(),
             },
         )
         .await

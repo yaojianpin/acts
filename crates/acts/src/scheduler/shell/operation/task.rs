@@ -651,7 +651,7 @@ impl ActOperation for ExecuteTask {
                         plan.variable_writes.push(VariableWrite {
                             scope: task_id.clone(),
                             name,
-                            value: action_fact(kind, inputs, None, None),
+                            value: action_fact(kind, inputs, None, None, None),
                         });
                     }
                     if !action_exists {

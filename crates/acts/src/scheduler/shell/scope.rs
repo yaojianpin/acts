@@ -77,6 +77,12 @@ pub struct ScopeSpec {
     /// snap fetch path takes its provider and business context from here (a
     /// run nobody sealed carries `deny_all`, so it reads nothing).
     pub(crate) owner: ScopePolicy,
+    /// The acting execution's own sealed authority
+    /// (`consts::TASK_OWNER`): the caller whose external action created the
+    /// execution (`act:push`) — which may be someone other than the run's
+    /// owner. The snap fetch prefers it over `owner`; `None` falls back to
+    /// the run's.
+    pub(crate) task_owner: Option<ScopePolicy>,
 }
 
 impl ScopeSpec {
@@ -248,6 +254,17 @@ impl Scope {
             .unwrap_or_default()
     }
 
+    /// The authority the acting execution fetches secure variables under: its
+    /// own sealed policy (`consts::TASK_OWNER`, the caller whose external
+    /// action created it) when it carries one, else the run's
+    /// ([`Self::owner_scope`]). A workflow requested from outside — an
+    /// `act:push` by another user — must ask its provider as that requester,
+    /// not as the run owner; a run-internal execution keeps the run's.
+    pub(crate) fn acting_scope(&self) -> ScopePolicy {
+        self.with_env(|env| env.get::<ScopePolicy>(consts::TASK_OWNER))
+            .unwrap_or_else(|| self.owner_scope())
+    }
+
     /// The server-attributed subjects of the decisions that led to `task_id`,
     /// newest decision first.
     ///
@@ -357,7 +374,7 @@ fn collect_decision_subjects(
         .collect();
     facts.sort_unstable_by_key(|(sequence, _)| std::cmp::Reverse(*sequence));
     for (_, raw) in facts {
-        if let Ok((_, _, subject, actor)) = super::action::decode_action_fact(raw)
+        if let Ok((_, _, subject, actor, _)) = super::action::decode_action_fact(raw)
             && let Some(actor) = actor.or(subject)
         {
             subjects.push(actor);
@@ -671,6 +688,12 @@ pub(crate) fn headless_scope(
     // `set_owner_scope`/`set_workdir`/`with_env_mut` made).
     let mut env = Vars::new();
     env.set(consts::PROC_OWNER, spec.owner.clone());
+    // The acting execution's own authority, when the external action that
+    // created it sealed one: the snap fetch reads the acting policy instead
+    // of the run's (see `Scope::acting_scope`).
+    if let Some(owner) = &spec.task_owner {
+        env.set(consts::TASK_OWNER, owner.clone());
+    }
     if let Some(root) = runtime.config().workdir() {
         let dir = crate::scheduler::prepare_workdir(&root, &spec.process_id)?;
         env.set(consts::PROC_WORKDIR, &dir);
@@ -839,6 +862,7 @@ mod tests {
             snapshot: None,
             env: vec![("declared".into(), serde_json::json!("from-env"))],
             owner: crate::ScopePolicy::deny_all(),
+            task_owner: None,
         }
     }
 

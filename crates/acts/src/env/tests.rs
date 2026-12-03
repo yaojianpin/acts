@@ -770,6 +770,7 @@ where
         snapshot: Some(std::sync::Arc::new(snapshot)),
         env: Vec::new(),
         owner: crate::ScopePolicy::deny_all(),
+        task_owner: None,
     };
     let (_scope, _task, ctx) = crate::scheduler::headless_scope(&runtime, &spec).unwrap();
     ctx.prepare().await.unwrap();

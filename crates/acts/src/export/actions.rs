@@ -987,10 +987,11 @@ mod tests {
     #[tokio::test]
     async fn snap_reply_wakes_the_request_and_rejects_another_provider() {
         let engine = open_engine().await;
-        let req_id = engine
-            .runtime()
-            .fetch_registry()
-            .preannounce("tenant-a", "profile", "{}");
+        let req_id =
+            engine
+                .runtime()
+                .fetch_registry()
+                .preannounce("tenant-a", "profile", "{}", "requester");
 
         let mut provider = user("provider-a", &["snap:reply"]);
         provider.context = [("provider".to_string(), "tenant-a".to_string())]

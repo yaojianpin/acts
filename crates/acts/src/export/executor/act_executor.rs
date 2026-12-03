@@ -178,10 +178,15 @@ impl ActExecutor {
         }
         let subject = (self.principal.is_authenticated() && !self.principal.is_unrestricted())
             .then(|| self.principal.subject().to_string());
+        // The caller's own sealed authority rides the action the same way the
+        // subject does: the task-creating decisions pin it on the executions
+        // they create, so a pushed act reads secure variables through its
+        // requester's provider and business context, never the run owner's.
         let action = Action::new(pid, tid, action, options)
             .with_subject(subject)
             .with_rev(rev)
-            .with_can_assign(can_assign);
+            .with_can_assign(can_assign)
+            .with_scope_policy(self.principal.scope_policy());
         self.runtime.do_action(&action).await
     }
 }

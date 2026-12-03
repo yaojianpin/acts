@@ -27,6 +27,14 @@ pub struct Action {
     /// transfer by the task's owner *or* this capability.
     #[serde(skip)]
     pub can_assign: bool,
+    /// The authenticated caller's sealed authority
+    /// ([`crate::ScopePolicy`]): the task-creating actions (`act:push`) pin
+    /// it on the executions they create, so a pushed act fetches secure
+    /// variables through its requester's provider and business context —
+    /// which may differ from the run owner's. Computed by the executor like
+    /// [`Self::subject`]; never read from the wire.
+    #[serde(skip)]
+    pub scope_policy: Option<crate::ScopePolicy>,
 }
 
 impl Action {
@@ -40,6 +48,7 @@ impl Action {
             subject: None,
             rev: None,
             can_assign: false,
+            scope_policy: None,
         }
     }
 
@@ -60,6 +69,13 @@ impl Action {
     /// Carry the server-computed `assign` capability (see [`Self::can_assign`]).
     pub fn with_can_assign(mut self, can_assign: bool) -> Self {
         self.can_assign = can_assign;
+        self
+    }
+
+    /// Carry the authenticated caller's sealed authority (see
+    /// [`Self::scope_policy`]).
+    pub fn with_scope_policy(mut self, policy: crate::ScopePolicy) -> Self {
+        self.scope_policy = Some(policy);
         self
     }
 }

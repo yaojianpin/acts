@@ -213,6 +213,7 @@ pub(crate) fn context(
         snapshot: None,
         env,
         owner: read.owner_scope(),
+        task_owner: None,
     };
     let (_scope, _task, ctx) = crate::scheduler::headless_scope(runtime, &spec)?;
     Ok(ctx)

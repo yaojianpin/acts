@@ -306,6 +306,23 @@ pub(crate) async fn remove_provider(runtime: &Runtime, provider: &str, secret: &
     Ok(())
 }
 
+/// The business identity a secure-variable fetch is answered for: the
+/// subject plus the whole sealed context — provider and token included. The
+/// snap cache and the fetch dedup key on it, so one requester's answer is
+/// never served to another's: two executions of one run may carry different
+/// caller authorities (an `act:push` by another user, see
+/// `consts::TASK_OWNER`), and each asks the provider as itself.
+pub(crate) fn scope_identity(owner: &ScopePolicy) -> String {
+    let mut identity = owner.subject.clone();
+    for (key, value) in &owner.context {
+        identity.push('\u{1}');
+        identity.push_str(key);
+        identity.push('\u{1}');
+        identity.push_str(value);
+    }
+    identity
+}
+
 /// The user scope a provider receives: the subject plus the organization
 /// vocabulary of the run's owner context, with the credential fields
 /// (`provider`, `token`) kept out of it — they travel as their own params.
@@ -335,7 +352,7 @@ pub(crate) fn direct_value(ctx: &Context, owner: &ScopePolicy, name: &str) -> Op
     }
     ctx.runtime
         .fetch_registry()
-        .var(ctx.proc.id(), provider, name)
+        .var(ctx.proc.id(), provider, name, &scope_identity(owner))
 }
 
 /// Whether `declared` names `$name`. The reference must end at an identifier
@@ -379,8 +396,8 @@ pub(crate) struct SnapFetchRegistry {
     vars: ShareLock<HashMap<VarKey, (Vars, std::time::Instant)>>,
 }
 
-type FetchKey = (String, String, String);
-type VarKey = (String, String, String);
+type FetchKey = (String, String, String, String);
+type VarKey = (String, String, String, String);
 
 #[derive(Debug)]
 struct FetchWaiter {
@@ -548,10 +565,22 @@ impl SnapFetchRegistry {
         completed.insert(key.clone(), (data, now + ttl));
     }
 
-    /// The value resolved for `(pid, provider, name)`, if it has not expired.
-    /// An expired entry is dropped on read.
-    pub(crate) fn var(&self, pid: &str, provider: &str, name: &str) -> Option<Vars> {
-        let key = (pid.to_string(), provider.to_string(), name.to_string());
+    /// The value resolved for `(pid, provider, name)` under `identity` — the
+    /// business scope the fetch asked for — if it has not expired. An expired
+    /// entry is dropped on read.
+    pub(crate) fn var(
+        &self,
+        pid: &str,
+        provider: &str,
+        name: &str,
+        identity: &str,
+    ) -> Option<Vars> {
+        let key = (
+            pid.to_string(),
+            provider.to_string(),
+            name.to_string(),
+            identity.to_string(),
+        );
         let now = std::time::Instant::now();
         let mut vars = self.vars.write();
         match vars.get(&key) {
@@ -564,18 +593,25 @@ impl SnapFetchRegistry {
         }
     }
 
-    /// Remember one resolved value for a run. This is the snap cache the
-    /// expression seam and the next prepare read; it is never persisted.
+    /// Remember one resolved value for a run, under the business scope the
+    /// fetch asked for. This is the snap cache the expression seam and the
+    /// next prepare read; it is never persisted.
     pub(crate) fn remember_var(
         &self,
         pid: &str,
         provider: &str,
         name: &str,
+        identity: &str,
         data: Vars,
         ttl: Duration,
     ) {
         const MAX_VARS: usize = 1024;
-        let key = (pid.to_string(), provider.to_string(), name.to_string());
+        let key = (
+            pid.to_string(),
+            provider.to_string(),
+            name.to_string(),
+            identity.to_string(),
+        );
         let now = std::time::Instant::now();
         let mut vars = self.vars.write();
         vars.retain(|_, (_, expires)| now < *expires);
@@ -598,7 +634,13 @@ impl SnapFetchRegistry {
     }
 
     #[cfg(test)]
-    pub(crate) fn preannounce(&self, provider: &str, name: &str, scope: &str) -> String {
+    pub(crate) fn preannounce(
+        &self,
+        provider: &str,
+        name: &str,
+        scope: &str,
+        identity: &str,
+    ) -> String {
         let req_id = crate::utils::shortid();
         let (tx, _rx) = tokio::sync::watch::channel(None);
         let waiter = Arc::new(FetchWaiter {
@@ -608,7 +650,12 @@ impl SnapFetchRegistry {
             waiters: AtomicUsize::new(0),
         });
         self.pending.write().insert(
-            (provider.to_string(), name.to_string(), scope.to_string()),
+            (
+                provider.to_string(),
+                name.to_string(),
+                scope.to_string(),
+                identity.to_string(),
+            ),
             waiter,
         );
         req_id
@@ -633,11 +680,15 @@ pub(crate) async fn snap_fetch(
         .with("name", name)
         .with("scope", scope.clone())
         .with("provider", &provider.provider)
-        .with("token", token);
+        .with("token", &token);
     let key = (
         provider.provider.clone(),
         name.to_string(),
         serde_json::to_string(&scope).unwrap_or_default(),
+        // One requester's dedup slot is never another's: the token is the
+        // credential the provider validates, so two executions of one run
+        // asking under different caller authorities wait on different slots.
+        token.clone(),
     );
     let emit = move |req_id: &str| {
         let mut msg = Message {
@@ -759,8 +810,13 @@ mod tests {
     #[tokio::test]
     async fn one_reply_wakes_every_waiter_of_the_slot() {
         let registry = Arc::new(SnapFetchRegistry::new());
-        let key = ("t1".to_string(), "profile".to_string(), "{}".to_string());
-        let req_id = registry.preannounce("t1", "profile", "{}");
+        let key = (
+            "t1".to_string(),
+            "profile".to_string(),
+            "{}".to_string(),
+            "alice".to_string(),
+        );
+        let req_id = registry.preannounce("t1", "profile", "{}", "alice");
         let resolver = {
             let registry = registry.clone();
             tokio::spawn(async move {
@@ -780,36 +836,48 @@ mod tests {
     #[test]
     fn a_reply_from_another_provider_is_refused() {
         let registry = SnapFetchRegistry::new();
-        let req_id = registry.preannounce("t1", "profile", "{}");
+        let req_id = registry.preannounce("t1", "profile", "{}", "alice");
         assert!(!registry.resolve(&req_id, Some("t2"), Vars::new()));
         assert!(registry.resolve(&req_id, Some("t1"), Vars::new().with("uid", "u1")));
         assert!(!registry.resolve("unknown", None, Vars::new()));
     }
 
-    /// The resolved-value cache is scoped to one run and one provider, expires
-    /// with its TTL, and is dropped when its provider changes.
+    /// The resolved-value cache is scoped to one run, one provider and one
+    /// business identity, expires with its TTL, and is dropped when its
+    /// provider changes.
     #[test]
     fn the_var_cache_is_scoped_and_expires() {
         let registry = SnapFetchRegistry::new();
         let value = Vars::new().with("uid", "u1");
-        registry.remember_var("p1", "t1", "profile", value, Duration::from_secs(60));
+        registry.remember_var(
+            "p1",
+            "t1",
+            "profile",
+            "alice",
+            value,
+            Duration::from_secs(60),
+        );
 
-        let cached = registry.var("p1", "t1", "profile").unwrap();
+        let cached = registry.var("p1", "t1", "profile", "alice").unwrap();
         assert_eq!(cached.get::<String>("uid").as_deref(), Some("u1"));
-        assert!(registry.var("p2", "t1", "profile").is_none());
-        assert!(registry.var("p1", "t2", "profile").is_none());
+        assert!(registry.var("p2", "t1", "profile", "alice").is_none());
+        assert!(registry.var("p1", "t2", "profile", "alice").is_none());
+        // A different business identity (another execution's caller
+        // authority) reads nothing of this one's answer.
+        assert!(registry.var("p1", "t1", "profile", "bob").is_none());
 
         registry.forget_provider("t1");
-        assert!(registry.var("p1", "t1", "profile").is_none());
+        assert!(registry.var("p1", "t1", "profile", "alice").is_none());
 
         registry.remember_var(
             "p1",
             "t1",
             "profile",
+            "alice",
             Vars::new().with("uid", "u2"),
             Duration::ZERO,
         );
-        assert!(registry.var("p1", "t1", "profile").is_none());
+        assert!(registry.var("p1", "t1", "profile", "alice").is_none());
     }
 
     #[test]

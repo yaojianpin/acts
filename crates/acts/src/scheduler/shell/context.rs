@@ -127,10 +127,11 @@ impl Context {
     }
 
     /// The resolved secure-variable value of this run, read from the snap
-    /// cache. `None` when the run's owner context names no provider or the
-    /// entry has expired; the next prepare re-resolves it.
+    /// cache. `None` when the acting execution's authority (its own sealed
+    /// policy, else the run owner's) names no provider or the entry has
+    /// expired; the next prepare re-resolves it.
     pub(crate) fn snap_var(&self, name: &str) -> Option<Vars> {
-        crate::snapshot::direct_value(self, &self.proc.owner_scope(), name)
+        crate::snapshot::direct_value(self, &self.proc.acting_scope(), name)
     }
 
     /// The stable idempotency key of the effect this call is executing, when
@@ -373,6 +374,7 @@ mod tests {
             snapshot: None,
             env: vec![("declared".into(), serde_json::json!("from-env"))],
             owner,
+            task_owner: None,
         }
     }
 
@@ -564,9 +566,13 @@ mod tests {
             "unit": "u9",
         })
         .to_string();
-        let req_id = runtime
-            .fetch_registry()
-            .preannounce("t1", "profile", &scope);
+        let req_id = runtime.fetch_registry().preannounce(
+            "t1",
+            "profile",
+            &scope,
+            // the fetch dedup slot is keyed by the caller's token
+            "business-token",
+        );
         let registry = runtime.fetch_registry().clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -672,6 +678,7 @@ mod tests {
             ctx.proc.id(),
             "t1",
             "profile",
+            &crate::snapshot::scope_identity(&ctx.proc.acting_scope()),
             Vars::new().with("name", "first"),
             std::time::Duration::from_secs(60),
         );
@@ -682,5 +689,61 @@ mod tests {
         ctx.prepare().await.unwrap();
         let kept = ctx.snap_var("profile").unwrap();
         assert_eq!(kept.get::<String>("name").as_deref(), Some("first"));
+    }
+
+    /// A pushed act fetches as its requester: the execution's own sealed
+    /// authority (`#task_owner`, the `act:push` caller) decides the provider,
+    /// token and business scope — never the run owner's. An execution
+    /// nobody's action created keeps the run owner's, and one requester's
+    /// cached answer is not visible to the other.
+    #[tokio::test]
+    async fn a_pushed_act_fetches_as_its_requester() {
+        let runtime = new_runtime(&Config::default());
+        // The run owner's provider skips silently; the requester's answers.
+        register_profile(&runtime, MissingParamAction::Skip, 100).await;
+        let t2 = crate::SnapProviderSpec::new(
+            "t2",
+            vec!["profile".to_string()],
+            100,
+            MissingParamAction::Error,
+            "provider-secret",
+        )
+        .unwrap();
+        runtime.add_snap_provider(t2).await.unwrap();
+
+        let pusher = provider_owner("t2", &[("tenant", "t2")]);
+        let scope = crate::snapshot::user_scope(&pusher).to_string();
+        let req_id = runtime.fetch_registry().preannounce(
+            "t2",
+            "profile",
+            &scope,
+            // the fetch dedup slot is keyed by the caller's token
+            "business-token",
+        );
+        let registry = runtime.fetch_registry().clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert!(registry.resolve(&req_id, Some("t2"), Vars::new().with("name", "pusher")));
+        });
+
+        // The acting execution's own authority wins: a fetch as the run owner
+        // would ask t1 (which skips) and resolve nothing, failing the prepare
+        // under `on_missing = error`.
+        let pushed_spec = ScopeSpec {
+            task_owner: Some(pusher),
+            ..spec(provider_owner("t1", &[]), Vec::new())
+        };
+        let pushed_ctx = ctx(&runtime, &pushed_spec);
+        pushed_ctx.prepare().await.unwrap();
+        let value = pushed_ctx.snap_var("profile").unwrap();
+        assert_eq!(value.get::<String>("name").as_deref(), Some("pusher"));
+        assert!(runtime.fetch_registry().pending_keys().is_empty());
+
+        // Without its own authority the execution fetches as the run owner —
+        // and the pusher's answer, cached under the pusher's business
+        // identity, is not served to it.
+        let owner_ctx = ctx(&runtime, &spec(provider_owner("t1", &[]), Vec::new()));
+        owner_ctx.prepare().await.unwrap();
+        assert!(owner_ctx.snap_var("profile").is_none());
     }
 }

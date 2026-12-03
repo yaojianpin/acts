@@ -177,9 +177,10 @@ const DELIVERY_LEASE_MS: i64 = 30_000;
 const PAGE_SIZE: usize = 128;
 
 /// The server-attributed facts one client action carries: the authenticated
-/// subject, the business actor, the client's assignment revision, and whether
-/// its ACL grants the `assign` capability. Bundled so the action entry points
-/// keep one authority parameter instead of four loose ones.
+/// subject, the business actor, the client's assignment revision, whether
+/// its ACL grants the `assign` capability, and the caller's sealed authority.
+/// Bundled so the action entry points keep one authority parameter instead of
+/// five loose ones.
 pub(crate) struct ActionAttribution<'a> {
     /// The authenticated ACL subject: the authorization gate and the audit
     /// fields (`updated_by`/`granted_by`). Never the business actor.
@@ -190,17 +191,23 @@ pub(crate) struct ActionAttribution<'a> {
     pub(crate) actor: Option<&'a str>,
     pub(crate) rev: Option<u64>,
     pub(crate) can_assign: bool,
+    /// The authenticated caller's [`crate::ScopePolicy`]: the decision that
+    /// creates an execution (`act:push`) pins it on the execution it creates,
+    /// so the pushed act fetches secure variables through its requester's
+    /// provider and business context. `None` for an engine-originated call.
+    pub(crate) scope_policy: Option<&'a crate::ScopePolicy>,
 }
 
 impl ActionAttribution<'_> {
-    /// The embedder/engine caller: no subject, no business actor, no revision
-    /// and no assign capability.
+    /// The embedder/engine caller: no subject, no business actor, no revision,
+    /// no assign capability and no sealed authority.
     pub(crate) fn none() -> Self {
         Self {
             subject: None,
             actor: None,
             rev: None,
             can_assign: false,
+            scope_policy: None,
         }
     }
 }
@@ -1965,6 +1972,7 @@ impl Workers {
                     authority.actor,
                     authority.rev,
                     authority.can_assign,
+                    authority.scope_policy,
                     &mut pinned,
                 )
                 .await
@@ -1982,6 +1990,7 @@ impl Workers {
                                 &inputs,
                                 authority.subject,
                                 authority.actor,
+                                authority.scope_policy,
                             )
                             .await?
                         {
@@ -2094,8 +2103,8 @@ impl Workers {
     /// refused — and never resumes an operation whose outcome another client
     /// was already told.
     // The parameters mirror the fact being checked (decision, inputs, ACL
-    // subject, business actor); bundling them would only rename the same
-    // fields.
+    // subject, business actor, sealed owner authority); bundling them would
+    // only rename the same fields.
     #[allow(clippy::too_many_arguments)]
     fn action_identity(
         snapshot: &crate::scheduler::core::commit::aggregate::ProcessSnapshot,
@@ -2105,10 +2114,11 @@ impl Workers {
         inputs: &[(String, String)],
         subject: Option<&str>,
         actor: Option<&str>,
+        owner: Option<&crate::ScopePolicy>,
         pinned: &mut Option<ActionIntent>,
     ) -> Result<ActionIntent> {
         if let Some(intent) = pinned.as_ref()
-            && Self::action_intent_is_mine(snapshot, intent, action, inputs, subject, actor)
+            && Self::action_intent_is_mine(snapshot, intent, action, inputs, subject, actor, owner)
         {
             return Ok(ActionIntent {
                 task: intent.task.clone(),
@@ -2189,6 +2199,7 @@ impl Workers {
         inputs: &[(String, String)],
         subject: Option<&str>,
         actor: Option<&str>,
+        owner: Option<&crate::ScopePolicy>,
     ) -> bool {
         snapshot.operations.contains_key(&intent.operation)
             && snapshot
@@ -2197,7 +2208,7 @@ impl Workers {
                     intent.task.clone(),
                     action_fact_var(intent.operation.sequence),
                 ))
-                .is_some_and(|fact| fact == &action_fact(action, inputs, subject, actor))
+                .is_some_and(|fact| fact == &action_fact(action, inputs, subject, actor, owner))
     }
 
     /// The durable intent of one client action: the `ApplyAction` operation
@@ -2206,7 +2217,8 @@ impl Workers {
     /// an expired lease) would plan the bare operation's auto completion instead of
     /// the decision the client made.
     // The parameters are the fact's own fields (decision, inputs, ACL subject,
-    // business actor); a wrapper struct would only rename them.
+    // business actor, sealed owner authority); a wrapper struct would only
+    // rename them.
     #[allow(clippy::too_many_arguments)]
     fn action_intent(
         process_id: &str,
@@ -2216,6 +2228,7 @@ impl Workers {
         inputs: &[(String, String)],
         subject: Option<&str>,
         actor: Option<&str>,
+        owner: Option<&crate::ScopePolicy>,
         expected: crate::scheduler::core::model::transition_plan::ProcessVersion,
     ) -> TransitionPlan {
         TransitionPlan {
@@ -2226,7 +2239,7 @@ impl Workers {
             variable_writes: vec![VariableWrite {
                 scope: task.clone(),
                 name: action_fact_var(operation.sequence),
-                value: action_fact(action, inputs, subject, actor),
+                value: action_fact(action, inputs, subject, actor, owner),
             }],
             source_operation: None,
             operations: vec![OperationIntent {
@@ -2256,6 +2269,7 @@ impl Workers {
         inputs: &[(String, String)],
         subject: Option<&str>,
         actor: Option<&str>,
+        owner: Option<&crate::ScopePolicy>,
     ) -> Result<ActionResume> {
         // A4: the release below is a command on the same pid — it takes the
         // lane; the operation revision it carries stays the fence.
@@ -2263,8 +2277,15 @@ impl Workers {
         let Some(snapshot) = self.load(&intent.operation.process_id).await? else {
             return Ok(ActionResume::Retry);
         };
-        if !Self::action_intent_is_mine(&snapshot.snapshot, intent, action, inputs, subject, actor)
-        {
+        if !Self::action_intent_is_mine(
+            &snapshot.snapshot,
+            intent,
+            action,
+            inputs,
+            subject,
+            actor,
+            owner,
+        ) {
             return Ok(ActionResume::Retry);
         }
         let Some(operation) = snapshot.snapshot.operations.get(&intent.operation) else {
@@ -2317,6 +2338,7 @@ impl Workers {
         actor: Option<&str>,
         rev: Option<u64>,
         can_assign: bool,
+        owner: Option<&crate::ScopePolicy>,
         pinned: &mut Option<ActionIntent>,
     ) -> Result<()> {
         // A4: the whole attempt — load, preflight, durable intent, claim,
@@ -2337,7 +2359,7 @@ impl Workers {
         // foreign operation would report the other client's outcome to this
         // one.
         let intent = Self::action_identity(
-            &snapshot, process_id, node, &action, &inputs, subject, actor, pinned,
+            &snapshot, process_id, node, &action, &inputs, subject, actor, owner, pinned,
         )?;
         let (task_id, operation_id) = (intent.task.clone(), intent.operation.clone());
         // The per-task check: a declared assignment admits only its owner or
@@ -2525,6 +2547,7 @@ impl Workers {
             &command.inputs,
             subject,
             actor,
+            owner,
         ) {
             let plan = Self::action_intent(
                 process_id,
@@ -2534,6 +2557,7 @@ impl Workers {
                 &command.inputs,
                 subject,
                 actor,
+                owner,
                 snapshot.version.clone(),
             );
             match self
@@ -2706,6 +2730,9 @@ impl Workers {
             snapshot: shared_snapshot,
             env: env_map(snapshot)?,
             owner: owner_of(snapshot)?,
+            // The acting execution's own authority (an `act:push`'s caller):
+            // `None` keeps the run's.
+            task_owner: crate::scheduler::shell::action::task_owner_of(snapshot, task_id)?,
         })
     }
 

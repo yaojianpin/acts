@@ -319,13 +319,17 @@ impl ApproverRequest {
 /// fields and the authorization gate use it, and it is persisted because a
 /// replayed decision must announce the same audit trail as the original call.
 /// `actor` is the business actor the client declared (`actor` option): `$actor`,
-/// `$previous_approver` and the payload attribution read it. Neither is ever
-/// read from the client's person fields.
+/// `$previous_approver` and the payload attribution read it. `owner` is the
+/// caller's sealed [`crate::ScopePolicy`]: the decision that creates an
+/// execution pins it on the execution it creates, so a replayed push seals the
+/// same authority the original call carried. None of the three is ever read
+/// from the client's person fields.
 pub(super) fn action_fact(
     action: &crate::scheduler::core::commit::command::ActionKind,
     inputs: &[(String, String)],
     subject: Option<&str>,
     actor: Option<&str>,
+    owner: Option<&crate::ScopePolicy>,
 ) -> String {
     use crate::scheduler::core::commit::command::ActionKind as A;
     let kind = match action {
@@ -351,6 +355,7 @@ pub(super) fn action_fact(
         "kind": kind,
         "subject": subject,
         "actor": actor,
+        "owner": owner.map(|policy| serde_json::to_value(policy).unwrap_or_default()),
         "inputs": inputs
             .iter()
             .map(|(name, value)| serde_json::json!([name, value]))
@@ -360,13 +365,14 @@ pub(super) fn action_fact(
 }
 
 /// A decoded durable action fact: the action, its inputs, the authenticated
-/// ACL subject and the business actor (both absent on facts an older kernel
-/// wrote).
+/// ACL subject, the business actor and the caller's sealed authority (the
+/// subject, actor and owner absent on facts an older kernel wrote).
 pub(super) type DecodedActionFact = (
     crate::scheduler::core::commit::command::ActionKind,
     Vec<(String, String)>,
     Option<String>,
     Option<String>,
+    Option<crate::ScopePolicy>,
 );
 
 /// Decode a durable action fact back into the decision it records.
@@ -410,7 +416,39 @@ pub(super) fn decode_action_fact(text: &str) -> Result<DecodedActionFact> {
         .unwrap_or_default();
     let subject = fact["subject"].as_str().map(str::to_string);
     let actor = fact["actor"].as_str().map(str::to_string);
-    Ok((action, inputs, subject, actor))
+    // Absent on facts an older kernel wrote: the execution then carries no
+    // authority of its own and the fetch falls back to the run's.
+    let owner = match &fact["owner"] {
+        serde_json::Value::Null => None,
+        raw if raw.is_null() => None,
+        raw => Some(
+            serde_json::from_value::<crate::ScopePolicy>(raw.clone())
+                .map_err(|error| runtime(format!("corrupt action fact: bad owner: {error}")))?,
+        ),
+    };
+    Ok((action, inputs, subject, actor, owner))
+}
+
+/// The acting execution's own sealed authority: the caller policy the
+/// `act:push` that created it pinned on its scope
+/// ([`crate::utils::consts::TASK_OWNER`]). `None` — and so the fetch path's
+/// fall back to the run's own authority — for an execution nobody's action
+/// created, and for facts an older kernel wrote.
+pub(super) fn task_owner_of(
+    snapshot: &crate::scheduler::core::commit::aggregate::ProcessSnapshot,
+    task_id: &crate::scheduler::core::model::task_graph::TaskId,
+) -> Result<Option<crate::ScopePolicy>> {
+    snapshot
+        .variables
+        .get(&(
+            task_id.clone(),
+            crate::utils::consts::TASK_OWNER.to_string(),
+        ))
+        .map(|raw| {
+            serde_json::from_str(raw)
+                .map_err(|error| runtime(format!("corrupt task owner fact: {error}")))
+        })
+        .transpose()
 }
 
 #[cfg(test)]
@@ -443,17 +481,24 @@ mod tests {
             ActionKind::Delegate,
             ActionKind::Undelegate,
         ] {
-            let text = action_fact(&action, &inputs, Some("alice"), Some("u1"));
-            let (decoded, decoded_inputs, subject, actor) = decode_action_fact(&text).unwrap();
+            let owner = crate::ScopePolicy {
+                subject: "alice".into(),
+                ..crate::ScopePolicy::deny_all()
+            };
+            let text = action_fact(&action, &inputs, Some("alice"), Some("u1"), Some(&owner));
+            let (decoded, decoded_inputs, subject, actor, owner) =
+                decode_action_fact(&text).unwrap();
             assert_eq!(decoded, action);
             assert_eq!(decoded_inputs, inputs);
             assert_eq!(subject.as_deref(), Some("alice"));
             assert_eq!(actor.as_deref(), Some("u1"));
-            // An unattributed fact (the engine origin) decodes without either.
-            let text = action_fact(&action, &inputs, None, None);
-            let (_, _, subject, actor) = decode_action_fact(&text).unwrap();
+            assert_eq!(owner.map(|owner| owner.subject), Some("alice".into()));
+            // An unattributed fact (the engine origin) decodes without any.
+            let text = action_fact(&action, &inputs, None, None, None);
+            let (_, _, subject, actor, owner) = decode_action_fact(&text).unwrap();
             assert_eq!(subject, None);
             assert_eq!(actor, None);
+            assert_eq!(owner, None);
         }
         assert_eq!(action_fact_var(7), "#action@7");
     }
@@ -477,9 +522,10 @@ mod tests {
     #[test]
     fn malformed_input_pairs_are_skipped() {
         let text = r#"{"kind":{"action":"fail","code":"E"},"inputs":["x",["only-name"],[1,2],["ok","1"]]}"#;
-        let (action, inputs, subject, actor) = decode_action_fact(text).unwrap();
+        let (action, inputs, subject, actor, owner) = decode_action_fact(text).unwrap();
         assert_eq!(subject, None);
         assert_eq!(actor, None);
+        assert_eq!(owner, None);
         assert_eq!(
             action,
             ActionKind::Fail {
@@ -489,10 +535,11 @@ mod tests {
         );
         assert_eq!(inputs, vec![("ok".to_string(), "1".to_string())]);
 
-        let (_, inputs, subject, actor) =
+        let (_, inputs, subject, actor, owner) =
             decode_action_fact(r#"{"kind":{"action":"skip"},"inputs":7}"#).unwrap();
         assert!(inputs.is_empty());
         assert_eq!(subject, None);
         assert_eq!(actor, None);
+        assert_eq!(owner, None);
     }
 }

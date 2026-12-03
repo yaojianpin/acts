@@ -50,6 +50,15 @@ pub const MODEL_ID: &str = "mid";
 /// cannot read or forge its own scope authority.
 pub const PROC_OWNER: &str = "#owner";
 
+/// Task-scope key holding the *acting* execution's own sealed
+/// [`crate::acl::ScopePolicy`] as json: the caller whose external action
+/// created the execution (`act:push`), which may be someone other than the
+/// run's owner. The secure-variable (`snap`) fetch reads its provider, token
+/// and business scope from here when present, falling back to
+/// [`PROC_OWNER`] — the run's — when the execution carries no policy of its
+/// own. Private like [`PROC_OWNER`]: `$env` never exposes it.
+pub const TASK_OWNER: &str = "#task_owner";
+
 /// Process env key holding the stable idempotency key of the effect currently
 /// executing. Private (see [`is_private_key`]): `$env` never exposes it and it
 /// is never written back as run data. Packages read it through

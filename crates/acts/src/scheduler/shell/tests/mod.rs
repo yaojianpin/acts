@@ -6382,6 +6382,7 @@ async fn a_recovered_action_intent_applies_the_action_not_a_completion() {
         &[],
         None,
         None,
+        None,
         snapshot.version.clone(),
     );
     host.processes
@@ -10050,6 +10051,7 @@ fn action_identity_reuses_its_pin_and_skips_taken_sequences() {
         &inputs,
         None,
         None,
+        None,
         &mut pinned,
     )
     .unwrap();
@@ -10066,7 +10068,7 @@ fn action_identity_reuses_its_pin_and_skips_taken_sequences() {
             first.task.clone(),
             action_fact_var(first.operation.sequence),
         ),
-        action_fact(&action, &inputs, None, None),
+        action_fact(&action, &inputs, None, None, None),
     );
     pinned = Some(ActionIntent {
         task: first.task.clone(),
@@ -10078,6 +10080,7 @@ fn action_identity_reuses_its_pin_and_skips_taken_sequences() {
         &node,
         &action,
         &inputs,
+        None,
         None,
         None,
         &mut pinned,
@@ -10098,6 +10101,7 @@ fn action_identity_reuses_its_pin_and_skips_taken_sequences() {
         &inputs,
         None,
         None,
+        None,
         &mut foreign,
     )
     .unwrap();
@@ -10110,7 +10114,7 @@ fn action_identity_reuses_its_pin_and_skips_taken_sequences() {
     );
     let mut fresh = None;
     let next = Workers::action_identity(
-        &snapshot, pid, &node, &action, &inputs, None, None, &mut fresh,
+        &snapshot, pid, &node, &action, &inputs, None, None, None, &mut fresh,
     )
     .unwrap();
     assert_eq!(next.operation.sequence, 3);
@@ -10138,30 +10142,30 @@ fn an_action_intent_is_ours_only_with_its_own_fact() {
     let inputs: Vec<(String, String)> = Vec::new();
 
     assert!(!Workers::action_intent_is_mine(
-        &snapshot, &intent, &action, &inputs, None, None
+        &snapshot, &intent, &action, &inputs, None, None, None
     ));
     snapshot.operations.insert(
         operation.clone(),
         OperationRecord::pending(operation.clone(), OperationKind::SkipTask),
     );
     assert!(
-        !Workers::action_intent_is_mine(&snapshot, &intent, &action, &inputs, None, None),
+        !Workers::action_intent_is_mine(&snapshot, &intent, &action, &inputs, None, None, None),
         "an operation without the fact is not ours"
     );
     snapshot.variables.insert(
         (task.clone(), action_fact_var(1)),
-        action_fact(&ActionKind::Complete, &inputs, None, None),
+        action_fact(&ActionKind::Complete, &inputs, None, None, None),
     );
     assert!(
-        !Workers::action_intent_is_mine(&snapshot, &intent, &action, &inputs, None, None),
+        !Workers::action_intent_is_mine(&snapshot, &intent, &action, &inputs, None, None, None),
         "another decision's fact is not ours"
     );
     snapshot.variables.insert(
         (task.clone(), action_fact_var(1)),
-        action_fact(&action, &inputs, None, None),
+        action_fact(&action, &inputs, None, None, None),
     );
     assert!(Workers::action_intent_is_mine(
-        &snapshot, &intent, &action, &inputs, None, None
+        &snapshot, &intent, &action, &inputs, None, None, None
     ));
     assert!(
         !Workers::action_intent_is_mine(
@@ -10169,6 +10173,7 @@ fn an_action_intent_is_ours_only_with_its_own_fact() {
             &intent,
             &action,
             &[("other".to_string(), "value".to_string())],
+            None,
             None,
             None
         ),
@@ -10193,7 +10198,7 @@ async fn resume_action_intent_retries_absent_runs_and_foreign_pins() {
         operation: operation_id("p-resume-absent", root, 0),
     };
     assert!(matches!(
-        host.resume_action_intent(&absent, &action, &inputs, None, None)
+        host.resume_action_intent(&absent, &action, &inputs, None, None, None)
             .await
             .unwrap(),
         ActionResume::Retry
@@ -10207,7 +10212,7 @@ async fn resume_action_intent_retries_absent_runs_and_foreign_pins() {
         operation: operation_id(pid, root, 7),
     };
     assert!(matches!(
-        host.resume_action_intent(&foreign, &action, &inputs, None, None)
+        host.resume_action_intent(&foreign, &action, &inputs, None, None, None)
             .await
             .unwrap(),
         ActionResume::Retry
@@ -11146,6 +11151,7 @@ async fn an_action_intent_that_is_already_closed_is_not_claimable() {
         &inputs,
         None,
         None,
+        None,
         snapshot.version.clone(),
     );
     host.processes
@@ -11207,6 +11213,7 @@ async fn an_action_intent_that_is_already_closed_is_not_claimable() {
             None,
             None,
             false,
+            None,
             &mut pinned,
         )
         .await
