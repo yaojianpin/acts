@@ -1,11 +1,11 @@
 //! Store-backed users, passwords and login sessions for the acts workflow
 //! engine.
 //!
-//! This crate is the engine's [`AccessControl`](acts::AccessControl)
+//! This module is the engine's [`AccessControl`](crate::AccessControl)
 //! implementation: it keeps a user registry and a session registry in the
 //! engine's own store (the same database the workflow rows live in), verifies
 //! passwords, mints and rotates session tokens, and answers the engine's ACL
-//! questions with the [`Principal`](acts::Principal) a user's grants compile
+//! questions with the [`Principal`](crate::Principal) a user's grants compile
 //! to.
 //!
 //! An engine has no users until one installs this — a bare
@@ -14,7 +14,7 @@
 //!
 //! ```no_run
 //! use acts::Engine;
-//! use acts_acl::AclUsers;
+//! use acts::AclUsers;
 //!
 //! # async fn run() -> acts::Result<()> {
 //! let engine = Engine::builder().with_user_acl().start().await?;
@@ -27,7 +27,7 @@
 //! Two collections live under their own prefixes in the engine's store:
 //! `acl_users` (the rows an operator writes with `acl:setuser`) and
 //! `acl_sessions` (one row per live login). Nothing else in the engine reads
-//! them, so the schema travels with this crate.
+//! them, so the schema travels with this module.
 //!
 //! Every engine that installs it starts with the builtin [`ADMIN_USER`]:
 //! unrestricted. On a fresh store its password comes from [`ADMIN_PASSWORD_ENV`]
@@ -44,10 +44,8 @@
 //! kills the old one (a refresh token is single-use). Sessions are rows, so a
 //! server restart does not log every caller out.
 
-#![doc = include_str!("../README.md")]
-
-use acts::query::{Expr, Filter, FilterExpr, FilterType, Query};
-use acts::{
+use crate::query::{Expr, Filter, FilterExpr, FilterType, Query};
+use crate::{
     AccessControl, AclError, ActError, DbCollectionIden, LoginTokens, Principal, Result, Store,
     UserPolicy, UserSpec,
 };
@@ -1016,12 +1014,12 @@ impl UserAcl {
                 exprs: vec![FilterExpr::Expr(Expr {
                     key: "refresh_expiry".to_string(),
                     value: json!(now),
-                    op: acts::query::ExprOp::LT,
+                    op: crate::query::ExprOp::LT,
                 })],
             }),
-            order_by: vec![acts::query::OrderBy {
+            order_by: vec![crate::query::OrderBy {
                 field: "refresh_expiry".to_string(),
-                order: acts::query::Sort::Asc,
+                order: crate::query::Sort::Asc,
             }],
         };
         let rows = match store.collection::<AclSession>().query(&query).await {
@@ -1191,20 +1189,20 @@ impl AccessControl for UserAcl {
     /// The precise three-state resolution: an unknown, expired, consumed,
     /// revoked or generation-mismatched token is [`AuthenticationResult::
     /// InvalidCredentials`] — never folded into the anonymous caller.
-    async fn resolve(&self, token: Option<&str>) -> acts::AuthenticationResult {
+    async fn resolve(&self, token: Option<&str>) -> crate::AuthenticationResult {
         let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) else {
-            return acts::AuthenticationResult::MissingCredentials;
+            return crate::AuthenticationResult::MissingCredentials;
         };
         let hash = sha256_hex(token);
         let Some(session) = self.session_row(&hash).await else {
-            return acts::AuthenticationResult::InvalidCredentials;
+            return crate::AuthenticationResult::InvalidCredentials;
         };
         let Some(user) = self.user_of(&session.user).await else {
-            return acts::AuthenticationResult::InvalidCredentials;
+            return crate::AuthenticationResult::InvalidCredentials;
         };
         match self.live_principal(&session, &user) {
-            Some(principal) => acts::AuthenticationResult::Authenticated(principal),
-            None => acts::AuthenticationResult::InvalidCredentials,
+            Some(principal) => crate::AuthenticationResult::Authenticated(principal),
+            None => crate::AuthenticationResult::InvalidCredentials,
         }
     }
 
@@ -1662,7 +1660,7 @@ impl AccessControl for UserAcl {
 ///
 /// ```no_run
 /// use acts::Engine;
-/// use acts_acl::AclUsers;
+/// use acts::AclUsers;
 ///
 /// # async fn run() -> acts::Result<()> {
 /// let engine = Engine::builder().with_user_acl().start().await?;
@@ -1674,7 +1672,7 @@ pub trait AclUsers {
     fn with_user_acl(self) -> Self;
 }
 
-impl AclUsers for acts::EngineBuilder {
+impl AclUsers for crate::EngineBuilder {
     fn with_user_acl(self) -> Self {
         self.set_acl(Arc::new(UserAcl::new()))
     }
@@ -1742,7 +1740,7 @@ fn random_id(len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acts::{AccessControl, MemoryStore};
+    use crate::{AccessControl, MemoryStore};
 
     /// A registry bound to a fresh in-memory store; the test build ignores
     /// the host's `ACTS_ADMIN_PASSWORD`, so the bootstrap is deterministic.
@@ -2495,20 +2493,20 @@ mod tests {
 
         assert!(matches!(
             acl.resolve(None).await,
-            acts::AuthenticationResult::MissingCredentials
+            crate::AuthenticationResult::MissingCredentials
         ));
         assert!(matches!(
             acl.resolve(Some("nonsense")).await,
-            acts::AuthenticationResult::InvalidCredentials
+            crate::AuthenticationResult::InvalidCredentials
         ));
         assert!(matches!(
             acl.resolve(Some(tokens.token.as_str())).await,
-            acts::AuthenticationResult::Authenticated(_)
+            crate::AuthenticationResult::Authenticated(_)
         ));
         // an expired-fake token is invalid, never anonymous
         assert!(matches!(
             acl.resolve(Some("at_deadbeef")).await,
-            acts::AuthenticationResult::InvalidCredentials
+            crate::AuthenticationResult::InvalidCredentials
         ));
     }
 

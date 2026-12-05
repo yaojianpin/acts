@@ -16,8 +16,7 @@ name = "a2ui-web"
 path = "src/web.rs"
 
 [dependencies]
-acts = { workspace = true }
-acts-acl = { workspace = true }
+acts = { workspace = true, features = ["acl"] }
 acts-channel = { workspace = true }
 acts-plugin-grpc = { workspace = true }
 acts-plugin-ui = { workspace = true }

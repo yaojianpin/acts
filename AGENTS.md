@@ -6,7 +6,7 @@ Guidance for coding agents working in this repository.
 
 `acts` — a fast, lightweight, extensible workflow engine (Rust, edition 2024).
 
-- `crates/` — core engine (`acts`, `acts-expr`, `acts-channel`, `acts-proto`, `acts-acl`, `acts-store`, `acts-server`)
+- `crates/` — core engine (`acts`, `acts-expr`, `acts-channel`, `acts-proto`, `acts-store`, `acts-server`)
 - `packages/` — workflow packages (http, shell, state, nats, javascript)
 - `plugins/` — integrations (grpc, web, nats)
 - `examples/` — example packages/plugins
@@ -59,7 +59,7 @@ Run the same per-crate suites CI runs (`.github/workflows/test.yml`) — every
 ```sh
 cargo test -p acts --lib
 cargo test -p acts --doc
-cargo test -p acts-acl --lib
+cargo test -p acts --features acl,snap,ui
 cargo test -p acts-expr --lib --all-features
 cargo test -p acts-channel --lib
 cargo test -p acts-plugin-* --lib
@@ -69,6 +69,12 @@ cargo test -p acts-cli --lib
 cargo test -p acts-server --lib
 ```
 
+- `cargo test -p acts --features acl,snap` is the former `acts-acl` suite plus
+  the secure-variable one: the user registry (`UserAcl`) lives behind `acts`'s
+  `acl` feature and the snap registry behind its `snap` feature; their
+  end-to-end cases are `crates/acts/tests/acl_users.rs` and
+  `crates/acts/tests/snap_fetch.rs`. The other commands run the
+  default-feature builds.
 - `acts-store`'s postgres suite (`tests/postgres.rs`) needs a Postgres 16 on
   `localhost:5433` (password `yao`, db `tests`); the broker-backed suites of
   `acts-channel`/`acts-plugin-nats`/`acts-server` need NATS with JetStream on

@@ -5,8 +5,8 @@
 //! in parallel; the engine and the scratch directory it ran in are torn down
 //! when the body returns.
 
+use acts::AclUsers;
 use acts::{Config, Engine};
-use acts_acl::AclUsers;
 use acts_plugin_grpc::GrpcPlugin;
 use anyhow::Context;
 use std::{

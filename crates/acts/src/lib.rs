@@ -54,7 +54,8 @@ mod package;
 mod plugin;
 mod scheduler;
 mod signal;
-mod snapshot;
+#[cfg(feature = "snap")]
+mod snap;
 mod store;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
@@ -80,6 +81,11 @@ use std::sync::Arc;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use crate::scheduler::{Context, HealthState, SchedulerHealth};
+#[cfg(feature = "acl")]
+pub use acl::user::{
+    ACCESS_TOKEN_TTL_SECS, ADMIN_PASSWORD_ENV, ADMIN_USER, AclOptions, AclSession, AclTombstone,
+    AclUser, AclUsers, DEFAULT_ADMIN_PASSWORD, REFRESH_TOKEN_TTL_SECS, SessionState, UserAcl,
+};
 pub use acl::{
     ACTION_DISABLE_USER, ACTION_ENABLE_USER, ACTION_LOGIN, ACTION_LOGOUT, ACTION_LOGOUT_USER,
     ACTION_REFRESH, ACTION_SETUSER, ACTION_SUBSCRIBE, ACTION_WHOAMI, ANONYMOUS_ROLE, AccessControl,
@@ -118,7 +124,8 @@ pub use plugin::{
     TransportDrainReport,
 };
 pub use signal::Signal;
-pub use snapshot::{
+#[cfg(feature = "snap")]
+pub use snap::{
     DEFAULT_TIMEOUT_MS, MAX_NAME_BYTES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, SnapProvider,
     SnapProviderSpec,
 };

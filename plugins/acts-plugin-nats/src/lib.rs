@@ -1352,8 +1352,8 @@ impl ActPlugin for NatsPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use acts::AclUsers;
     use acts::MessageState;
-    use acts_acl::AclUsers;
     use serde_json::json;
 
     /// The subject maps the message onto the broker's own token hierarchy:

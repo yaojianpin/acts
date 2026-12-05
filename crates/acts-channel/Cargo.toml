@@ -24,11 +24,11 @@ tokio = { workspace = true }
 tokio-stream = { features = ["net"], workspace = true }
 
 [dev-dependencies]
-acts = { workspace = true, features = ["ui"] }
-# The user registry lives in its own crate now: a case that logs in (or reads
-# `engine.acl()`'s user registry) installs it on the builder with
-# `with_user_acl()`.
-acts-acl = { workspace = true }
+# `acl` brings the store-backed user registry and `snap` the secure-variable
+# registry: a case that logs in (or reads `engine.acl()`'s user registry)
+# installs them on the builder, and the snap client surface drives the
+# `snap:*` actions against a real engine.
+acts = { workspace = true, features = ["ui", "acl", "snap"] }
 futures = { workspace = true }
 # The tests boot the server the way `acts-server` boots it — the shipped engine
 # with the shipped gRPC plugin — so the client is exercised against the server

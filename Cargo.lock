@@ -7,6 +7,7 @@ name = "acts"
 version = "0.26.1"
 dependencies = [
  "acts-expr",
+ "argon2",
  "async-trait",
  "clap",
  "criterion",
@@ -38,29 +39,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "acts-acl"
-version = "0.26.1"
-dependencies = [
- "acts",
- "argon2",
- "async-trait",
- "jiff",
- "nanoid",
- "parking_lot 0.12.5",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "tokio",
- "toml",
- "tracing",
-]
-
-[[package]]
 name = "acts-channel"
 version = "0.26.1"
 dependencies = [
  "acts",
- "acts-acl",
  "acts-plugin-grpc",
  "acts-proto",
  "anyhow",
@@ -79,7 +61,6 @@ name = "acts-cli"
 version = "0.26.1"
 dependencies = [
  "acts",
- "acts-acl",
  "acts-channel",
  "acts-plugin-grpc",
  "anyhow",
@@ -165,7 +146,6 @@ name = "acts-example-plugin-a2ui-web"
 version = "0.1.0"
 dependencies = [
  "acts",
- "acts-acl",
  "acts-channel",
  "acts-plugin-grpc",
  "acts-plugin-ui",
@@ -284,7 +264,6 @@ name = "acts-package-shell"
 version = "0.26.1"
 dependencies = [
  "acts",
- "acts-acl",
  "async-trait",
  "bashkit",
  "globset",
@@ -313,7 +292,6 @@ name = "acts-plugin-grpc"
 version = "0.26.1"
 dependencies = [
  "acts",
- "acts-acl",
  "acts-proto",
  "async-trait",
  "bytes",
@@ -335,7 +313,6 @@ name = "acts-plugin-nats"
 version = "0.26.1"
 dependencies = [
  "acts",
- "acts-acl",
  "async-nats",
  "async-trait",
  "bytes",
@@ -366,7 +343,6 @@ name = "acts-plugin-web"
 version = "0.26.1"
 dependencies = [
  "acts",
- "acts-acl",
  "async-stream",
  "async-trait",
  "axum",
@@ -402,7 +378,6 @@ name = "acts-server"
 version = "0.26.1"
 dependencies = [
  "acts",
- "acts-acl",
  "acts-package-http",
  "acts-package-javascript",
  "acts-package-nats",

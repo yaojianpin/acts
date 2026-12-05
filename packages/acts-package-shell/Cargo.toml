@@ -20,6 +20,6 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 # The harness logs in as its own user, so the engine needs the store-backed
-# registry the ACL crate ships.
-acts-acl = { workspace = true }
+# registry the `acl` feature ships.
+acts = { workspace = true, features = ["acl"] }
 toml = { workspace = true }

@@ -1,3 +1,5 @@
+#![cfg(all(feature = "acl", feature = "snap"))]
+
 //! End-to-end secure-variable fetch: a provider registers through
 //! `snap:add`, a workflow expression reads `$profile`, the engine emits a
 //! `type: "req"` message carrying `{ name, scope, provider, token }`, the
@@ -5,8 +7,8 @@
 //! provider, and the provider's `snap:reply` lands in the snap cache the act
 //! reads.
 
+use acts::AclUsers;
 use acts::{ChannelOptions, Engine, Principal, UserSpec, Vars, Workflow, actions::apply_as};
-use acts_acl::AclUsers;
 use serde_json::json;
 use std::{
     collections::BTreeMap,

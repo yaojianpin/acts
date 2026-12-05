@@ -13,9 +13,9 @@ fn init_tracing() {
             .try_init();
     });
 }
+use acts::AclUsers;
 use acts::query::Query as StoreQuery;
 use acts::{ChannelOptions, Engine, Vars, Workflow};
-use acts_acl::AclUsers;
 use acts_proto::{
     Message, MessageOptions, acts_service_client::ActsServiceClient,
     acts_service_server::ActsService,

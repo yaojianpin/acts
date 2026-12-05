@@ -1,4 +1,4 @@
-//! The registry of `snap` variable providers (see [`crate::snapshot`]):
+//! The registry of `snap` variable providers (see [`crate::snap`]):
 //! the in-memory copy of the persisted `snap` collection.
 
 use parking_lot::RwLock;
@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::ShareLock;
-use crate::snapshot::SnapProvider;
+use crate::snap::SnapProvider;
 
 /// Registry of secure-variable providers. One entry per provider identity;
 /// the registration carries the variable names it answers and the hashed

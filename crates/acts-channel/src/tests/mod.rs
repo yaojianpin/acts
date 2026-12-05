@@ -1,8 +1,8 @@
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use acts::AclUsers;
 use acts::{Config, Engine};
-use acts_acl::AclUsers;
 use acts_plugin_grpc::GrpcPlugin;
 use futures::StreamExt;
 use tokio::sync::oneshot::{self, Receiver};

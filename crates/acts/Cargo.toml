@@ -22,6 +22,10 @@ rust-version.workspace = true
 [dependencies]
 tokio = { features = ["full", "macros"], workspace = true }
 async-trait = { workspace = true }
+# the `acl` feature's password hashing (Argon2id PHC strings — the parameters
+# travel inside the PHC string, so a verifier always uses what the hash itself
+# declares); off unless the feature is on
+argon2 = { workspace = true, optional = true }
 jiff = { workspace = true }
 croner = { workspace = true }
 globset = { default-features = false, workspace = true }
@@ -55,6 +59,16 @@ xxhash-rust = { workspace = true }
 # feature; without it the `ui:*` actions answer an explicit "not built
 # with the ui feature" refusal.
 default = []
+# The store-backed user registry (`crate::acl::user`: `UserAcl`, the
+# `with_user_acl()` builder call, the `acl_users`/`acl_sessions` rows). It
+# pulls `argon2` for the Argon2id password hashing; without it the engine
+# ships only the policy types and `AnonymousAcl`.
+acl = ["dep:argon2"]
+# Secure (`snap`) variables: the provider registry (`snap:add`/`snap:rm`/
+# `snap:ls`), the fetch-on-demand `$name` path and the `snap:reply` data
+# plane. Without it the `snap:*` actions answer one explicit refusal and
+# `Engine::register_snap` does not exist.
+snap = []
 test-utils = []
 ui = []
 
@@ -65,6 +79,8 @@ serial_test = { workspace = true }
 tracing-subscriber = { features = ["env-filter"], workspace = true }
 parking_lot = { workspace = true }
 dialoguer = { workspace = true }
+# the acl-feature suites (`tests/acl_users.rs`) build a config table in memory
+toml = { workspace = true }
 
 [[bench]]
 harness = false

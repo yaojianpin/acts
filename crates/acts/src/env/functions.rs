@@ -36,8 +36,14 @@ pub(crate) fn inject(
 /// last written won: a resolved secure `$name` over a built-in of the same
 /// name, and step data over the user vars over the task's own vars.
 fn resolve(env: &super::Environment, name: &str) -> Option<Value> {
-    if let Some(snap) = name.strip_prefix('$') {
-        if let Some(value) = snap_data(snap) {
+    if name.starts_with('$') {
+        // a `$`-prefixed name resolves as a secure variable when the engine
+        // is built with the `snap` feature; without it nothing answers and
+        // the name falls through to the built-ins and the task vars below
+        #[cfg(feature = "snap")]
+        if let Some(snap) = name.strip_prefix('$')
+            && let Some(value) = snap_data(snap)
+        {
             return Some(value);
         }
         if let Some(value) = builtin(name) {
@@ -84,6 +90,7 @@ fn plugin_function(function: Arc<dyn crate::ActFunction>) -> Value {
 
 /// A resolved secure variable `$name` of this run, read from the snap cache
 /// (never from the task scope, which is folded into the aggregate).
+#[cfg(feature = "snap")]
 fn snap_data(name: &str) -> Option<Value> {
     Context::try_with_current(|ctx| ctx.snap_var(name))
         .ok()

@@ -12,7 +12,7 @@
 //! identity, env and directory, so an effect/predicate hop builds no tree.
 //!
 //! Secure-variable values are not part of this carrier: they live in the
-//! snap cache (`snapshot::SnapFetchRegistry`), keyed by run and variable, so a
+//! snap cache (`snap::SnapFetchRegistry`), keyed by run and variable, so a
 //! value can never be folded into the aggregate through the task's data. See
 //! the `snapshot` module docs for the durability boundary.
 
@@ -499,6 +499,7 @@ impl ScopeTask {
     /// it. A caller that only needs to know whether an expression names
     /// something scans this instead of walking the declaration field by
     /// field — a field added later cannot be missed.
+    #[cfg(feature = "snap")]
     pub(crate) fn declaration_json(&self) -> String {
         serde_json::to_string(&self.node.content).unwrap_or_default()
     }

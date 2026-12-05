@@ -25,8 +25,8 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-# The ACL case declares its own user: the registry is a separate crate, and a
-# bare engine refuses every `acl:*` action without it.
-acts-acl = { workspace = true }
+# The ACL case declares its own user and the snap case drives `snap:add`:
+# without the `acl`/`snap` features a bare engine refuses them.
+acts = { workspace = true, features = ["acl", "snap"] }
 # The broker-failure case builds a `[nats]` config table in memory.
 toml = { workspace = true }

@@ -38,8 +38,9 @@ tracing = { workspace = true }
 # are skipped entirely when no subscriber is interested, so a logged value
 # would otherwise never execute.
 tracing-subscriber = { workspace = true }
-# The ACL cases declare their own users: the registry is a separate crate, and
-# a bare engine refuses every `acl:*` action without it.
-acts-acl = { workspace = true }
+# The ACL cases declare their own users; the snap cases drive the
+# `snap:*` actions. Without the `acl`/`snap` features a bare engine refuses
+# them with the explicit feature refusals.
+acts = { workspace = true, features = ["acl", "snap"] }
 serde_json = { workspace = true }
 toml = { workspace = true }

@@ -263,6 +263,7 @@ impl Environment {
     /// asks the provider and the answer is remembered in the same cache.
     /// Values are never read from the task data and never written to it or
     /// the durable aggregate.
+    #[cfg(feature = "snap")]
     pub(crate) async fn resolve(&self, ctx: &Context) -> Result<()> {
         let owner = ctx.proc.acting_scope();
         let Some(provider) = owner
@@ -288,15 +289,15 @@ impl Environment {
         let declared = ctx.task().declaration_json();
         let mut scope = None;
         for name in &registered.vars {
-            if !crate::snapshot::referenced(&declared, name)
-                || crate::snapshot::direct_value(ctx, &owner, name).is_some()
+            if !crate::snap::referenced(&declared, name)
+                || crate::snap::direct_value(ctx, &owner, name).is_some()
             {
                 continue;
             }
             let user_scope = scope
-                .get_or_insert_with(|| crate::snapshot::user_scope(&owner))
+                .get_or_insert_with(|| crate::snap::user_scope(&owner))
                 .clone();
-            let data = crate::snapshot::snap_fetch(
+            let data = crate::snap::snap_fetch(
                 &ctx.runtime,
                 ctx.proc.id(),
                 &registered,
@@ -311,7 +312,7 @@ impl Environment {
                         ctx.proc.id(),
                         provider,
                         name,
-                        &crate::snapshot::scope_identity(&owner),
+                        &crate::snap::scope_identity(&owner),
                         data,
                         ttl,
                     );

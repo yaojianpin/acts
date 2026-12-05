@@ -10,8 +10,8 @@
 //! the directory it ran in, so a test that read them would race the sweeper.
 #![allow(dead_code)]
 
+use acts::AclUsers;
 use acts::{Config, Engine, KvStore, Principal, Signal, Variant, Vars, Workflow};
-use acts_acl::AclUsers;
 use acts_package_shell::ShellPackage;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

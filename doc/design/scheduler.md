@@ -1800,7 +1800,7 @@ graph LR
 
 
 
-\*\*每笔的收口门禁\*\*(AGENTS.md):`cargo clippy --all-targets --all-features --workspace --locked -- -D warnings` + `cargo fmt`;C1-C4 至少跑 `cargo test -p acts --lib --tests`;C5/C6 跑全量 per-crate 套件(`-p acts`、`-p acts-acl`、`-p acts-expr --all-features`、`-p acts-channel`、`-p acts-plugin-\*`、`-p acts-package-\*`、`-p acts-store --features sled,sqlite,postgres`、`-p acts-cli`、`-p acts-server`);不动 manifest 就不必跑 `cargo deny check bans`。
+\*\*每笔的收口门禁\*\*(AGENTS.md):`cargo clippy --all-targets --all-features --workspace --locked -- -D warnings` + `cargo fmt`;C1-C4 至少跑 `cargo test -p acts --lib --tests`;C5/C6 跑全量 per-crate 套件(`-p acts`、`-p acts --features acl`、`-p acts-expr --all-features`、`-p acts-channel`、`-p acts-plugin-\*`、`-p acts-package-\*`、`-p acts-store --features sled,sqlite,postgres`、`-p acts-cli`、`-p acts-server`);不动 manifest 就不必跑 `cargo deny check bans`。
 
 
 

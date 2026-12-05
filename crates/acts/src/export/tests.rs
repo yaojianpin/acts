@@ -1634,8 +1634,9 @@ async fn export_emitter_type_not_match() {
 
 /// A caller granted exactly the operations this test performs: the model is
 /// deployed as the engine itself, and each run is started by the caller that
-/// owns it. The policy is compiled directly — the registry that used to hold
-/// such a user (and the login that produced it) lives in `acts-acl`.
+/// owns it. The policy is compiled directly — the registry that holds
+/// such a user (and the login that produced it) lives behind the `acl`
+/// feature.
 fn caller(name: &str) -> crate::Principal {
     crate::Principal::from_policy(&crate::UserPolicy {
         name: name.to_string(),

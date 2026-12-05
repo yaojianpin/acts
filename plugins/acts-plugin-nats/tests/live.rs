@@ -5,8 +5,8 @@
 //! plain `cargo test` green without NATS. CI runs them against a NATS
 //! service container.
 
+use acts::AclUsers;
 use acts::{Config, Engine, Vars, Workflow};
-use acts_acl::AclUsers;
 use acts_plugin_nats::NatsPlugin;
 use async_nats::Client;
 use futures_util::StreamExt;

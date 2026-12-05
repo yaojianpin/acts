@@ -57,7 +57,7 @@ Every endpoint except `/health` runs its operation through the shared action
 table (`acts::actions::apply_as`) as the request's principal, so the same user
 rules cover HTTP, gRPC and NATS. The principal is what the
 `authorization: Bearer <token>` header resolves to, through whatever
-`acts::AccessControl` the engine was built with (`acts-acl`'s store-backed
+`acts::AccessControl` the engine was built with (the `acl` feature's store-backed
 registry is the shipped one): a session token from `acl:login` becomes that
 user, and a request with no header — or with an unknown or expired token —
 becomes the `anonymous` subject, which may read only the catalogue

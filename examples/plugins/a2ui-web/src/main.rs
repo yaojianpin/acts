@@ -22,8 +22,8 @@
 //! Run: `cargo run -p acts-example-plugin-a2ui-web --bin a2ui-web-server`
 //! then `cargo run --bin a2ui-web` and open http://127.0.0.1:9900 .
 
+use acts::AclUsers;
 use acts::{Engine, Principal, UserSpec, Workflow};
-use acts_acl::AclUsers;
 use acts_plugin_grpc::GrpcPlugin;
 use acts_plugin_ui::{UiConfig, UiPlugin};
 

@@ -22,7 +22,7 @@
 
 ## 用户存放在哪
 
-引擎把**策略**与**用户表**分在两个 crate 里：
+引擎把**策略**与**用户表**分开——策略常驻内核，用户表由 `acl` feature 编入：
 
 - **`acts`** 持有引擎真正强制的东西。`acts::Principal` 是编译后的答案——它决定某个动作、
   某个安全变量注册、某个资源名是否被允许；`acts::AccessControl` 是引擎与之对话的端口：
@@ -30,25 +30,25 @@
   `set_user`、`del_user`、`user_names`、`get_user`。`Engine::acl()` 以
   `Arc<dyn AccessControl>` 交出已装上的那一份。`acts::UserPolicy` 是用户授权许可的普通
   数据形态，`Principal::from_policy` 负责把它编译成 principal。
-- **`acts-acl`** 持有随发行版提供的实现：`acts_acl::UserAcl`，一个存放于存储中的用户表
-  与会话表。装它只需一次调用：
+- **`acts` 的 `acl` feature** 编入随发行版提供的实现：`UserAcl`（`acts::acl::user`），
+  一个存放于存储中的用户表与会话表。装它只需一次调用：
 
 ```rust
 use acts::Engine;
-use acts_acl::AclUsers;
+use acts::AclUsers;
 
 let engine = Engine::builder().with_user_acl().start().await?;
 ```
 
 自行构造的用户表由 `EngineBuilder::set_acl` 装入，例如
-`Engine::builder().set_acl(Arc::new(acts_acl::UserAcl::new()))`；该 trait 是公开的，
+`Engine::builder().set_acl(Arc::new(acts::UserAcl::new()))`；该 trait 是公开的，
 因此嵌入式调用者也可以装自己的实现。
 
 **裸引擎**——什么都没装的 `Engine::builder().start()`——运行的是 `acts::AnonymousAcl`：
 它不认识任何用户，所有调用者都是只管目录的匿名主体，`acl:login` 会被拒绝并报
 "no user registry is installed in this engine"。这是刻意的默认，而不是漏洞：从未装过
 用户表的嵌入式引擎没法登录，因此谁也无法变成别人。`acts-server` 在它的 engine builder 里
-装入了 `acts_acl::UserAcl`，所以随发行版提供的服务端行为就是本章描述的样子。
+装入了 `acts::UserAcl`，所以随发行版提供的服务端行为就是本章描述的样子。
 
 `UserAcl` 在引擎自己的存储里用两个集合、各自的前缀保存数据：
 
@@ -61,9 +61,9 @@ let engine = Engine::builder().with_user_acl().start().await?;
 写入分片——因此重启后用户与会话都还在。存储里只保存 token 的 sha256 摘要；明文只存在于
 传输途中和客户端自己的会话文件里。
 
-本章后面用到的名字与时长就是该 crate 的常量：`acts_acl::ADMIN_USER`（`admin`）、
-`acts_acl::ADMIN_PASSWORD_ENV`（`ACTS_ADMIN_PASSWORD`）、
-`acts_acl::ACCESS_TOKEN_TTL_SECS`（3600）与 `acts_acl::REFRESH_TOKEN_TTL_SECS`（604800）。
+本章后面用到的名字与时长就是 `acl` feature 的常量：`acts::ADMIN_USER`（`admin`）、
+`acts::ADMIN_PASSWORD_ENV`（`ACTS_ADMIN_PASSWORD`）、
+`acts::ACCESS_TOKEN_TTL_SECS`（3600）与 `acts::REFRESH_TOKEN_TTL_SECS`（604800）。
 
 ## 用户、密码与内置 admin
 
@@ -71,7 +71,7 @@ let engine = Engine::builder().with_user_acl().start().await?;
 `acl:logout_user` 吊销它持有的全部会话，`acl:disable_user`/`acl:enable_user`
 分别关闭与重开它的登录，`acl:getuser`/`acl:users` 读回）。`acl:setuser` 收的是
 `acts::UserSpec`——字段就是下面这些，
-其中 `None` 表示"该项保持不变"，清单字段则整体替换——写入的是一行 `acts_acl::AclUser`。
+其中 `None` 表示"该项保持不变"，清单字段则整体替换——写入的是一行 `acts::AclUser`。
 `acl:getuser` 返回策略本身，但不含密码哈希：name、`enabled`、`allow`、`deny`、`patterns`、
 密码条数，以及该用户是否不受限。一个用户带着：
 

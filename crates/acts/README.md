@@ -44,7 +44,7 @@ A started run is one aggregate; a client action (`act:*`, `proc:*`) is re-planne
 - **Stores** — implement `KvStore` (see `crates/acts-store/src`) or use the embedded and SQL backends.
 - **Packages** — declare `uses` in YAML and implement effects in Rust, JavaScript, HTTP, shell or state; see `examples/custom_package` and `packages/`.
 - **Plugins and channels** — gRPC, web and NATS integrations under `plugins/`, with delivery and transport seams in the kernel.
-- **Control** — roles and principals via `acts-acl`, secure variables via provider registrations (`snap:add`) and the env resolver, expressions via `acts-expr`.
+- **Control** — roles and principals via the `acl` feature (`UserAcl`), secure variables via the `snap` feature's provider registrations (`snap:add`) and the env resolver, expressions via `acts-expr`.
 
 ## Performance and stress gates
 
@@ -180,19 +180,21 @@ answer, `AccessControl` is the port the engine talks through (`Engine::acl()`
 hands back the installed one), and `UserPolicy` — compiled by
 `Principal::from_policy` — is the plain-data form of a user's grants.
 
-The shipped user registry is a crate of its own, `acts-acl`: `UserAcl` keeps its
-users and its login sessions in the engine's store, and installing it is one
-call on the builder, through the `AclUsers` trait it adds:
+The shipped user registry is the `acl` feature: `UserAcl` keeps its users and
+its login sessions in the engine's store, and installing it is one call on the
+builder, through the `AclUsers` trait the feature ships:
 
 ```text
 use acts::Engine;
-use acts_acl::AclUsers;
+use acts::AclUsers;
 
 let engine = Engine::builder().with_user_acl().start().await?;
 ```
 
-(`acts` does not depend on `acts-acl` — not even for tests — so that snippet is
-not a doctest here.) A bare `Engine::builder().start()` runs `AnonymousAcl`: no
+(The registry exists only when the engine is built with the `acl` feature —
+`acts = { features = ["acl"] }`; without it the crate carries no registry code
+at all, so the snippet is not a doctest here.) A bare `Engine::builder().start()`
+runs `AnonymousAcl`: no
 users, no login, and the anonymous catalogue-only policy for every caller.
 `EngineBuilder::disable_acl()` is the explicit opt-out, where every caller is
 unrestricted. See the access-control chapter of the book for the actions, the

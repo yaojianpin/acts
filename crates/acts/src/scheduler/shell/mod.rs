@@ -131,7 +131,8 @@ mod planning;
 mod pool;
 pub(crate) mod recovery;
 pub(crate) mod scope;
-pub(crate) mod snapshot;
+#[cfg(feature = "snap")]
+pub(crate) mod snap;
 mod startup;
 pub(crate) mod timers;
 pub(crate) mod validation;
@@ -161,7 +162,8 @@ pub(crate) use model::ProcessSpec;
 #[cfg(test)]
 pub(crate) use scope::headless_scope;
 pub use scope::{Scope, ScopeNode, ScopeSpec, ScopeTask};
-pub(crate) use snapshot::SnapRegistry;
+#[cfg(feature = "snap")]
+pub(crate) use snap::SnapRegistry;
 pub(crate) use timers::TimerGuider;
 
 const OWNER: &str = "kernel-host";

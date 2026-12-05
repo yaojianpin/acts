@@ -1,3 +1,5 @@
+#![cfg(feature = "acl")]
+
 //! End-to-end access control: users, sessions and resource (`rn`) grants,
 //! exercised through the public engine API.
 //!
@@ -5,8 +7,8 @@
 //! every transport uses — so what a gRPC or HTTP caller can do is what these
 //! assert, without a socket in the way.
 
+use acts::{ADMIN_USER, AclUsers};
 use acts::{Engine, UserSpec, Workflow, actions::apply_as};
-use acts_acl::{ADMIN_USER, AclUsers};
 use std::sync::Arc;
 
 /// A model with a resource name (`rn`) and a single trivial step.
@@ -45,8 +47,8 @@ async fn login(engine: &Engine, user: &str, password: &str) -> String {
 }
 
 async fn engine() -> Engine {
-    // the store-backed registry is a separate crate: an engine runs it when it
-    // is installed, and answers nobody's login without it
+    // the store-backed registry ships with the `acl` feature: an engine runs
+    // it when it is installed, and answers nobody's login without it
     Engine::builder()
         .with_user_acl()
         .start()

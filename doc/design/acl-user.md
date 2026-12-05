@@ -1,11 +1,11 @@
-# acts-acl
+# The user registry
 
 Store-backed users, passwords and login sessions for the
 [acts](https://crates.io/crates/acts) workflow engine.
 
 The engine enforces one thing: `acts::Principal` answers whether an action
 and a resource name are allowed. Who becomes which principal
-is this crate's business — a user registry and a session registry kept in the
+is this module's business — a user registry and a session registry kept in the
 engine's own store, verified passwords, and session tokens with an expiry and
 a single-use refresh. `UserAcl` is the engine's
 [`acts::AccessControl`](https://docs.rs/acts/latest/acts/trait.AccessControl.html)
@@ -14,11 +14,11 @@ out, and to read and write the users behind them.
 
 ## Install
 
-One call on the builder, through the `AclUsers` trait this crate adds:
+One call on the builder, through the `AclUsers` trait the `acl` feature ships:
 
 ```rust
 use acts::Engine;
-use acts_acl::AclUsers;
+use acts::AclUsers;
 
 # async fn run() -> acts::Result<()> {
 let engine = Engine::builder().with_user_acl().start().await?;
@@ -31,7 +31,7 @@ embedder may install any other `AccessControl` instead:
 
 ```rust
 use acts::{AccessControl, Engine};
-use acts_acl::UserAcl;
+use acts::UserAcl;
 use std::sync::Arc;
 
 # async fn run() -> acts::Result<()> {
@@ -41,7 +41,7 @@ let engine = Engine::builder().set_acl(acl).start().await?;
 # }
 ```
 
-An engine without this crate installed runs `acts::AnonymousAcl`: no users, no
+An engine without a registry installed runs `acts::AnonymousAcl`: no users, no
 login (it answers "no user registry is installed in this engine"), and no grant
 for any caller.
 
@@ -55,14 +55,16 @@ Three collections in the engine's store, under prefixes of their own:
 | `acl_sessions` | `AclSession` | one session: sha256 digests of its access and refresh tokens, the `session_id`/`family_id` rotation lineage, the subject it was issued for, and its `Active`/`Consumed`/`Revoked` state |
 | `acl_tombstones` | `AclTombstone` | the record a deleted user generation leaves behind (subject, name, last security version) |
 
-The prefixes are the rows' `acts::DbCollectionIden::iden()` values, which is why
-a crate outside `acts` can own a collection at all:
+The prefixes are the rows' `acts::DbCollectionIden::iden()` values — the
+collection's prefix is the type's own, and `Store::collection::<T>()` is
+public, which is why a component outside the kernel can keep its own
+collections in the same store:
 
 ```rust
 use acts::DbCollectionIden;
 
-assert_eq!(acts_acl::AclUser::iden(), "acl_users");
-assert_eq!(acts_acl::AclSession::iden(), "acl_sessions");
+assert_eq!(acts::AclUser::iden(), "acl_users");
+assert_eq!(acts::AclSession::iden(), "acl_sessions");
 ```
 
 The rows are ordinary store documents, written through the same store the
@@ -78,13 +80,13 @@ trail.
 ## The builtin admin
 
 The first start of a fresh store creates `admin`
-([`ADMIN_USER`](crate::ADMIN_USER)): unrestricted, and never deletable or
+(`ADMIN_USER`): unrestricted, and never deletable or
 disableable, so an engine can never lock itself out of its own registry.
 
-Its first password comes from [`ADMIN_PASSWORD_ENV`](crate::ADMIN_PASSWORD_ENV)
+Its first password comes from `ADMIN_PASSWORD_ENV`
 (`ACTS_ADMIN_PASSWORD`) when set — the remote/headless path; an empty or blank
 value counts as unset. Without it the admin is created with the documented
-default password [`DEFAULT_ADMIN_PASSWORD`](crate::DEFAULT_ADMIN_PASSWORD)
+default password `DEFAULT_ADMIN_PASSWORD`
 (`"admin"`) and the **initial-state flag**: the account can log in, but the
 engine refuses every action except changing that password — `acl:setuser`
 naming itself with a new password (logout and whoami stay reachable). The
@@ -142,8 +144,8 @@ travel inside every PHC string, so existing hashes keep verifying.
 ## Sessions
 
 `acl:login` answers an access token
-([`ACCESS_TOKEN_TTL_SECS`](crate::ACCESS_TOKEN_TTL_SECS), one hour) and a
-refresh token ([`REFRESH_TOKEN_TTL_SECS`](crate::REFRESH_TOKEN_TTL_SECS), seven
+(`ACCESS_TOKEN_TTL_SECS`, one hour) and a
+refresh token (`REFRESH_TOKEN_TTL_SECS`, seven
 days); `acl:refresh` rotates the pair and kills the old one, and `acl:logout`
 revokes it. Tokens are opaque random strings — the store keeps only their
 sha256 digests, so the clear text exists in transit and in the client's own

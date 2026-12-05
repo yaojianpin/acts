@@ -219,9 +219,9 @@ pub async fn ack(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use acts::AclUsers;
     use acts::query::Query as StoreQuery;
     use acts::{Workflow, actions};
-    use acts_acl::AclUsers;
     use axum::body::Bytes;
     use axum::extract::ConnectInfo;
 

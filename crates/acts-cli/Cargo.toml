@@ -29,9 +29,8 @@ tokio = { features = ["rt-multi-thread"], workspace = true }
 # CLI is checked against the server it talks to in production, and the test
 # build stays the client's (no store, no packages).
 [dev-dependencies]
-acts = { workspace = true }
-# The user registry lives in its own crate now: a case that logs in (or reads
-# `engine.acl()`'s user registry) installs it on the builder with
-# `with_user_acl()`.
-acts-acl = { workspace = true }
+# `acl` brings the store-backed user registry and `snap` the secure-variable
+# registry: a case that logs in installs them on the builder, and the
+# `snapshot` commands drive the `snap:*` actions against a real engine.
+acts = { workspace = true, features = ["acl", "snap"] }
 acts-plugin-grpc = { workspace = true }

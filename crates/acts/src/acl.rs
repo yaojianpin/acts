@@ -22,9 +22,9 @@
 //!
 //! This module holds *policy only*: the users and live sessions — their
 //! storage, passwords, login and expiry — are the [`AccessControl`]
-//! implementation's business, and the shipped one lives in the `acts-acl`
-//! crate (`acts_acl::UserAcl`), which keeps its rows in the engine's store.
-//! An engine without one runs the anonymous policy below.
+//! implementation's business, and the shipped one is compiled in by this
+//! crate's `acl` feature ([`user`]: `UserAcl`), which keeps its rows in the
+//! engine's store. An engine without one runs the anonymous policy below.
 //!
 //! Transport plugins authenticate a request into a [`Principal`] and hand it
 //! to [`actions::apply_as`](crate::actions::apply_as), which enforces the
@@ -32,6 +32,15 @@
 //! context: the registration must name the provider and the req gate admits
 //! the request only to that provider, which validates the business token
 //! before answering.
+
+/// The shipped store-backed registry: users, passwords and login sessions
+/// (`UserAcl`), compiled in by the `acl` feature — the [`AccessControl`]
+/// implementation that keeps its rows in the engine's own store. An engine
+/// built without the feature carries no registry code at all: `with_user_acl`
+/// does not exist, and only a caller-provided `AccessControl` (or the
+/// anonymous policy below) can answer.
+#[cfg(feature = "acl")]
+pub mod user;
 
 use crate::store::Store;
 use crate::{ActError, Result};
@@ -823,9 +832,10 @@ pub enum AuthenticationResult {
 /// log in and out, and manage the users behind it.
 ///
 /// The implementation owns the users and the live sessions — their storage,
-/// their passwords and their expiry. `acts-acl`'s `UserAcl` is the shipped
-/// one, keeping its rows in the engine's store; [`AnonymousAcl`] is what an
-/// engine without one runs, and [`DisabledAcl`] is the opt-out.
+/// their passwords and their expiry. `UserAcl` (this crate's `acl` feature,
+/// [`user`]) is the shipped one, keeping its rows in the engine's store;
+/// [`AnonymousAcl`] is what an engine without one runs, and [`DisabledAcl`]
+/// is the opt-out.
 #[async_trait::async_trait]
 pub trait AccessControl: Send + Sync + fmt::Debug {
     /// Bind to the engine's store and load the users and live sessions, and

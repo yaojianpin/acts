@@ -7,18 +7,18 @@
 //! serving path holds; the names a consumer outside the runtime may use are
 //! re-exported from `mod.rs`.
 
+#[cfg(feature = "snap")]
+use crate::scheduler::shell::SnapRegistry;
+#[cfg(feature = "snap")]
+use crate::snap::{SnapProvider, SnapProviderSpec};
 use crate::{
     ActError, Action, Config, Package, Result, Vars, Workflow, data,
     env::Environment,
     event::{Emitter, ProcessGate},
     scheduler::{
         core::health::{CleanupMetrics, SchedulerHealth},
-        shell::{
-            ProcRead, SnapRegistry, TimerGuider, Workers, timers as shell_timers,
-            validation::SchemaCache,
-        },
+        shell::{ProcRead, TimerGuider, Workers, timers as shell_timers, validation::SchemaCache},
     },
-    snapshot::{SnapProvider, SnapProviderSpec},
     store::{KvStore, Store, writebehind},
     utils::{self, LaneRouter, consts},
 };
@@ -44,12 +44,15 @@ pub struct Runtime {
     package: Arc<Package>,
     shutdown: CancellationToken,
     schema_cache: Arc<SchemaCache>,
+    #[cfg(feature = "snap")]
     pub(crate) snapshots: Arc<SnapRegistry>,
     /// Serializes registration updates so a secret check and the store write
     /// it guards cannot interleave with a concurrent `snap:add`/`snap:rm`.
+    #[cfg(feature = "snap")]
     snap_write: Arc<tokio::sync::Mutex<()>>,
-    /// The fetch-on-demand single-flight coordinator (see `crate::snapshot`).
-    fetches: crate::snapshot::SnapFetchRegistry,
+    /// The fetch-on-demand single-flight coordinator (see `crate::snap`).
+    #[cfg(feature = "snap")]
+    fetches: crate::snap::SnapFetchRegistry,
     /// The declared-UI providers (`Step.ui`, see `crate::ui`).
     #[cfg(feature = "ui")]
     ui: Arc<crate::ui::UiRegistry>,
@@ -79,6 +82,7 @@ impl std::fmt::Debug for Runtime {
         // named bindings and a mutable builder: `format_args!` temporaries
         // cannot live across the (possibly cfg-split) field statements
         let schema_cache = format!("<{} entries>", self.schema_cache.len());
+        #[cfg(feature = "snap")]
         let snapshots = format!("<{} entries>", self.snapshots.len());
         let mut debug = f.debug_struct("Runtime");
         debug
@@ -86,8 +90,9 @@ impl std::fmt::Debug for Runtime {
             .field("env", &self.env)
             .field("emitter", &self.emitter)
             .field("package", &self.package)
-            .field("schema_cache", &schema_cache)
-            .field("snapshots", &snapshots);
+            .field("schema_cache", &schema_cache);
+        #[cfg(feature = "snap")]
+        debug.field("snapshots", &snapshots);
         #[cfg(feature = "ui")]
         debug.field("ui", &self.ui);
         debug.field("health", &self.scheduler_health()).finish()
@@ -95,11 +100,13 @@ impl std::fmt::Debug for Runtime {
 }
 
 impl Runtime {
+    #[cfg(feature = "snap")]
     pub(crate) fn snap_registry(&self) -> Arc<SnapRegistry> {
         self.snapshots.clone()
     }
 
     /// Serializes `snap:add`/`snap:rm` registration writes.
+    #[cfg(feature = "snap")]
     pub(crate) fn snap_write(&self) -> &tokio::sync::Mutex<()> {
         self.snap_write.as_ref()
     }
@@ -272,7 +279,8 @@ impl Runtime {
 
     /// The fetch-on-demand coordinator (single-flight per
     /// `(provider, name, scope)`).
-    pub(crate) fn fetch_registry(&self) -> &crate::snapshot::SnapFetchRegistry {
+    #[cfg(feature = "snap")]
+    pub(crate) fn fetch_registry(&self) -> &crate::snap::SnapFetchRegistry {
         &self.fetches
     }
 
@@ -286,16 +294,19 @@ impl Runtime {
     /// registry. The registry is the authority for the secret check; the
     /// store write lands first so a restart replays exactly what a live
     /// engine serves.
+    #[cfg(feature = "snap")]
     pub(crate) async fn add_snap_provider(&self, spec: SnapProviderSpec) -> Result<()> {
-        crate::snapshot::add_provider(self, spec).await
+        crate::snap::add_provider(self, spec).await
     }
 
     /// Remove one provider registration after verifying its secret.
+    #[cfg(feature = "snap")]
     pub(crate) async fn remove_snap_provider(&self, provider: &str, secret: &str) -> Result<()> {
-        crate::snapshot::remove_provider(self, provider, secret).await
+        crate::snap::remove_provider(self, provider, secret).await
     }
 
     /// The persisted provider registrations, replayed on engine start.
+    #[cfg(feature = "snap")]
     pub(crate) fn snap_providers(
         &self,
     ) -> Arc<dyn crate::store::DbCollection<Item = SnapProvider>> {
@@ -750,6 +761,7 @@ impl Runtime {
         let package = Arc::new(Package::new());
         let shutdown = CancellationToken::new();
         let schema_cache = Arc::new(SchemaCache::new());
+        #[cfg(feature = "snap")]
         let snapshots = Arc::new(SnapRegistry::new());
         // The deterministic kernel host — the engine. It owns its own driver
         // task over the same key-value store, woken per operation, ticked for
@@ -785,9 +797,12 @@ impl Runtime {
             package,
             shutdown,
             schema_cache,
+            #[cfg(feature = "snap")]
             snapshots,
+            #[cfg(feature = "snap")]
             snap_write: Arc::new(tokio::sync::Mutex::new(())),
-            fetches: crate::snapshot::SnapFetchRegistry::new(),
+            #[cfg(feature = "snap")]
+            fetches: crate::snap::SnapFetchRegistry::new(),
             #[cfg(feature = "ui")]
             ui: Arc::new(crate::ui::UiRegistry::new()),
             workers,
@@ -1059,6 +1074,7 @@ mod tests {
         assert!(by_name(consts::ACT_ACTOR).is_none());
     }
 
+    #[cfg(feature = "snap")]
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial]
     async fn accessors_report_the_wired_components() {

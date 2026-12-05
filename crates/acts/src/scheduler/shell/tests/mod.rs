@@ -8193,6 +8193,7 @@ fn scope_vars_carry_the_run_variables_without_the_engine_facts() {
 
 /// A provider that never answers, under `on_missing = error`, fails the act
 /// where the expression needed the value — the run settles with the reason.
+#[cfg(feature = "snap")]
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 async fn effect_fails_when_the_provider_does_not_answer() {

@@ -37,18 +37,19 @@ The engine keeps the *policy* and the *registry* apart, in two crates:
   `set_user`, `del_user`, `user_names`, `get_user`. `Engine::acl()` hands back
   the installed one as `Arc<dyn AccessControl>`. `acts::UserPolicy` is the
   plain-data form of a user's grants, and `Principal::from_policy` compiles it.
-- **`acts-acl`** holds the shipped implementation: `acts_acl::UserAcl`, a
-  store-backed user registry and session store. Installing it is one call:
+- **`acts`'s `acl` feature** compiles in the shipped implementation: `UserAcl`
+  (`acts::acl::user`), a store-backed user registry and session store.
+  Installing it is one call:
 
 ```rust
 use acts::Engine;
-use acts_acl::AclUsers;
+use acts::AclUsers;
 
 let engine = Engine::builder().with_user_acl().start().await?;
 ```
 
 A registry built by hand goes in through `EngineBuilder::set_acl`, e.g.
-`Engine::builder().set_acl(Arc::new(acts_acl::UserAcl::new()))`; the trait is
+`Engine::builder().set_acl(Arc::new(acts::UserAcl::new()))`; the trait is
 public, so an embedder may install its own implementation instead.
 
 A **bare engine** — `Engine::builder().start()` with nothing installed — runs
@@ -57,7 +58,7 @@ anonymous principal, and `acl:login` is refused with "no user registry is
 installed in this engine". That is a deliberate default rather than a hole: an
 embedder that never installs a registry cannot be logged into, so nobody can
 become anyone, and nothing is served. `acts-server` installs
-`acts_acl::UserAcl` in its engine builder, so the shipped server is the
+`acts::UserAcl` in its engine builder, so the shipped server is the
 behaviour this chapter describes.
 
 `UserAcl` keeps two collections in the engine's own store, under prefixes of
@@ -73,10 +74,10 @@ rows use — the same backend, database lease and writer shards — so a restart
 keeps its users and its sessions. Only the sha256 digests of tokens are stored;
 the clear text exists in transit and in the client's own session file.
 
-The names and lifetimes the rest of this chapter uses are this crate's
-constants: `acts_acl::ADMIN_USER` (`admin`), `acts_acl::ADMIN_PASSWORD_ENV`
-(`ACTS_ADMIN_PASSWORD`), `acts_acl::ACCESS_TOKEN_TTL_SECS` (3600) and
-`acts_acl::REFRESH_TOKEN_TTL_SECS` (604800).
+The names and lifetimes the rest of this chapter uses are the `acl` feature's
+constants: `acts::ADMIN_USER` (`admin`), `acts::ADMIN_PASSWORD_ENV`
+(`ACTS_ADMIN_PASSWORD`), `acts::ACCESS_TOKEN_TTL_SECS` (3600) and
+`acts::REFRESH_TOKEN_TTL_SECS` (604800).
 
 ## Users, passwords and the builtin admin
 
@@ -86,7 +87,7 @@ A user is a row in the store (`acl:setuser` creates or updates it,
 `acl:getuser`/`acl:users` read it back). `acl:setuser`
 takes an `acts::UserSpec` — the same fields as below, where `None` means "leave
 this setting alone" and a list replaces the current one — and writes an
-`acts_acl::AclUser` row. `acl:getuser` answers the policy without the password
+`acts::AclUser` row. `acl:getuser` answers the policy without the password
 hashes: name, `enabled`, `allow`, `deny`, `patterns`, the number of
 passwords, and whether the user is unrestricted. A user carries:
 

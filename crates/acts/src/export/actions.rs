@@ -568,6 +568,7 @@ pub async fn apply_as(
         }
         // secure variables — registrations are control plane, the reply is
         // the provider's data-plane answer
+        #[cfg(feature = "snap")]
         "snap:add" => {
             let spec = crate::SnapProviderSpec::from_vars(&mut options).map_err(acl_error)?;
             engine
@@ -576,6 +577,7 @@ pub async fn apply_as(
                 .map(|_| json!(true))
                 .map_err(acl_error)
         }
+        #[cfg(feature = "snap")]
         "snap:rm" => {
             let provider = pop(&mut options, "provider")?;
             let secret = pop(&mut options, "secret")?;
@@ -589,6 +591,7 @@ pub async fn apply_as(
         // correlation; a replying principal whose own context names another
         // provider cannot serve it. No value is stored: the waiting
         // evaluation receives the data and seals it for itself.
+        #[cfg(feature = "snap")]
         "snap:reply" => {
             let req_id = pop(&mut options, "req_id")?;
             let data = options
@@ -609,6 +612,7 @@ pub async fn apply_as(
         }
         // The registrations, or one provider's registration. The secret hash
         // is never answered.
+        #[cfg(feature = "snap")]
         "snap:ls" => {
             let only = options.get::<String>("provider");
             let rows: Vec<JsonValue> = engine
@@ -631,6 +635,15 @@ pub async fn apply_as(
                 .collect();
             Ok(JsonValue::Array(rows))
         }
+        // The `snap` feature is compiled out: everything under `snap:` answers
+        // the same explicit refusal — a caller (the CLI, a channel client,
+        // the snap-provider example) must be told the engine carries no
+        // secure variables at all, not that it was denied.
+        #[cfg(not(feature = "snap"))]
+        name if name.starts_with("snap:") => Err(Error::Invalid(format!(
+            "the action '{name}' needs the snap feature, which this engine was not \
+             built with (rebuild with the 'snap' feature of the acts crate)"
+        ))),
         // access control — users and sessions are the store's, managed here
         name if name == crate::acl::ACTION_SETUSER => {
             let spec = options
@@ -890,6 +903,7 @@ mod tests {
         engine.close().await;
     }
 
+    #[cfg(feature = "snap")]
     #[tokio::test]
     async fn snap_add_ls_rm_roundtrip() {
         let engine = open_engine().await;
@@ -976,6 +990,7 @@ mod tests {
         engine.close().await;
     }
 
+    #[cfg(feature = "snap")]
     #[tokio::test]
     async fn snap_add_validates_its_payload() {
         let engine = open_engine().await;
@@ -1013,6 +1028,7 @@ mod tests {
         engine.close().await;
     }
 
+    #[cfg(feature = "snap")]
     #[tokio::test]
     async fn snap_reply_wakes_the_request_and_rejects_another_provider() {
         let engine = open_engine().await;
@@ -1073,6 +1089,7 @@ mod tests {
         engine.close().await;
     }
 
+    #[cfg(feature = "snap")]
     #[tokio::test]
     async fn snap_add_requires_the_deploy_grant() {
         let engine = acl_engine().await;
@@ -1109,8 +1126,8 @@ mod tests {
 
     /// Compile one caller's policy into a principal. These tests are about
     /// enforcement, so the identity is built here and now: the registry that
-    /// used to hold it — and the login that used to produce it — lives in
-    /// `acts-acl`.
+    /// holds real users — and the login that produces their tokens — is the
+    /// `acl` feature's, covered by `tests/acl_users.rs`.
     fn principal(policy: &crate::UserPolicy) -> crate::Principal {
         crate::Principal::from_policy(policy).unwrap()
     }

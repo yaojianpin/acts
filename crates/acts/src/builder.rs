@@ -61,18 +61,19 @@ impl EngineBuilder {
     }
 
     /// Install the engine's access control — the user registry and session
-    /// store. The shipped implementation is `acts_acl::UserAcl`, whose
-    /// `AclUsers` trait adds the one-call form to this builder:
+    /// store. The shipped implementation is `UserAcl` (the `acl` feature,
+    /// [`crate::acl::user`]), whose `AclUsers` trait adds the one-call form
+    /// to this builder:
     ///
     /// ```text
     /// use acts::Engine;
-    /// use acts_acl::AclUsers;
+    /// use acts::AclUsers;
     ///
     /// let engine = Engine::builder().with_user_acl().start();
     /// ```
     ///
-    /// (A crate outside this one cannot dev-depend on `acts-acl` without
-    /// forming a publish ring, so that example is not a doctest here.)
+    /// (The one-call form exists only when the engine is built with the
+    /// `acl` feature, so the example is not a doctest here.)
     ///
     /// A bare engine runs [`AnonymousAcl`](crate::AnonymousAcl): no users, no
     /// login, and no grant for any caller.

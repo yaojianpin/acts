@@ -250,7 +250,7 @@ Access control is always on, and it is no longer configured in the file: an
 `[acl]` section in `acts.toml` is ignored with a warning, and there is no config
 token, no role and no default role. The policy types (and the `AccessControl`
 port, `Engine::acl()`, `EngineBuilder::set_acl`) are in the `acts` crate; the
-shipped registry is `acts-acl`'s `UserAcl`, which this server installs in its
+shipped registry is the `acl` feature's `UserAcl`, which this server installs in its
 `engine_builder` (`Engine::builder().with_user_acl()`), keeping its rows in
 the server's own database. Users live in the store and are managed at runtime
 (`acl:setuser` and friends, driven by `acts-cli auth user …`), and every server

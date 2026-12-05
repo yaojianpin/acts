@@ -8,8 +8,7 @@ pub use fs_hardening::{
     ensure_dir_secure, ensure_file_secure, validate_dir_secure, validate_file_secure,
 };
 
-use acts::{ConfigLog, Engine, EngineBuilder, KvStore};
-use acts_acl::{AclOptions, UserAcl};
+use acts::{AclOptions, ConfigLog, Engine, EngineBuilder, KvStore, UserAcl};
 
 /// The engine configuration [`engine_builder`] reads. Re-exported because a
 /// caller of this crate builds the config before it can build the engine — the

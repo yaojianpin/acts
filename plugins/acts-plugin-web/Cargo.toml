@@ -27,9 +27,10 @@ tokio-rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 
 [dev-dependencies]
-# The SSE cases declare their own users: the registry is a separate crate, and
-# a bare engine refuses every `acl:*` action without it.
-acts-acl = { workspace = true }
+# The SSE cases declare their own users and the route tests cover the
+# `/api/snap` surface: without the `acl`/`snap` features a bare engine
+# refuses them.
+acts = { workspace = true, features = ["acl", "snap"] }
 toml = { workspace = true }
 # drive the real router in-process (`oneshot`) where a socket race would make
 # an assertion about *which* refusal flaky

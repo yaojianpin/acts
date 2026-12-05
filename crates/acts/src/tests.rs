@@ -796,6 +796,7 @@ fn engine_builder_set_store_duplicate() {
 
 /// A provider registration is update-only with the secret it was created
 /// with: the same secret may change the variable list; another is refused.
+#[cfg(feature = "snap")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn snap_registration_updates_require_the_same_secret() {
@@ -864,6 +865,7 @@ async fn snap_registration_updates_require_the_same_secret() {
 
 /// The registration persists in the `snap` collection and replays on start;
 /// removal verifies the secret and an unknown provider is `NotFound`.
+#[cfg(feature = "snap")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn snap_providers_persist_and_remove_with_the_secret() {

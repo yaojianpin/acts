@@ -11,9 +11,11 @@ version.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-acts-acl = { workspace = true }
 anyhow = { workspace = true }
-acts = { workspace = true }
+# the shipped user registry (`acts::acl::user`) and the secure-variable
+# registry (`acts::snap`): `[acl]` config, the login/session face and the
+# `snap:*` actions run on them
+acts = { workspace = true, features = ["acl", "snap"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 time = { version = "0.3.36", features = ["macros"] }

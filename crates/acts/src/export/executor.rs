@@ -209,8 +209,8 @@ mod tests {
 
     /// Compile one caller's policy into a principal: these tests are about
     /// enforcement, so the identity is built here and now — the registry that
-    /// used to hold it (and the login that used to produce it) lives in
-    /// `acts-acl`.
+    /// holds real users (and the login that produces their tokens) is the
+    /// `acl` feature's.
     fn principal(policy: &crate::UserPolicy) -> crate::Principal {
         crate::Principal::from_policy(policy).unwrap()
     }

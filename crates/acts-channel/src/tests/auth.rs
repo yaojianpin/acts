@@ -8,8 +8,8 @@
 
 use super::{server_addr, start_auth_server};
 use crate::{ActsChannel, SessionTokens, Vars};
+use acts::ACCESS_TOKEN_TTL_SECS;
 use acts::{Engine, UserSpec};
-use acts_acl::ACCESS_TOKEN_TTL_SECS;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tonic::Code;

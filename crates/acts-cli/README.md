@@ -42,7 +42,7 @@ Type `help` inside the session to list the available subcommands.
 ## Authentication
 
 Users live in the server's store and are managed at runtime — the shipped
-registry is `acts-acl`'s `UserAcl`, installed by `acts-server` on its engine
+registry is the `acl` feature's `UserAcl`, installed by `acts-server` on its engine
 builder — and a server that has one starts with the builtin `admin` (password
 from `ACTS_ADMIN_PASSWORD`, or generated and printed to the log once on the
 first start of a fresh store). A server whose engine carries no registry

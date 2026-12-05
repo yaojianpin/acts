@@ -511,7 +511,7 @@ async fn unrestricted_engine() -> Engine {
 /// An engine with the store-backed registry and one user per
 /// `(name, password, allow)` entry.
 async fn engine_with_users(users: &[(&str, &str, &[&str])]) -> Engine {
-    use acts_acl::AclUsers;
+    use acts::AclUsers;
 
     let engine = Engine::builder().with_user_acl().start().await.unwrap();
     for (name, password, allow) in users {
@@ -1152,7 +1152,7 @@ async fn sse_honors_explicit_filters() {
 /// malformed header does not crash the middleware.
 #[tokio::test(flavor = "multi_thread")]
 async fn http_auth_accepts_both_bearer_spellings() {
-    use acts_acl::AclUsers;
+    use acts::AclUsers;
 
     let port = free_port();
     let table: toml::Table = toml::from_str(&format!("[web]\nport = {port}\n")).unwrap();
@@ -2082,7 +2082,7 @@ fn minimal_self_signed_pair() -> (String, String) {
 
 /// A plugin server on a free port, with a user that may read models.
 async fn server_with_web(extra_web: &str) -> (acts::Engine, u16, String) {
-    use acts_acl::AclUsers;
+    use acts::AclUsers;
 
     let port = free_port();
     let table: toml::Table = toml::from_str(&format!("[web]\nport = {port}\n{extra_web}")).unwrap();

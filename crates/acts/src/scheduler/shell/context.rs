@@ -130,8 +130,9 @@ impl Context {
     /// cache. `None` when the acting execution's authority (its own sealed
     /// policy, else the run owner's) names no provider or the entry has
     /// expired; the next prepare re-resolves it.
+    #[cfg(feature = "snap")]
     pub(crate) fn snap_var(&self, name: &str) -> Option<Vars> {
-        crate::snapshot::direct_value(self, &self.proc.acting_scope(), name)
+        crate::snap::direct_value(self, &self.proc.acting_scope(), name)
     }
 
     /// The stable idempotency key of the effect this call is executing, when
@@ -288,6 +289,7 @@ impl Context {
     /// durable state.
     pub async fn prepare(&self) -> Result<()> {
         self.init_vars(&self.task());
+        #[cfg(feature = "snap")]
         self.runtime.env().resolve(self).await?;
         Ok(())
     }
@@ -338,10 +340,12 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "snap")]
+    use crate::MissingParamAction;
     use crate::scheduler::core::model::task_graph::TaskId;
     use crate::scheduler::shell::scope::ScopeSpec;
     use crate::store::MemoryStore;
-    use crate::{Config, MissingParamAction, Vars, model::Workflow};
+    use crate::{Config, Vars, model::Workflow};
 
     fn new_runtime(config: &Config) -> Arc<Runtime> {
         Runtime::new(config, Some(Arc::new(MemoryStore::new()))).unwrap()
@@ -456,6 +460,7 @@ mod tests {
         assert!(ctx.get_env::<String>("ACTS_SURELY_MISSING_KEY").is_none());
     }
 
+    #[cfg(feature = "snap")]
     fn provider_owner(provider: &str, extra: &[(&str, &str)]) -> crate::ScopePolicy {
         let mut context =
             std::collections::BTreeMap::from([("provider".to_string(), provider.to_string())]);
@@ -471,6 +476,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "snap")]
     async fn register_profile(
         runtime: &Arc<Runtime>,
         on_missing: MissingParamAction,
@@ -490,6 +496,7 @@ mod tests {
     /// Task data and the owner context are not secure-variable sources: the
     /// resolved value lives only in the snap cache, so a run that merely
     /// carries `profile` still asks the provider.
+    #[cfg(feature = "snap")]
     #[tokio::test]
     async fn task_data_and_owner_context_do_not_seed_the_snap_cache() {
         let runtime = new_runtime(&Config::default());
@@ -525,6 +532,7 @@ mod tests {
     }
 
     /// `token` is a credential, not a variable, even when a provider lists it.
+    #[cfg(feature = "snap")]
     #[tokio::test]
     async fn a_credential_is_never_a_snap_variable() {
         let runtime = new_runtime(&Config::default());
@@ -554,6 +562,7 @@ mod tests {
 
     /// A fetch reply lands in the snap cache; a timeout folds into the
     /// provider's `on_missing`.
+    #[cfg(feature = "snap")]
     #[tokio::test]
     async fn a_fetch_reply_is_cached_and_a_timeout_follows_on_missing() {
         let runtime = new_runtime(&Config::default());
@@ -604,6 +613,7 @@ mod tests {
 
     /// An unregistered provider, or a variable the provider does not list,
     /// resolves nothing — the ordinary unknown-variable path.
+    #[cfg(feature = "snap")]
     #[tokio::test]
     async fn an_unregistered_provider_or_variable_is_skipped() {
         let runtime = new_runtime(&Config::default());
@@ -630,6 +640,7 @@ mod tests {
     /// The reference gate: a variable the act's declaration never names is
     /// not resolved at all — a missing provider answer under `on_missing =
     /// error` does not fail the prepare.
+    #[cfg(feature = "snap")]
     #[tokio::test]
     async fn an_unreferenced_variable_is_skipped_entirely() {
         let runtime = new_runtime(&Config::default());
@@ -650,6 +661,7 @@ mod tests {
 
     /// `$profile_1` is not a reference to `profile`: a prefix collision must
     /// not resolve the shorter name.
+    #[cfg(feature = "snap")]
     #[tokio::test]
     async fn a_prefix_collision_is_not_a_reference() {
         let runtime = new_runtime(&Config::default());
@@ -669,6 +681,7 @@ mod tests {
 
     /// A value already in the snap cache is not re-resolved by a second
     /// prepare of the same run.
+    #[cfg(feature = "snap")]
     #[tokio::test]
     async fn a_cached_value_wins_for_the_whole_evaluation() {
         let runtime = new_runtime(&Config::default());
@@ -678,7 +691,7 @@ mod tests {
             ctx.proc.id(),
             "t1",
             "profile",
-            &crate::snapshot::scope_identity(&ctx.proc.acting_scope()),
+            &crate::snap::scope_identity(&ctx.proc.acting_scope()),
             Vars::new().with("name", "first"),
             std::time::Duration::from_secs(60),
         );
@@ -696,6 +709,7 @@ mod tests {
     /// token and business scope — never the run owner's. An execution
     /// nobody's action created keeps the run owner's, and one requester's
     /// cached answer is not visible to the other.
+    #[cfg(feature = "snap")]
     #[tokio::test]
     async fn a_pushed_act_fetches_as_its_requester() {
         let runtime = new_runtime(&Config::default());
@@ -712,7 +726,7 @@ mod tests {
         runtime.add_snap_provider(t2).await.unwrap();
 
         let pusher = provider_owner("t2", &[("tenant", "t2")]);
-        let scope = crate::snapshot::user_scope(&pusher).to_string();
+        let scope = crate::snap::user_scope(&pusher).to_string();
         let req_id = runtime.fetch_registry().preannounce(
             "t2",
             "profile",

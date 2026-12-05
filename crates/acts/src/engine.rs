@@ -97,9 +97,9 @@ impl Engine {
     }
 
     /// The engine's access control. A bare engine runs [`AnonymousAcl`]: no
-    /// users, no sessions, and no grant for any caller — install
-    /// `acts-acl`'s `UserAcl` (see [`EngineBuilder::set_acl`]) for users,
-    /// login and sessions.
+    /// users, no sessions, and no grant for any caller — install the shipped
+    /// `UserAcl` (the `acl` feature; see [`EngineBuilder::set_acl`]) for
+    /// users, login and sessions.
     pub fn acl(&self) -> Arc<dyn AccessControl> {
         self.acl.clone()
     }
@@ -219,12 +219,14 @@ impl Engine {
     /// serve — the twin of `snap:add`. The registration persists in the
     /// `snap` collection and replays on engine start; the supplied secret is
     /// hashed, and the same secret is required to update or remove it.
+    #[cfg(feature = "snap")]
     pub async fn register_snap(&self, spec: crate::SnapProviderSpec) -> crate::Result<()> {
         self.runtime.add_snap_provider(spec).await
     }
 
     /// Remove one secure-variable provider after verifying its secret — the
     /// twin of `snap:rm`.
+    #[cfg(feature = "snap")]
     pub async fn remove_snap(&self, provider: &str, secret: &str) -> crate::Result<()> {
         self.runtime.remove_snap_provider(provider, secret).await
     }
@@ -456,7 +458,8 @@ impl Engine {
         // replay into the in-memory registry, so a restart does not
         // silently un-register every variable (the cache itself rebuilds
         // from the message bus or the next fetch).
-        crate::snapshot::load_snaps(&self.runtime).await?;
+        #[cfg(feature = "snap")]
+        crate::snap::load_snaps(&self.runtime).await?;
         tracing::info!(phase = "building");
 
         // A registry that manages users also gates the fetch requests: a
