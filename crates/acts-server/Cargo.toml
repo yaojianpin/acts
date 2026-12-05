@@ -32,9 +32,15 @@ acts-package-javascript = { workspace = true }
 acts-plugin-grpc = { workspace = true }
 acts-plugin-web = { workspace = true }
 acts-plugin-nats = { workspace = true }
-acts-store = { workspace = true, features = ["sled", "sqlite", "postgres", "rocksdb"] }
+acts-plugin-ui = { workspace = true }
+acts-store = { workspace = true, features = [
+    "sled",
+    "sqlite",
+    "postgres",
+    "rocksdb",
+] }
 [dev-dependencies]
-acts = { workspace = true, features = ["test-utils"] }
+acts = { workspace = true, features = ["test-utils", "ui"] }
 async-nats = { workspace = true }
 async-trait = { workspace = true }
 toml = { workspace = true }

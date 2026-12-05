@@ -1145,7 +1145,8 @@ pub fn engine_builder(
     let mut builder = Engine::builder()
         .set_acl(Arc::new(acl))
         .set_config(config)
-        .set_store(store);
+        .set_store(store)
+        .add_plugin(&acts_plugin_ui::UiPlugin::new());
     if plugins.grpc {
         builder = builder.add_plugin(&acts_plugin_grpc::GrpcPlugin::new());
     }
