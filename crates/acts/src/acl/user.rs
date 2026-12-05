@@ -137,7 +137,7 @@ static ACL_CONFIG: LazyLock<AclConfig> = LazyLock::new(|| {
     let max_sessions = env_num::<usize>("ACTS_ACL_MAX_SESSIONS", 0);
     AclConfig {
         // the OWASP starting point; a budgeted deployment raises these (see
-        // the crate README) and the parameters travel inside every PHC
+        // the crate docs) and the parameters travel inside every PHC
         // string, so existing hashes keep verifying
         argon2_m: env_num("ACTS_ARGON2_M_KIB", 19_456),
         argon2_t: env_num("ACTS_ARGON2_T", 2),
