@@ -1,9 +1,15 @@
 //! The A2UI v1.0 provider for the engine's declared step UI
 //! ([`acts::model::Step::ui`], `doc/design/ui.md`).
 //!
-//! The plugin converts a step's declaration into the A2UI agent-to-renderer
-//! message stream (`createSurface` → `updateComponents` → `updateDataModel`)
-//! and answers the act's end with `deleteSurface`. Two declaration shapes:
+//! The plugin owns everything dialect-shaped about a declared ui: it reads
+//! the act's raw ui source (`Step.ui` inline, or a declaration stored in
+//! the engine's ui data store — the `ui_datas` collection on the same store
+//! every collection shares — named by the ui package's `data` param),
+//! resolves the `${{ }}` templates against the act's scope, turns the
+//! declaration into the A2UI agent-to-renderer message stream
+//! (`createSurface` → `updateComponents` → `updateDataModel`), sends it on
+//! the `type: "ui"` subscription stream and answers the act's end with
+//! `deleteSurface`. Two declaration shapes:
 //!
 //! - **simple** — `components` (+ optional `catalogId`/`sendDataModel`/
 //!   `theme`/`dataModel`): the provider wraps them into the three envelopes,
@@ -18,9 +24,9 @@
 //! under that id (the kernel routes a `ui` declaration to the provider
 //! named by the step's `uses`), and the parser both refer to.
 //!
-//! `dataSource` entries are fetched engine-side (static at render, lazy per
-//! `ui:data`) under the [`UiConfig`] egress contract ([`http`]): host
-//! allowlist, private addresses refused by default, redirects off by
+//! `dataSource` entries are fetched here, in the plugin (static at render,
+//! lazy per `ui:data`) under the [`UiConfig`] egress contract ([`http`]):
+//! host allowlist, private addresses refused by default, redirects off by
 //! default, bounded timeouts and body sizes, JSON-only answers.
 //!
 //! Note on third-party implementations: the official Agent SDK
@@ -43,12 +49,14 @@
 //! ```
 
 mod http;
+mod message;
 mod package;
 mod provider;
 mod spec;
+mod template;
 
-use acts::{ActPlugin, Engine, MessageState, UiContext, UiProvider, envelope_messages};
-use serde_json::{Value as JsonValue, json};
+use acts::{ActPlugin, Engine, MessageState, UiContext, UiProvider, UiRequest, UiSource};
+use serde_json::json;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -56,18 +64,22 @@ use std::{
 
 /// The package id of the a2ui UI package (`acts.ui.a2ui`) — and the name the
 /// [`A2uiProvider`] registers under. One name for the catalog entry and its
-/// parser: the kernel routes a declaration that names no `provider` to
-/// `acts::ui::DEFAULT_PROVIDER`, which is this id, so the package a client
-/// lists and the parser the `ui` JSON reaches are the same registration.
+/// parser: the kernel routes a declaration to the provider named by the
+/// step's `uses`, so the package a client lists and the parser the `ui`
+/// JSON reaches are the same registration.
 pub const PACKAGE_ID: &str = "acts.ui.a2ui";
 
 pub use http::UiConfig;
+pub use message::{WIRE_ENVELOPE, WIRE_OPTIONS, WIRE_PROVIDER, WIRE_SURFACE};
 pub use package::A2uiPackage;
 pub use provider::A2uiProvider;
 pub use spec::{BASIC_CATALOG, validate_envelope};
 
-/// The plugin: registers the [`A2uiProvider`] in `prepare` and watches the
-/// acts it rendered, so a settled act closes its surface.
+/// The plugin: registers the [`A2uiProvider`] and the ui data store
+/// ([`UiDataAccess`]) in `prepare`, and watches the acts it rendered, so a
+/// settled act closes its surface. Stored declarations live in the engine's
+/// `ui_datas` collection; a ui step's params pick one with
+/// `{ "data": "<id>" }` instead of declaring inline on `Step.ui`.
 #[derive(Clone, Default)]
 pub struct UiPlugin {
     config: UiConfig,
@@ -83,8 +95,8 @@ impl UiPlugin {
         Self { config }
     }
 
-    fn provider(&self, rendered: Rendered) -> A2uiProvider {
-        A2uiProvider::new(self.config.clone(), rendered)
+    fn provider(&self, rendered: provider::Rendered, engine: Engine) -> A2uiProvider {
+        A2uiProvider::new(self.config.clone(), rendered, engine)
     }
 }
 
@@ -96,7 +108,10 @@ type Rendered = Arc<Mutex<HashMap<String, String>>>;
 impl ActPlugin for UiPlugin {
     async fn prepare(&self, engine: &Engine) -> acts::Result<()> {
         let rendered: Rendered = Arc::default();
-        engine.register_ui(Arc::new(self.provider(rendered.clone())))?;
+        // the provider holds the engine: it sends the `ui:fetch` render
+        // stream itself (the kernel only gates the request and hands over
+        // the act's raw ui source)
+        engine.register_ui(Arc::new(self.provider(rendered.clone(), engine.clone())))?;
         // the catalog entry: the `acts.ui.a2ui` package whose id is the
         // provider's registration name (the two cannot drift apart)
         engine.add_package::<A2uiPackage>();
@@ -115,10 +130,10 @@ impl ActPlugin for UiPlugin {
                     return;
                 }
                 let key = format!("{}/{}", e.pid, e.tid);
-                let Some(surface) = rendered.lock().unwrap().remove(&key) else {
+                let Some(_surface) = rendered.lock().unwrap().remove(&key) else {
                     return;
                 };
-                let provider = A2uiProvider::bare(config);
+                let provider = A2uiProvider::bare(config, engine.clone());
                 let ctx = UiContext {
                     pid: e.pid.clone(),
                     tid: e.tid.clone(),
@@ -131,13 +146,21 @@ impl ActPlugin for UiPlugin {
                     assignee: e.assignee.clone(),
                     rn: e.rn.clone(),
                     inputs: Default::default(),
-                    ui: json!({}),
+                    source: UiSource {
+                        ui: None,
+                        params: json!({}),
+                    },
                     args: Default::default(),
                 };
-                if let Some(messages) =
-                    close_messages(provider.close(&ctx).await, provider.name(), &surface, &ctx)
-                {
-                    engine.emit_ui(&messages);
+                // the provider sends the removal stream itself; a failed
+                // close must not kill the engine's message pump
+                if let Err(error) = provider.fetch(&ctx, UiRequest::Close).await {
+                    tracing::warn!(
+                        pid = %e.pid,
+                        tid = %e.tid,
+                        error = %error,
+                        "the a2ui close failed"
+                    );
                 }
             }
         });
@@ -157,38 +180,6 @@ fn is_terminal_state(state: MessageState) -> bool {
             | MessageState::Submitted
             | MessageState::Removed
     )
-}
-
-/// Turn a provider `close` answer into the terminal `type: "ui"` messages:
-/// `Ok(envelopes)` → one message per envelope (`state=completed`), an error
-/// → `None` (logged by the caller) — a failed close must not kill the
-/// engine's message pump.
-fn close_messages(
-    result: acts::Result<Vec<JsonValue>>,
-    provider: &str,
-    surface: &str,
-    ctx: &UiContext,
-) -> Option<Vec<acts::Message>> {
-    match result {
-        Ok(envelopes) if !envelopes.is_empty() => Some(envelope_messages(
-            ctx,
-            provider,
-            surface,
-            &envelopes,
-            MessageState::Completed,
-            "close",
-        )),
-        Ok(_) => None,
-        Err(error) => {
-            tracing::warn!(
-                pid = %ctx.pid,
-                tid = %ctx.tid,
-                error = %error,
-                "the a2ui close failed"
-            );
-            None
-        }
-    }
 }
 
 #[cfg(test)]

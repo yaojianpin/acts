@@ -271,6 +271,7 @@ pub(crate) struct Workers {
     /// path consults the parked act's provider for the schema its
     /// declaration derives (see [`Self::ui_registry`]). Attached by the
     /// serving assembly after construction.
+    #[cfg(feature = "ui")]
     ui_registry: Arc<parking_lot::RwLock<Option<Arc<crate::ui::UiRegistry>>>>,
     /// The timers' failure state and cleanup counters (see [`TimerGuards`]):
     /// the host owns them so `scheduler_health` answers every loop — the four
@@ -525,6 +526,7 @@ impl Workers {
                 caps: Arc::new(parking_lot::RwLock::new(ports)),
                 deliver: Arc::new(tokio::sync::Notify::new()),
                 timer_guider: Arc::new(parking_lot::RwLock::new(None)),
+                #[cfg(feature = "ui")]
                 ui_registry: Arc::new(parking_lot::RwLock::new(None)),
                 timer_guards: Arc::new(TimerGuards::new()),
                 reported: Arc::new(parking_lot::Mutex::new(ReportedRuns::default())),
@@ -681,15 +683,17 @@ impl Workers {
     }
 
     /// Attach the ui registry: the decision path then consults the parked
-    /// act's provider for the schema its declaration derives
-    /// ([`UiProvider::decision_schema`]). Attached by the serving assembly
+    /// act's provider for the schema its ui source derives
+    /// ([`UiProvider::schema`]). Attached by the serving assembly
     /// (see [`Runtime::new`]); a bare kernel host runs without one and no
     /// decision is schema-checked.
+    #[cfg(feature = "ui")]
     pub(crate) fn attach_ui_registry(&self, registry: Arc<crate::ui::UiRegistry>) {
         *self.ui_registry.write() = Some(registry);
     }
 
     /// The attached ui registry, if any.
+    #[cfg(feature = "ui")]
     pub(crate) fn ui_registry(&self) -> Option<Arc<crate::ui::UiRegistry>> {
         self.ui_registry.read().clone()
     }

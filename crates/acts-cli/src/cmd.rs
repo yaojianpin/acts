@@ -10,6 +10,7 @@ pub mod proc;
 pub mod snap;
 pub mod status;
 pub mod task;
+pub mod ui;
 
 use crate::client;
 use act::ActArgs;
@@ -25,6 +26,7 @@ use proc::ProcArgs;
 use serde::{Serialize, de::DeserializeOwned};
 use snap::SnapshotArgs;
 use task::TaskArgs;
+use ui::UiArgs;
 
 #[derive(Debug, Parser)]
 #[command(name = "act")]
@@ -54,6 +56,10 @@ pub enum Commands {
     Event(EventArgs),
     #[command(about = "execute snap commands")]
     Snap(SnapshotArgs),
+    #[command(
+        about = "publish and manage ui declarations (needs an engine built with the ui feature)"
+    )]
+    Ui(UiArgs),
     #[command(
         about = "show the server's status: memory, cpu, storage, processes, health and config"
     )]
@@ -215,6 +221,9 @@ impl<'a> CommandRunner<'a> {
             }
             Commands::Snap(args) => {
                 snap::process(self, &args.command).await?;
+            }
+            Commands::Ui(args) => {
+                ui::process(self, &args.command).await?;
             }
             Commands::Status(_) => {
                 status::process(self).await?;

@@ -4,48 +4,76 @@
 //! step's `uses` id names the package *and* the [`UiProvider`] registered
 //! under that same id (the kernel routes a declaration to that provider;
 //! the shipped dialect is the `acts.ui.a2ui` package, `acts-plugin-ui`,
-//! whose Irq run-as parks the act). The provider's envelopes go back to the
-//! clients as `type: "ui"` messages. A client asks with the `ui:fetch`
-//! action (`{ pid, tid }`); a lazy data source asks with `ui:data`
-//! (`{ pid, tid, source, args }`). Both share one authorization gate: an
-//! explicit grant on the action, or being the act's owner / active
-//! delegatee (see `doc/design/ui.md`).
+//! whose Irq run-as parks the act).
 //!
-//! The kernel never interprets the provider's payload: it only hands the
-//! `dataSource` subtree over untouched (the provider templates it itself —
-//! lazy sources resolve per `ui:data` call against the caller's `args`),
-//! resolves `${{ }}` templates across the rest against the act's scope,
-//! wraps each envelope in a message and emits it (`emit_req` — a
-//! `type: "ui"` message is a transient render payload, not an acked
-//! workflow event).
+//! The kernel is the gate and the router, nothing more: it authenticates
+//! the caller, reads the act's raw [`UiSource`] — the inline declaration
+//! `Step.ui` plus the step's package params, both unresolved — and hands it
+//! to the provider. Everything dialect-shaped is the provider's: reading
+//! the declaration (a dialect may keep declarations in its own store and
+//! let `params` name one by id), the `${{ }}` template resolution against
+//! the act scope, the envelope stream and its emission
+//! ([`UiProvider::fetch`] sends through [`crate::Engine::emit_ui`]). This
+//! module carries no parsing at all; the shipped provider (`acts-plugin-ui`)
+//! owns the templates and the wire shape.
+//!
+//! A client asks with the `ui:fetch` action (`{ pid, tid }`); a lazy data
+//! source asks with `ui:data` (`{ pid, tid, source, args }`). Both share
+//! one authorization gate: an explicit grant on the action, or being the
+//! act's owner / active delegatee (see `doc/design/ui.md`). The envelopes
+//! reach clients as `type: "ui"` messages ([`MESSAGE_TYPE`]) — a transient
+//! render payload, not an acked workflow event.
 
 use crate::{
-    ActError, Engine, Message, MessageState, Principal, Vars,
+    ActError, Engine, Principal, Vars,
     scheduler::shell::{Assign, Assignment, Delegation},
     utils::{self, Id},
 };
 use parking_lot::RwLock;
-use serde_json::{Map, Value as JsonValue, json};
+use serde_json::Value as JsonValue;
 use std::{collections::HashMap, sync::Arc};
 
-/// The message type the envelopes ride.
+/// The message type the provider envelopes ride. The delivery gates key on
+/// it (the fetch-request gate and the channel's resource gate), so the
+/// vocabulary stays kernel-side even though every ui *behavior* is a
+/// plugin's.
 pub const MESSAGE_TYPE: &str = "ui";
 
-/// The declaration key holding the provider's named data sources. The
-/// kernel leaves the whole subtree un-resolved: the lazy sources resolve
-/// per `ui:data` call against the caller's `args`, which only the provider
-/// sees (it templates them itself, see `acts-plugin-ui`).
-pub const DATA_SOURCE_KEY: &str = "dataSource";
+// The two primitives a provider needs to speak the `type: "ui"` wire: every
+// envelope message carries a fresh id and a timestamp. (The rest of
+// `crate::utils` stays private.)
+pub use crate::utils::{shortid, time::timestamp};
 
-/// Wire keys of a `type: "ui"` message's `inputs`.
-pub const WIRE_PROVIDER: &str = "provider";
-pub const WIRE_SURFACE: &str = "surfaceId";
-pub const WIRE_ENVELOPE: &str = "ui";
-pub const WIRE_OPTIONS: &str = "options";
+/// What the kernel hands a provider about one act's ui: the raw pieces, no
+/// interpretation. `ui` is the step's inline declaration (`Step.ui`); the
+/// step's `params` ride beside it — a dialect that stores declarations
+/// itself (see `acts-plugin-ui`'s ui data store) reads its data id from
+/// there, an inline dialect reads `ui`. Neither is resolved: the provider
+/// templates both itself.
+#[derive(Clone, Debug)]
+pub struct UiSource {
+    /// the step's inline declaration (`Step.ui`), unresolved
+    pub ui: Option<JsonValue>,
+    /// the step's package params, unresolved
+    pub params: JsonValue,
+}
+
+/// The request a provider's `fetch` answers: the `ui:fetch` render of the
+/// act's ui source, one lazy `ui:data` source (the caller's args ride
+/// [`UiContext::args`]), or the terminal close of a rendered surface.
+#[derive(Clone, Debug)]
+pub enum UiRequest {
+    /// `ui:fetch` — render the act's ui source and send the envelope stream.
+    Fetch,
+    /// `ui:data` — the value of one named data source, request-reply.
+    Data { source: String },
+    /// The act's end — a dialect with surfaces answers its removal stream
+    /// (a2ui: `deleteSurface`) and sends it (`state: completed`).
+    Close,
+}
 
 /// What a provider renders from: the act's identity, its assignment and its
-/// scope, plus the declaration (`${{ }}` resolved; the `dataSource` subtree
-/// left for the provider to template against [`Self::args`]).
+/// scope, plus the raw [`UiSource`] and the `ui:data` caller's args.
 #[derive(Clone, Debug)]
 pub struct UiContext {
     /// process id
@@ -71,50 +99,55 @@ pub struct UiContext {
     pub rn: Option<String>,
     /// the act's own scope data (resolved inputs included), private keys out
     pub inputs: Vars,
-    /// the declaration: `dataSource` left for the provider, `${{ }}` resolved
-    pub ui: JsonValue,
-    /// the `ui:data` caller's args; empty for render and close
+    /// the raw ui source: the inline declaration plus the package params
+    pub source: UiSource,
+    /// the `ui:data` caller's args; empty for fetch and close
     pub args: Vars,
 }
 
-/// One installed UI dialect. `render` answers the request pipeline; `close`
-/// answers the act's end; `data` answers a lazy source. Every envelope is
-/// provider-native JSON — the kernel only wraps and emits it.
+/// One installed UI dialect. `fetch` answers the request pipeline (renders
+/// *and* sends); `data` answers a lazy source; `close` answers the act's
+/// end. Every envelope is provider-native JSON — the kernel never
+/// interprets one.
 #[async_trait::async_trait]
 pub trait UiProvider: Send + Sync {
     /// The registration name — the step's `uses` id routes to it.
     fn name(&self) -> &str;
 
     /// The JSON Schema a client's decision (`act:complete` / `act:submit`)
-    /// must satisfy, derived from `declaration` — the dynamic layout is the
-    /// contract: the buttons' `action.event.context` bindings name the
-    /// submitted keys, the value bindings and literals name their shapes.
-    /// The kernel validates the decision payload against this before
-    /// anything durable exists; a violating decision is refused (`400`) and
-    /// the act keeps waiting, so the submitter corrects the form. `None` =
-    /// no opinion (any well-named payload passes).
-    async fn schema(&self, declaration: &JsonValue) -> Option<JsonValue> {
-        let _ = declaration;
+    /// must satisfy, derived from the raw [`UiSource`] under the act run's
+    /// own resource (`rn` — a stored declaration scoped to a foreign
+    /// resource derives no schema, the fetch gate refuses it first) — the
+    /// dynamic layout is the contract: the buttons' `action.event.context`
+    /// bindings name the submitted keys, the value bindings and literals
+    /// name their shapes. The kernel validates the decision payload against
+    /// this before anything durable exists; a violating decision is refused
+    /// (`400`) and the act keeps waiting, so the submitter corrects the
+    /// form. `None` = no opinion (any well-named payload passes).
+    async fn schema(&self, _source: &UiSource, _rn: Option<&str>) -> Option<JsonValue> {
         None
     }
 
-    /// The envelopes a `ui:fetch` for `(pid, tid)` answers with. A provider
-    /// that produces nothing must fail instead of returning an empty stream.
-    async fn render(&self, ctx: &UiContext) -> crate::Result<Vec<JsonValue>>;
+    /// The answer for the `request`: a [`UiRequest::Fetch`] renders the
+    /// act's ui source and sends the envelopes on the `type: "ui"`
+    /// subscription stream (one message per envelope, through
+    /// [`crate::Engine::emit_ui`]), then returns the reply metadata — the
+    /// envelopes themselves never ride the reply, so every client watching
+    /// the act sees the same ordered render. A [`UiRequest::Data`] answers
+    /// one lazy source's value (the caller's args ride
+    /// [`UiContext::args`]); the value is the reply (A2UI's
+    /// `agentFunctionResponse` pairing). A [`UiRequest::Close`] answers the
+    /// act's end — a dialect with surfaces sends its removal stream
+    /// (a2ui: `deleteSurface`, `state: completed`). A render that produces
+    /// nothing must fail instead of answering an empty stream; a source the
+    /// provider does not declare does not exist (`NotFound`).
+    async fn fetch(&self, ctx: &UiContext, request: UiRequest) -> crate::Result<JsonValue>;
 
     /// The envelopes the act's end answers with; empty by default. A dialect
-    /// with surfaces returns its removal message here (a2ui: `deleteSurface`).
+    /// with surfaces returns its removal message here (a2ui:
+    /// `deleteSurface`); the terminal watcher emits them.
     async fn close(&self, _ctx: &UiContext) -> crate::Result<Vec<JsonValue>> {
         Ok(Vec::new())
-    }
-
-    /// The value of one lazy data source (`ui:data`). The default refuses:
-    /// a source the provider does not declare does not exist.
-    async fn data(&self, ctx: &UiContext, source: &str, _args: &Vars) -> crate::Result<JsonValue> {
-        Err(ActError::NotFound(format!(
-            "the ui of step '{}' declares no data source '{source}'",
-            ctx.name
-        )))
     }
 }
 
@@ -169,152 +202,161 @@ impl std::fmt::Debug for UiRegistry {
     }
 }
 
-/// Wrap one envelope per message. `inputs.options` carries `pid`/`tid` so a
-/// client can subscribe with glob filters (`channel.rs` matches custom
-/// options against exactly this map); `inputs.a2ui` is the envelope itself.
-pub fn envelope_messages(
-    ctx: &UiContext,
-    provider: &str,
-    surface: &str,
-    envelopes: &[JsonValue],
-    state: MessageState,
-    name: &str,
-) -> Vec<Message> {
-    envelopes
-        .iter()
-        .map(|envelope| {
-            let mut message = Message {
-                id: utils::shortid(),
-                r#type: MESSAGE_TYPE.to_string(),
-                name: name.to_string(),
-                pid: ctx.pid.clone(),
-                tid: ctx.tid.clone(),
-                nid: ctx.nid.clone(),
-                mid: ctx.mid.clone(),
-                state,
-                timestamp: utils::time::timestamp(),
-                // The delivery gate answers a `type: "ui"` envelope exactly
-                // like a workflow message: the act's people see it, and a
-                // subject holding the run's resource grant sees it. A render
-                // prepared for one caller is therefore never leaked to a
-                // subscriber the resource policy does not admit.
-                rn: ctx.rn.clone(),
-                owner: ctx.owner.clone(),
-                assignee: ctx.assignee.clone(),
-                ..Default::default()
-            };
-            message.inputs.set(WIRE_PROVIDER, provider);
-            message.inputs.set(WIRE_SURFACE, surface);
-            message.inputs.set(WIRE_ENVELOPE, envelope.clone());
-            // the pid/tid map the channel's custom-options glob matches, so a
-            // client subscribes to exactly this act's render stream
-            message
-                .inputs
-                .set(WIRE_OPTIONS, json!({ "pid": ctx.pid, "tid": ctx.tid }));
-
-            message
-        })
-        .collect()
-}
-
-/// Resolve `${{ }}` templates across a declaration. Strings keep their type
-/// when the whole value is one template; embedded templates resolve into the
-/// string. A template the scope cannot answer fails the request (`400`) — a
-/// half-rendered surface is worse than none.
-///
-/// Public for providers: a provider that owns part of the declaration (the
-/// a2ui `dataSource` subtree, which the kernel leaves un-resolved) templates
-/// that part itself against its own scope — plain scope names plus an
-/// `args` object for the caller's `ui:data` args.
-pub fn resolve_templates(
-    value: &JsonValue,
-    scope: &[(String, String)],
-) -> crate::Result<JsonValue> {
-    match value {
-        JsonValue::String(text) => expand_string(text, scope),
-        JsonValue::Array(items) => items
-            .iter()
-            .map(|item| resolve_templates(item, scope))
-            .collect::<crate::Result<Vec<_>>>()
-            .map(JsonValue::Array),
-        JsonValue::Object(map) => {
-            let mut out = Map::with_capacity(map.len());
-            for (key, item) in map {
-                out.insert(key.clone(), resolve_templates(item, scope)?);
-            }
-            Ok(JsonValue::Object(out))
-        }
-        other => Ok(other.clone()),
-    }
-}
-
-fn expand_string(text: &str, scope: &[(String, String)]) -> crate::Result<JsonValue> {
-    // A whole-string template resolves to the expression's own value.
-    if let Some(expr) = utils::get_expr(text) {
-        return evaluate_scope_expr(&expr, scope).ok_or_else(|| {
-            ActError::Action(format!(
-                "the ui template '{text}' does not resolve against the act scope"
-            ))
-        });
-    }
-    if !text.contains("${{") {
-        return Ok(JsonValue::String(text.to_string()));
-    }
-    // Embedded templates resolve into the string, left to right.
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("${{") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 3..];
-        let Some(end) = after.find("}}") else {
-            // unterminated: keep the rest literally
-            out.push_str(&rest[start..]);
-            return Ok(JsonValue::String(out));
-        };
-        let expr = after[..end].trim();
-        let value = evaluate_scope_expr(expr, scope).ok_or_else(|| {
-            ActError::Action(format!(
-                "the ui template '{text}' contains an expression '{expr}' that does \
-                 not resolve against the act scope"
-            ))
-        })?;
-        match value {
-            JsonValue::String(text) => out.push_str(&text),
-            other => out.push_str(&other.to_string()),
-        }
-        rest = &after[end + 2..];
-    }
-    out.push_str(rest);
-    Ok(JsonValue::String(out))
-}
-
-/// Evaluate one expression against the scope chain (nearest first): the
-/// variables read by their plain scope names. `None` when the expression
-/// does not compile, names nothing the scope holds, or has no JSON value.
-pub(crate) fn evaluate_scope_expr(expr: &str, scope: &[(String, String)]) -> Option<JsonValue> {
-    let program = acts_expr::Expr::compile(expr).ok()?;
-    let mut context = acts_expr::Context::new();
-    for (name, raw) in scope {
-        // a string decision input is stored bare (`dev box`), everything else
-        // JSON text — decode tolerantly instead of dropping the name
-        let value = serde_json::from_str::<JsonValue>(raw)
-            .unwrap_or_else(|_| JsonValue::String(raw.clone()));
-        context.set(name.as_str(), acts_expr::Value::from(value));
-    }
-    program.eval(&context).ok()?.to_json().ok()
-}
-
 fn pop_str(options: &mut Vars, key: &str) -> crate::Result<String> {
     options
         .pop::<String>(key)
         .ok_or_else(|| ActError::Action(format!("{key} is required")))
 }
 
-/// Everything the pipeline needs after the gate: the routed provider, the
-/// surface id it addresses and the context it renders from.
+/// Whether a resource pattern covers a resource name — the same matcher the
+/// delivery gates use (`orders:*` covers `orders:eu`). Public for
+/// providers: the fetch gate matches a stored declaration's `rn` against
+/// the run's model `rn`.
+pub fn resource_matches(pattern: &str, rn: &str) -> bool {
+    let is_glob = pattern
+        .bytes()
+        .any(|b| matches!(b, b'*' | b'?' | b'[' | b'{'));
+    if !is_glob {
+        return pattern == rn;
+    }
+    globset::Glob::new(pattern)
+        .map(|glob| glob.compile_matcher().is_match(rn))
+        .unwrap_or(false)
+}
+
+/// The ui data store the `ui:publish`/`ui:get`/`ui:rm` actions answer
+/// through: the engine's `ui_datas` collection ([`crate::data::UiData`]),
+/// the same store mechanism every collection shares. The kernel checks the
+/// action grant and the `rn` scope before dispatching; this type parses the
+/// action options and performs the row operation — one entry, shaped like
+/// the operations in the action table: the caller's principal, the action
+/// name, the raw options — the reply is what the action puts on the wire.
+#[derive(Clone)]
+pub struct UiAccess {
+    store: std::sync::Arc<crate::Store>,
+}
+
+impl UiAccess {
+    pub fn new(store: std::sync::Arc<crate::Store>) -> Self {
+        Self { store }
+    }
+
+    pub async fn action(
+        &self,
+        _principal: &Principal,
+        name: &str,
+        mut options: Vars,
+    ) -> crate::export::actions::Ret {
+        use crate::export::actions::Error;
+        let ui_data = self.store.ui_data();
+        match name {
+            crate::acl::ACTION_UI_PUBLISH => {
+                let id = options
+                    .pop::<String>("id")
+                    .ok_or_else(|| Error::Invalid("id is required".to_string()))?;
+                let provider = options
+                    .pop::<String>("provider")
+                    .ok_or_else(|| Error::Invalid("'provider' is required".to_string()))?;
+                let name = options.pop::<String>("name").unwrap_or_else(|| id.clone());
+                let desc = options.pop::<String>("desc").unwrap_or_default();
+                let rn = options.pop::<String>("rn");
+                let declaration = options
+                    .pop::<JsonValue>("declaration")
+                    .ok_or_else(|| Error::Invalid("'declaration' is required".to_string()))?;
+                let now = utils::time::time_millis();
+                let row = crate::data::UiData {
+                    id: id.clone(),
+                    name,
+                    desc,
+                    provider,
+                    rn,
+                    data: declaration.to_string(),
+                    create_time: now,
+                    update_time: now,
+                    ..Default::default()
+                };
+                let found = ui_data
+                    .find(&id)
+                    .await
+                    .map_err(|err| Error::Internal(err.to_string()))?;
+                match found {
+                    // a replace keeps the row's original create time: the
+                    // identity is the id, the content is what changed
+                    Some(existing) => {
+                        ui_data
+                            .upsert(&crate::data::UiData {
+                                create_time: existing.create_time,
+                                ..row
+                            })
+                            .await
+                            .map_err(|err| Error::Internal(err.to_string()))?;
+                    }
+                    None => {
+                        ui_data
+                            .create(&row)
+                            .await
+                            .map_err(|err| Error::Internal(err.to_string()))?;
+                    }
+                }
+                Ok(serde_json::json!({ "id": id, "stored": true }))
+            }
+            crate::acl::ACTION_UI_GET => {
+                let id = options
+                    .pop::<String>("id")
+                    .ok_or_else(|| Error::Invalid("id is required".to_string()))?;
+                let row = ui_data
+                    .find(&id)
+                    .await
+                    .map_err(|err| Error::Internal(err.to_string()))?;
+                let Some(row) = row else {
+                    return Err(Error::NotFound(format!(
+                        "no ui data is stored under '{id}'"
+                    )));
+                };
+                let declaration: JsonValue = serde_json::from_str(&row.data).map_err(|err| {
+                    Error::Invalid(format!(
+                        "the ui data '{id}' carries a broken declaration: {err}"
+                    ))
+                })?;
+                Ok(serde_json::json!({
+                    "id": id,
+                    "name": row.name,
+                    "desc": row.desc,
+                    "provider": row.provider,
+                    "rn": row.rn,
+                    "declaration": declaration,
+                }))
+            }
+            crate::acl::ACTION_UI_RM => {
+                let id = options
+                    .pop::<String>("id")
+                    .ok_or_else(|| Error::Invalid("id is required".to_string()))?;
+                let removed = ui_data
+                    .delete(&id)
+                    .await
+                    .map_err(|err| Error::Internal(err.to_string()))?;
+                Ok(serde_json::json!({ "id": id, "removed": removed }))
+            }
+            other => Err(Error::Invalid(format!(
+                "the ui data action '{other}' does not exist"
+            ))),
+        }
+    }
+}
+
+/// Whether a caller's resource scope covers `rn` — `None` claims no
+/// resource. The same rule a model deploy answers to.
+pub(crate) fn covers_rn(principal: &Principal, rn: &Option<String>) -> bool {
+    match rn {
+        None => true,
+        Some(rn) => principal.scope_policy().allows_rn(rn),
+    }
+}
+
+/// Everything the pipeline needs after the gate: the routed provider and the
+/// context it renders from.
 pub(crate) struct PreparedUi {
     pub provider: Arc<dyn UiProvider>,
-    pub surface: String,
     pub ctx: UiContext,
 }
 
@@ -392,7 +434,9 @@ pub(crate) async fn prepare(
             )));
         }
     }
-    // the durable row carries the declaration and the names
+    // the durable row carries the declaration, the names and the params —
+    // handed over raw: what is a ui source and what is a template in it is
+    // the provider's reading, not the kernel's
     let row_id = Id::new(pid, tid).id();
     let task_row = store
         .tasks()
@@ -405,34 +449,16 @@ pub(crate) async fn prepare(
                 "the act '{pid}/{tid}' carries a broken node: {error}"
             ))
         })?;
-    let Some(declared) = node_data.content.ui() else {
-        return Err(ActError::NotFound(format!(
-            "the step '{}' declares no ui",
-            node_data.id
-        )));
-    };
-
     // the package key is the UI provider name
-    let Some(provider) = node_data.content.uses() else {
+    let Some(provider_name) = node_data.content.uses() else {
         return Err(ActError::NotFound(format!(
             "the step '{}' declares no uses",
             node_data.id
         )));
     };
-
-    let mut spec = declared.clone();
-    let data_sources = spec
-        .as_object_mut()
-        .and_then(|map| map.remove(DATA_SOURCE_KEY));
-    let scope = crate::scheduler::shell::facts::scope_vars(&snapshot, &task);
-    let mut spec = resolve_templates(&spec, &scope)?;
-    if let (Some(map), Some(raw)) = (spec.as_object_mut(), data_sources) {
-        map.insert(DATA_SOURCE_KEY.to_string(), raw);
-    }
-    let provider = runtime
-        .ui_registry()
-        .get(&provider)
-        .ok_or_else(|| ActError::NotFound(format!("no ui provider '{provider}' is registered")))?;
+    let provider = runtime.ui_registry().get(&provider_name).ok_or_else(|| {
+        ActError::NotFound(format!("no ui provider '{provider_name}' is registered"))
+    })?;
     let mid = store
         .procs()
         .find(pid)
@@ -451,9 +477,11 @@ pub(crate) async fn prepare(
         .ok()
         .flatten()
         .map(|model| model.rn);
-    // the act's scope as its inputs: the merged, public names the templates
-    // resolved against, back as values. A string decision input is stored
-    // bare (`dev box`) — decode tolerantly instead of dropping the name.
+    // the act's scope as its inputs: the merged, public names the provider's
+    // templates resolve against, back as values. A string decision input is
+    // stored bare (`dev box`) — decode tolerantly instead of dropping the
+    // name.
+    let scope = crate::scheduler::shell::facts::scope_vars(&snapshot, &task);
     let mut inputs = Vars::new();
     for (name, raw) in &scope {
         let value = serde_json::from_str::<JsonValue>(raw)
@@ -472,20 +500,18 @@ pub(crate) async fn prepare(
         assignee: assignment.as_ref().map(|a| a.assignee.clone()),
         rn,
         inputs,
-        ui: spec,
+        source: UiSource {
+            ui: node_data.content.ui().cloned(),
+            params: node_data.content.params(),
+        },
         args,
     };
-    Ok(PreparedUi {
-        provider,
-        surface: format!("{pid}/{tid}"),
-        ctx,
-    })
+    Ok(PreparedUi { provider, ctx })
 }
 
-/// `ui:fetch { pid, tid }`: render the act's declared UI and emit each
-/// envelope as a `type: "ui"` message. The reply is metadata only — the
-/// envelopes themselves flow on the subscription stream, so every client
-/// watching the act sees the same ordered render.
+/// `ui:fetch { pid, tid }`: the gate, then the provider. The provider
+/// renders the act's ui source and sends the envelopes on the `type: "ui"`
+/// stream itself; its return value is the action's reply (metadata only).
 pub(crate) async fn fetch(
     engine: &Engine,
     principal: &Principal,
@@ -502,36 +528,15 @@ pub(crate) async fn fetch(
         Vars::new(),
     )
     .await?;
-    let envelopes = prepared.provider.render(&prepared.ctx).await?;
-    if envelopes.is_empty() {
-        return Err(ActError::Action(format!(
-            "the ui provider '{}' returned no envelopes",
-            prepared.provider.name()
-        )));
-    }
-    let messages = envelope_messages(
-        &prepared.ctx,
-        prepared.provider.name(),
-        &prepared.surface,
-        &envelopes,
-        MessageState::Created,
-        "render",
-    );
-    let runtime = engine.runtime();
-    let emitter = runtime.emitter();
-    for message in &messages {
-        emitter.emit_req(message);
-    }
-    Ok(json!({
-        "provider": prepared.provider.name(),
-        "surfaceId": prepared.surface,
-        "envelopes": messages.len(),
-    }))
+    prepared
+        .provider
+        .fetch(&prepared.ctx, UiRequest::Fetch)
+        .await
 }
 
-/// `ui:data { pid, tid, source, args? }`: one lazy source's value. The value
-/// rides the reply (A2UI's `agentFunctionResponse` pairing) — the renderer
-/// writes it into its own surface data model.
+/// `ui:data { pid, tid, source, args? }`: the gate, then the provider — the
+/// same `fetch` entry, the request naming the lazy source. The value rides
+/// the reply (A2UI's `agentFunctionResponse` pairing).
 pub(crate) async fn data(
     engine: &Engine,
     principal: &Principal,
@@ -547,21 +552,24 @@ pub(crate) async fn data(
         crate::acl::ACTION_UI_DATA,
         &pid,
         &tid,
-        args.clone(),
+        args,
     )
     .await?;
-    let value = prepared
+    prepared
         .provider
-        .data(&prepared.ctx, &source, &args)
-        .await?;
-    Ok(json!({ "value": value }))
+        .fetch(&prepared.ctx, UiRequest::Data { source })
+        .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::actions::apply_as;
-    use crate::{ActPackage, ActPackageCatalog, ActPackageDefinition, ActRunAs, Config, Workflow};
+    use crate::utils::{self, shortid};
+    use crate::{
+        ActPackage, ActPackageCatalog, ActPackageDefinition, ActRunAs, ChannelOptions, Config,
+        Message, MessageState as State, Workflow, testing::FlowFixture,
+    };
     use serde_json::json;
     use std::time::Duration;
 
@@ -579,8 +587,8 @@ mod tests {
             self.name
         }
 
-        async fn render(&self, _ctx: &UiContext) -> crate::Result<Vec<JsonValue>> {
-            Ok(vec![json!({"version": "1.0"})])
+        async fn fetch(&self, _ctx: &UiContext, _request: UiRequest) -> crate::Result<JsonValue> {
+            Ok(json!({}))
         }
     }
 
@@ -601,156 +609,6 @@ mod tests {
         assert!(format!("{registry:?}").contains("providers: 1"));
     }
 
-    // ----- template resolution -----
-
-    fn scope(entries: &[(&str, JsonValue)]) -> Vec<(String, String)> {
-        entries
-            .iter()
-            .map(|(name, value)| (name.to_string(), value.to_string()))
-            .collect()
-    }
-
-    #[test]
-    fn ui_whole_string_templates_keep_their_type() {
-        let scope = scope(&[("amount", json!(800)), ("flag", json!(true))]);
-        assert_eq!(
-            resolve_templates(&json!("${{ amount + 1 }}"), &scope).unwrap(),
-            json!(801)
-        );
-        assert_eq!(
-            resolve_templates(&json!("${{ flag }}"), &scope).unwrap(),
-            json!(true)
-        );
-    }
-
-    #[test]
-    fn ui_embedded_templates_resolve_into_the_string() {
-        let scope = scope(&[("amount", json!(800)), ("actor", json!("alice"))]);
-        assert_eq!(
-            resolve_templates(&json!("total ${{ amount }} by ${{ actor }}"), &scope).unwrap(),
-            json!("total 800 by alice")
-        );
-    }
-
-    #[test]
-    fn ui_nested_values_and_literals_pass_through() {
-        let scope = scope(&[("amount", json!(800))]);
-        let value = json!({
-            "list": ["${{ amount }}", 2, null],
-            "map": { "text": "no template", "amount": "${{ amount }}" },
-            "number": 5,
-            "flag": false,
-        });
-        assert_eq!(
-            resolve_templates(&value, &scope).unwrap(),
-            json!({
-                "list": [800, 2, serde_json::Value::Null],
-                "map": { "text": "no template", "amount": 800 },
-                "number": 5,
-                "flag": false,
-            })
-        );
-    }
-
-    #[test]
-    fn ui_an_unresolvable_template_fails_the_request() {
-        let scope = scope(&[("amount", json!(800))]);
-        let error = resolve_templates(&json!("${{ missing }}"), &scope).unwrap_err();
-        assert!(error.to_string().contains("does not resolve"));
-        let error = resolve_templates(&json!("prefix ${{ missing }}"), &scope).unwrap_err();
-        assert!(error.to_string().contains("does not resolve"));
-    }
-
-    #[test]
-    fn ui_an_unterminated_template_stays_literal() {
-        let scope = scope(&[("amount", json!(800))]);
-        assert_eq!(
-            resolve_templates(&json!("oops ${{ amount"), &scope).unwrap(),
-            json!("oops ${{ amount")
-        );
-    }
-
-    #[test]
-    fn ui_the_evaluator_reads_what_the_scope_holds() {
-        let scope = vec![
-            ("amount".to_string(), json!(800).to_string()),
-            (
-                "#assignment".to_string(),
-                json!({"owner":"alice"}).to_string(),
-            ),
-            (utils::consts::TASK_COST.to_string(), json!(5).to_string()),
-        ];
-        // the evaluator reads every name the scope holds; the private-key
-        // filtering is the merge's job (facts::scope_vars), tested in the
-        // kernel's own suite
-        assert_eq!(evaluate_scope_expr("amount", &scope), Some(json!(800)));
-        assert_eq!(evaluate_scope_expr("amount > 1", &scope), Some(json!(true)));
-        assert_eq!(evaluate_scope_expr("#cost", &scope), Some(json!(5)));
-        assert_eq!(
-            evaluate_scope_expr("#assignment", &scope),
-            Some(json!({"owner": "alice"}))
-        );
-    }
-
-    // ----- wire shape -----
-
-    #[test]
-    fn ui_envelope_messages_carry_the_routing_and_the_envelope() {
-        let ctx = UiContext {
-            pid: "p1".to_string(),
-            tid: "t1".to_string(),
-            nid: "approve".to_string(),
-            mid: "m1".to_string(),
-            name: "approve".to_string(),
-            state: "interrupted".to_string(),
-            uses: None,
-            owner: Some("alice".to_string()),
-            assignee: Some("alice".to_string()),
-            rn: Some("orders:eu".to_string()),
-            inputs: Vars::new(),
-            ui: json!({}),
-            args: Vars::new(),
-        };
-        let messages = envelope_messages(
-            &ctx,
-            "test.provider",
-            "p1/t1",
-            &[json!({"one": 1}), json!({"two": 2})],
-            MessageState::Created,
-            "render",
-        );
-        assert_eq!(messages.len(), 2);
-        for (index, message) in messages.iter().enumerate() {
-            assert_eq!(message.r#type, "ui");
-            assert_eq!(message.name, "render");
-            assert_eq!(message.state, MessageState::Created);
-            assert_eq!(message.pid, "p1");
-            assert_eq!(message.tid, "t1");
-            assert_eq!(message.nid, "approve");
-            assert_eq!(message.mid, "m1");
-            // the delivery gate's facts ride the message
-            assert_eq!(message.rn.as_deref(), Some("orders:eu"));
-            assert_eq!(message.owner.as_deref(), Some("alice"));
-            assert_eq!(message.assignee.as_deref(), Some("alice"));
-            assert_eq!(
-                message.inputs.get::<String>(WIRE_PROVIDER).unwrap(),
-                "test.provider"
-            );
-            assert_eq!(message.inputs.get::<String>(WIRE_SURFACE).unwrap(), "p1/t1");
-            let envelope: JsonValue = message.inputs.get(WIRE_ENVELOPE).unwrap();
-            assert_eq!(
-                envelope,
-                if index == 0 {
-                    json!({"one": 1})
-                } else {
-                    json!({"two": 2})
-                }
-            );
-        }
-        // distinct message ids
-        assert_ne!(messages[0].id, messages[1].id);
-    }
-
     #[test]
     fn ui_a_missing_payload_key_is_a_caller_error() {
         let mut options = Vars::new().with("pid", "p1");
@@ -758,11 +616,206 @@ mod tests {
         assert_eq!(pop_str(&mut options, "pid").unwrap(), "p1");
     }
 
+    // ----- the ui data store actions -----
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ui_publish_get_rm_round_trip_through_the_sink() {
+        let engine = Engine::builder().start().await.unwrap();
+        let principal = Principal::unrestricted();
+
+        let reply = apply_as(
+            &engine,
+            &principal,
+            crate::acl::ACTION_UI_PUBLISH,
+            Vars::new()
+                .with("id", "expense")
+                .with("provider", "test.ui.dialect")
+                .with("name", "expense form")
+                .with("declaration", json!({"components": [{"id": "root"}]})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, json!({"id": "expense", "stored": true}));
+
+        let reply = apply_as(
+            &engine,
+            &principal,
+            crate::acl::ACTION_UI_GET,
+            Vars::new().with("id", "expense"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["name"], "expense form");
+        assert_eq!(reply["declaration"]["components"], json!([{"id": "root"}]));
+        assert_eq!(reply["rn"], serde_json::Value::Null);
+
+        // a replace keeps the id, swaps the content
+        apply_as(
+            &engine,
+            &principal,
+            crate::acl::ACTION_UI_PUBLISH,
+            Vars::new()
+                .with("id", "expense")
+                .with("provider", "test.ui.dialect")
+                .with("declaration", json!({"envelopes": []})),
+        )
+        .await
+        .unwrap();
+        let reply = apply_as(
+            &engine,
+            &principal,
+            crate::acl::ACTION_UI_GET,
+            Vars::new().with("id", "expense"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["declaration"]["envelopes"], json!([]));
+
+        // a publish without a declaration is a caller error
+        let error = apply_as(
+            &engine,
+            &principal,
+            crate::acl::ACTION_UI_PUBLISH,
+            Vars::new()
+                .with("id", "no-declaration")
+                .with("provider", "test.ui.dialect"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("'declaration' is required"),
+            "{error:?}"
+        );
+
+        // an unknown id is a get NotFound and a rm that removed nothing
+        let error = apply_as(
+            &engine,
+            &principal,
+            crate::acl::ACTION_UI_GET,
+            Vars::new().with("id", "nope"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, crate::export::actions::Error::NotFound(_)),
+            "{error:?}"
+        );
+        let reply = apply_as(
+            &engine,
+            &principal,
+            crate::acl::ACTION_UI_RM,
+            Vars::new().with("id", "expense"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, json!({"id": "expense", "removed": true}));
+        // a second rm names nothing: the row is gone, and the answer says so
+        let error = apply_as(
+            &engine,
+            &principal,
+            crate::acl::ACTION_UI_RM,
+            Vars::new().with("id", "expense"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, crate::export::actions::Error::NotFound(_)),
+            "{error:?}"
+        );
+    }
+
+    /// The row's `rn` binds the caller's resource scope: publish with an
+    /// `rn` the caller does not govern is refused, and a foreign row cannot
+    /// be read, overwritten or removed — the same rule a model deploy
+    /// answers to.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ui_data_actions_are_bound_by_the_row_resource() {
+        let engine = Engine::builder().start().await.unwrap();
+        let owner = scoped_principal("owner", &["ui:publish", "ui:get", "ui:rm"], &["orders:*"]);
+        let stranger =
+            scoped_principal("stranger", &["ui:publish", "ui:get", "ui:rm"], &["other:*"]);
+
+        // the owner publishes into its resource
+        let reply = apply_as(
+            &engine,
+            &owner,
+            crate::acl::ACTION_UI_PUBLISH,
+            Vars::new()
+                .with("id", "orders-form")
+                .with("provider", "test.ui.dialect")
+                .with("rn", "orders:eu")
+                .with("declaration", json!({"components": []})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, json!({"id": "orders-form", "stored": true}));
+
+        // claiming a foreign resource is refused at publish time
+        let error = apply_as(
+            &engine,
+            &stranger,
+            crate::acl::ACTION_UI_PUBLISH,
+            Vars::new()
+                .with("id", "foreign")
+                .with("provider", "test.ui.dialect")
+                .with("rn", "orders:eu")
+                .with("declaration", json!({})),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, crate::export::actions::Error::Denied(_)),
+            "{error:?}"
+        );
+
+        // the row cannot be read, overwritten or removed outside its resource
+        for action in [
+            crate::acl::ACTION_UI_GET,
+            crate::acl::ACTION_UI_PUBLISH,
+            crate::acl::ACTION_UI_RM,
+        ] {
+            let mut options = Vars::new().with("id", "orders-form");
+            if action == crate::acl::ACTION_UI_PUBLISH {
+                options.set("declaration", json!({"components": []}));
+            }
+            let error = apply_as(&engine, &stranger, action, options)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, crate::export::actions::Error::Denied(_)),
+                "{action}: {error:?}"
+            );
+        }
+
+        // the owner reads and removes its own row
+        let reply = apply_as(
+            &engine,
+            &owner,
+            crate::acl::ACTION_UI_GET,
+            Vars::new().with("id", "orders-form"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["rn"], "orders:eu");
+        let reply = apply_as(
+            &engine,
+            &owner,
+            crate::acl::ACTION_UI_RM,
+            Vars::new().with("id", "orders-form"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, json!({"id": "orders-form", "removed": true}));
+    }
+
     // ----- pipeline on a live engine -----
 
-    use crate::{ChannelOptions, MessageState as State, testing::FlowFixture};
-
+    /// The scripted provider stands in for the plugin: its `fetch` wraps the
+    /// envelopes into `type: "ui"` messages and sends them through the
+    /// engine, exactly the way `acts-plugin-ui` does — the kernel under test
+    /// is the gate and the delivery machinery around that.
     struct ScriptedProvider {
+        engine: Engine,
         envelopes: Vec<JsonValue>,
     }
 
@@ -772,26 +825,66 @@ mod tests {
             TEST_PACKAGE
         }
 
-        async fn render(&self, ctx: &UiContext) -> crate::Result<Vec<JsonValue>> {
-            let _ = ctx;
-            Ok(self.envelopes.clone())
-        }
-
-        async fn close(&self, _ctx: &UiContext) -> crate::Result<Vec<JsonValue>> {
-            Ok(vec![json!({"kind": "delete"})])
-        }
-
-        async fn data(
-            &self,
-            _ctx: &UiContext,
-            source: &str,
-            args: &Vars,
-        ) -> crate::Result<JsonValue> {
-            if source != "items" {
-                return Err(ActError::NotFound(format!("no source '{source}'")));
+        async fn fetch(&self, ctx: &UiContext, request: UiRequest) -> crate::Result<JsonValue> {
+            match request {
+                UiRequest::Fetch => {
+                    let messages = ui_messages(ctx, self.name(), &self.envelopes);
+                    let count = messages.len();
+                    self.engine.emit_ui(&messages);
+                    Ok(json!({
+                        "provider": self.name(),
+                        "surfaceId": format!("{}/{}", ctx.pid, ctx.tid),
+                        "envelopes": count,
+                    }))
+                }
+                UiRequest::Data { source } => {
+                    if source != "items" {
+                        return Err(ActError::NotFound(format!("no source '{source}'")));
+                    }
+                    Ok(json!({
+                        "value": {
+                            "parent": ctx.args.get::<String>("parent").unwrap_or_default(),
+                        }
+                    }))
+                }
+                UiRequest::Close => Ok(json!({ "closed": true })),
             }
-            Ok(json!({"parent": args.get::<String>("parent").unwrap_or_default()}))
         }
+    }
+
+    /// The plugin's wire shape in miniature: one message per envelope, the
+    /// routing facts and the `options` glob map on `inputs`. (The real
+    /// builder lives in `acts-plugin-ui`; the kernel tests only need
+    /// messages that route.)
+    fn ui_messages(ctx: &UiContext, provider: &str, envelopes: &[JsonValue]) -> Vec<Message> {
+        let surface = format!("{}/{}", ctx.pid, ctx.tid);
+        envelopes
+            .iter()
+            .map(|envelope| {
+                let mut message = Message {
+                    id: shortid(),
+                    r#type: MESSAGE_TYPE.to_string(),
+                    name: "render".to_string(),
+                    pid: ctx.pid.clone(),
+                    tid: ctx.tid.clone(),
+                    nid: ctx.nid.clone(),
+                    mid: ctx.mid.clone(),
+                    state: State::Created,
+                    timestamp: utils::time::timestamp(),
+                    rn: ctx.rn.clone(),
+                    owner: ctx.owner.clone(),
+                    assignee: ctx.assignee.clone(),
+                    ..Default::default()
+                };
+                message.inputs.set("provider", provider);
+                message.inputs.set("surfaceId", surface.as_str());
+                message.inputs.set("ui", envelope.clone());
+                message
+                    .inputs
+                    .set("options", json!({ "pid": ctx.pid, "tid": ctx.tid }));
+                message
+            })
+            .collect()
     }
 
     #[derive(Clone, Debug, Default)]
@@ -905,6 +998,7 @@ mod tests {
 
         engine
             .register_ui(Arc::new(ScriptedProvider {
+                engine: engine.clone(),
                 envelopes: vec![json!({"n": 1}), json!({"n": 2})],
             }))
             .unwrap();
@@ -929,7 +1023,7 @@ mod tests {
         while seen.len() < 2 {
             let message = rx.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(message.r#type, "ui");
-            seen.push(message.inputs.get::<JsonValue>(WIRE_ENVELOPE).unwrap());
+            seen.push(message.inputs.get::<JsonValue>("ui").unwrap());
         }
         assert_eq!(seen, vec![json!({"n": 1}), json!({"n": 2})]);
         assert!(other_rx.recv_timeout(Duration::from_millis(200)).is_err());
@@ -942,16 +1036,22 @@ mod tests {
     #[derive(Debug)]
     struct GateAcl;
 
-    fn scoped_policy(name: &str, patterns: &[&str]) -> crate::Principal {
+    /// A principal with its own action grants and its own resource scope —
+    /// the shape a real ACL account has.
+    fn scoped_principal(name: &str, allow: &[&str], patterns: &[&str]) -> crate::Principal {
         crate::Principal::from_policy(&crate::UserPolicy {
             name: name.to_string(),
             enabled: true,
-            allow: Vec::new(),
+            allow: allow.iter().map(|a| a.to_string()).collect(),
             deny: Vec::new(),
             patterns: patterns.iter().map(|p| (*p).to_string()).collect(),
             context: Default::default(),
         })
         .unwrap()
+    }
+
+    fn scoped_policy(name: &str, patterns: &[&str]) -> crate::Principal {
+        scoped_principal(name, &[], patterns)
     }
 
     #[async_trait::async_trait]
@@ -1046,6 +1146,7 @@ mod tests {
         let mut fixture = FlowFixture::deploy_on(engine.clone(), &ui_workflow()).await;
         engine
             .register_ui(Arc::new(ScriptedProvider {
+                engine: engine.clone(),
                 envelopes: vec![json!({"n": 1})],
             }))
             .unwrap();
@@ -1095,7 +1196,7 @@ mod tests {
         assert_eq!(message.r#type, "ui");
         assert_eq!(message.rn.as_deref(), Some("orders:eu"));
         assert_eq!(message.owner.as_deref(), Some("alice"));
-        let envelope: JsonValue = message.inputs.get(WIRE_ENVELOPE).unwrap();
+        let envelope: JsonValue = message.inputs.get("ui").unwrap();
         assert_eq!(envelope, json!({"n": 1}));
 
         assert!(
@@ -1111,6 +1212,7 @@ mod tests {
         let engine = fixture.engine();
         engine
             .register_ui(Arc::new(ScriptedProvider {
+                engine: engine.clone(),
                 envelopes: vec![json!({"n": 1})],
             }))
             .unwrap();
@@ -1166,7 +1268,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn ui_a_step_without_ui_and_an_unregistered_provider_are_not_found() {
+    async fn ui_an_unregistered_provider_is_not_found() {
         let engine = Engine::builder()
             .add_package::<UiTestPackage>()
             .start()
@@ -1192,28 +1294,6 @@ mod tests {
             matches!(&error, ActError::NotFound(message) if message.contains("no ui provider")),
             "{error:?}"
         );
-
-        // registered provider, but the act's step declares no ui
-        engine
-            .register_ui(Arc::new(ScriptedProvider {
-                envelopes: vec![json!({"n": 1})],
-            }))
-            .unwrap();
-        fixture.next(&pid, &approved.tid).await.unwrap();
-        let created = fixture.wait_created("plain").await;
-        let error = crate::ui::fetch(
-            engine,
-            &principal,
-            Vars::new()
-                .with("pid", pid.as_str())
-                .with("tid", created.tid.as_str()),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(&error, ActError::NotFound(message) if message.contains("declares no ui")),
-            "{error:?}"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1222,6 +1302,7 @@ mod tests {
         let engine = fixture.engine();
         engine
             .register_ui(Arc::new(ScriptedProvider {
+                engine: engine.clone(),
                 envelopes: vec![json!({"n": 1})],
             }))
             .unwrap();
@@ -1256,13 +1337,17 @@ mod tests {
         assert!(matches!(error, ActError::NotFound(_)), "{error:?}");
     }
 
+    /// The context the gate assembles is the provider's whole world: the raw
+    /// source (unresolved — the `${{ }}` stays), the decoded scope inputs,
+    /// the delivery facts and the caller's args.
     #[tokio::test(flavor = "multi_thread")]
     async fn ui_data_answers_the_lazy_source_and_the_context_sees_the_scope() {
         let (fixture, pid, tid) = waiting_fixture().await;
         let engine = fixture.engine();
         let principal = Principal::unrestricted();
 
-        type Captured = Arc<std::sync::Mutex<Option<(JsonValue, Option<String>, Option<i64>)>>>;
+        type Captured =
+            Arc<std::sync::Mutex<Option<(JsonValue, JsonValue, Option<String>, Option<i64>)>>>;
         let seen: Captured = Arc::default();
         struct Capture(Captured);
         #[async_trait::async_trait]
@@ -1270,24 +1355,29 @@ mod tests {
             fn name(&self) -> &str {
                 TEST_PACKAGE
             }
-            async fn render(&self, ctx: &UiContext) -> crate::Result<Vec<JsonValue>> {
-                *self.0.lock().unwrap() = Some((
-                    ctx.ui.clone(),
-                    ctx.owner.clone(),
-                    ctx.inputs.get::<i64>("amount"),
-                ));
-                Ok(vec![json!({"n": 1})])
-            }
-            async fn data(
-                &self,
-                _ctx: &UiContext,
-                source: &str,
-                _args: &Vars,
-            ) -> crate::Result<JsonValue> {
-                if source != "items" {
-                    return Err(ActError::NotFound(format!("no source '{source}'")));
+            async fn fetch(&self, ctx: &UiContext, request: UiRequest) -> crate::Result<JsonValue> {
+                match request {
+                    UiRequest::Fetch => {
+                        *self.0.lock().unwrap() = Some((
+                            ctx.source.ui.clone().unwrap(),
+                            ctx.source.params.clone(),
+                            ctx.owner.clone(),
+                            ctx.inputs.get::<i64>("amount"),
+                        ));
+                        Ok(json!({}))
+                    }
+                    UiRequest::Data { source } => {
+                        if source != "items" {
+                            return Err(ActError::NotFound(format!("no source '{source}'")));
+                        }
+                        Ok(json!({
+                            "value": {
+                                "parent": ctx.args.get::<String>("parent").unwrap_or_default(),
+                            }
+                        }))
+                    }
+                    UiRequest::Close => Ok(json!({ "closed": true })),
                 }
-                Ok(json!({"parent": "dept-1"}))
             }
         }
         engine.register_ui(Arc::new(Capture(seen.clone()))).unwrap();
@@ -1301,8 +1391,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let (ui, owner, amount) = seen.lock().unwrap().clone().unwrap();
-        assert_eq!(ui["dataModel"]["amount"], json!(800));
+        let (ui, params, owner, amount) = seen.lock().unwrap().clone().unwrap();
+        // raw: the declaration reaches the provider exactly as the model
+        // wrote it — templating is the provider's job
+        assert_eq!(ui["dataModel"]["amount"], json!("${{ amount }}"));
+        assert_eq!(params, json!({}));
         assert_eq!(owner.as_deref(), Some("alice"));
         assert_eq!(amount, Some(800));
 
@@ -1335,133 +1428,5 @@ mod tests {
             matches!(&error, ActError::NotFound(message) if message.contains("no source")),
             "{error:?}"
         );
-    }
-
-    /// The kernel's completion contract, end to end through the ui pipeline:
-    /// a string decision input reaches the next act's `${{ ... }}`
-    /// template. `dev box` used to be stored bare and every strict JSON
-    /// decode silently skipped the name, so the successor's `ui:fetch` failed
-    /// on the unresolvable template; the scope readers now decode tolerantly
-    /// (JSON when it parses, the literal text otherwise).
-    #[tokio::test(flavor = "multi_thread")]
-    async fn ui_a_string_decision_input_reaches_the_next_act() {
-        let engine = Engine::builder()
-            .add_package::<UiTestPackage>()
-            .start()
-            .await
-            .unwrap();
-        let workflow = Workflow::new()
-            .with_id("m-ui-str")
-            .with_step(|step| step.with_id("submit").with_uses(TEST_PACKAGE, Vars::new()))
-            .with_step(|step| {
-                step.with_id("approve")
-                    .with_uses(TEST_PACKAGE, Vars::new())
-                    .with_ui(json!({
-                        "dataModel": { "answer": "${{ answer }}" },
-                        "components": [{ "id": "root", "component": "Text" }],
-                    }))
-            });
-        let mut fixture = FlowFixture::deploy_on(engine.clone(), &workflow).await;
-        let pid = fixture.start(Vars::new()).await;
-        let submitted = fixture.wait_created("submit").await;
-        fixture
-            .complete(&pid, &submitted.tid, Vars::new().with("answer", "dev box"))
-            .await;
-        let approved = fixture.wait_created("approve").await;
-
-        type Captured = Arc<std::sync::Mutex<Option<JsonValue>>>;
-        let seen: Captured = Arc::default();
-        struct Capture(Captured);
-        #[async_trait::async_trait]
-        impl UiProvider for Capture {
-            fn name(&self) -> &str {
-                TEST_PACKAGE
-            }
-            async fn render(&self, ctx: &UiContext) -> crate::Result<Vec<JsonValue>> {
-                *self.0.lock().unwrap() = Some(ctx.ui.clone());
-                Ok(vec![json!({"n": 1})])
-            }
-        }
-        engine.register_ui(Arc::new(Capture(seen.clone()))).unwrap();
-
-        crate::ui::fetch(
-            &engine,
-            &Principal::unrestricted(),
-            Vars::new()
-                .with("pid", pid.as_str())
-                .with("tid", approved.tid.as_str()),
-        )
-        .await
-        .unwrap();
-        let ui = seen.lock().unwrap().clone().unwrap();
-        assert_eq!(ui["dataModel"]["answer"], json!("dev box"));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn ui_a_provider_returning_no_envelopes_fails_the_fetch() {
-        struct Empty;
-        #[async_trait::async_trait]
-        impl UiProvider for Empty {
-            fn name(&self) -> &str {
-                TEST_PACKAGE
-            }
-            async fn render(&self, _ctx: &UiContext) -> crate::Result<Vec<JsonValue>> {
-                Ok(Vec::new())
-            }
-        }
-
-        let (fixture, pid, tid) = waiting_fixture().await;
-        let engine = fixture.engine();
-        engine.register_ui(Arc::new(Empty)).unwrap();
-        let error = crate::ui::fetch(
-            engine,
-            &Principal::unrestricted(),
-            Vars::new()
-                .with("pid", pid.as_str())
-                .with("tid", tid.as_str()),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(&error, ActError::Action(message) if message.contains("no envelopes")),
-            "{error:?}"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn ui_close_answers_the_removal_envelopes() {
-        let (fixture, _pid, _tid) = waiting_fixture().await;
-        let engine = fixture.engine();
-        let provider = ScriptedProvider {
-            envelopes: Vec::new(),
-        };
-        let ctx = UiContext {
-            pid: "p".into(),
-            tid: "t".into(),
-            nid: "n".into(),
-            mid: "m".into(),
-            name: "approve".into(),
-            state: "completed".into(),
-            uses: None,
-            owner: None,
-            assignee: None,
-            rn: None,
-            inputs: Vars::new(),
-            ui: json!({}),
-            args: Vars::new(),
-        };
-        let envelopes = provider.close(&ctx).await.unwrap();
-        assert_eq!(envelopes, vec![json!({"kind": "delete"})]);
-        let messages = envelope_messages(
-            &ctx,
-            provider.name(),
-            "p/t",
-            &envelopes,
-            MessageState::Completed,
-            "close",
-        );
-        assert_eq!(messages[0].state, MessageState::Completed);
-        assert_eq!(messages[0].name, "close");
-        let _ = engine; // the fixture's engine stays alive for the runtime
     }
 }

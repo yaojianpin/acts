@@ -10,7 +10,8 @@ repository.workspace = true
 edition.workspace = true
 
 [dependencies]
-acts = { workspace = true }
+acts = { workspace = true, features = ["ui"] }
+acts-expr = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

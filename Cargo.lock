@@ -352,6 +352,7 @@ name = "acts-plugin-ui"
 version = "0.26.1"
 dependencies = [
  "acts",
+ "acts-expr",
  "async-trait",
  "reqwest",
  "serde",
@@ -409,6 +410,7 @@ dependencies = [
  "acts-package-state",
  "acts-plugin-grpc",
  "acts-plugin-nats",
+ "acts-plugin-ui",
  "acts-plugin-web",
  "acts-store",
  "anyhow",

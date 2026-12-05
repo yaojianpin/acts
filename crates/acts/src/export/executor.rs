@@ -6,6 +6,8 @@ pub(crate) mod model_executor;
 pub(crate) mod package_executor;
 pub(crate) mod process_executor;
 pub(crate) mod task_executor;
+#[cfg(feature = "ui")]
+pub(crate) mod ui_executor;
 
 use crate::query::Query;
 use crate::scheduler::Runtime;
@@ -42,6 +44,8 @@ pub struct Executor {
     pack: package_executor::PackageExecutor,
     evt: event_executor::EventExecutor,
     ext: ext_executor::ExtExecutor,
+    #[cfg(feature = "ui")]
+    ui: ui_executor::UiDataExecutor,
 }
 
 /// Publish one package and drop the compiled-schema cache entry the write
@@ -116,6 +120,8 @@ impl Executor {
             pack: package_executor::PackageExecutor::new(rt, &principal),
             evt: event_executor::EventExecutor::new(rt, &principal),
             ext: ext_executor::ExtExecutor::new(rt, &principal),
+            #[cfg(feature = "ui")]
+            ui: ui_executor::UiDataExecutor::new(rt, &principal),
             principal,
         }
     }
@@ -168,6 +174,13 @@ impl Executor {
     /// executor for related package functions
     pub fn pack(&self) -> &package_executor::PackageExecutor {
         &self.pack
+    }
+
+    /// executor for the ui data store actions (`ui:publish`/`ui:get`/
+    /// `ui:rm`) — the rows the ui provider that claims the store serves
+    #[cfg(feature = "ui")]
+    pub fn ui(&self) -> &ui_executor::UiDataExecutor {
+        &self.ui
     }
 
     /// executor for related event functions

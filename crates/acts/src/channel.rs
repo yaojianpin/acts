@@ -441,6 +441,9 @@ async fn deliver(ctx: &DeliveryContext<'_>, f: &ActWorkflowMessageHandle, e: Eve
     // render stream would otherwise replay `createSurface` on every retry).
     // Only a *secure-variable* request bypasses the resource gate — its fetch gate
     // answered the scope question. A `ui` envelope is a read of the run.
+    #[cfg(not(feature = "ui"))]
+    let snapshot_request = e.is_req();
+    #[cfg(feature = "ui")]
     let snapshot_request = e.is_req() && e.inner().r#type != crate::ui::MESSAGE_TYPE;
     if !snapshot_request
         && let Some(subject) = ctx.subject
@@ -629,7 +632,9 @@ fn compile_glob(pattern: &str, field: &str) -> globset::GlobMatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    #[cfg(feature = "ui")]
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     #[test]
@@ -1156,6 +1161,9 @@ mod tests {
     /// not store it for redelivery. The `ui` envelope stream is *not*
     /// exempt: it carries the act's `rn` and is gated like any workflow
     /// message, so a denied subject never sees a render.
+    /// The ui envelope stream rides the request path but is still a read
+    /// of the act's resource: the denied subject is withheld.
+    #[cfg(feature = "ui")]
     #[tokio::test]
     async fn requests_bypass_the_resource_gate_but_ui_envelopes_do_not() {
         let engine = crate::Engine::builder().start().await.unwrap();

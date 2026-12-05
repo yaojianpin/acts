@@ -58,8 +58,12 @@ mod snapshot;
 mod store;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
-/// The declared-UI request pipeline: providers, the `ui:fetch`/`ui:data`
-/// actions and the `type: "ui"` wire shape.
+/// The declared-UI request pipeline: the [`UiProvider`] abstraction, the
+/// provider registry and the gated `ui:fetch`/`ui:data` forwards. The
+/// dialects themselves are plugins (`acts-plugin-ui`); the `ui` feature
+/// compiles this surface in (default) — `default-features = false` builds
+/// an engine that carries no ui code at all.
+#[cfg(feature = "ui")]
 pub mod ui;
 mod utils;
 mod validator;
@@ -78,11 +82,12 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub use crate::scheduler::{Context, HealthState, SchedulerHealth};
 pub use acl::{
     ACTION_DISABLE_USER, ACTION_ENABLE_USER, ACTION_LOGIN, ACTION_LOGOUT, ACTION_LOGOUT_USER,
-    ACTION_REFRESH, ACTION_SETUSER, ACTION_SUBSCRIBE, ACTION_UI_DATA, ACTION_UI_FETCH,
-    ACTION_WHOAMI, ANONYMOUS_ROLE, AccessControl, AclError, AnonymousAcl, AuthenticationResult,
-    CATALOG_GROUPS, DisabledAcl, LoginTokens, Principal, ScopePolicy, UserPolicy, UserSpec,
-    action_catalog, carries_own_credential,
+    ACTION_REFRESH, ACTION_SETUSER, ACTION_SUBSCRIBE, ACTION_WHOAMI, ANONYMOUS_ROLE, AccessControl,
+    AclError, AnonymousAcl, AuthenticationResult, CATALOG_GROUPS, DisabledAcl, LoginTokens,
+    Principal, ScopePolicy, UserPolicy, UserSpec, action_catalog, carries_own_credential,
 };
+#[cfg(feature = "ui")]
+pub use acl::{ACTION_UI_DATA, ACTION_UI_FETCH, ACTION_UI_GET, ACTION_UI_PUBLISH, ACTION_UI_RM};
 pub use builder::EngineBuilder;
 pub use caps::Capability;
 pub use config::{Config, ConfigLog, DEFAULT_LOG_MAX_FILES, MissingParamAction};
@@ -119,7 +124,8 @@ pub use snapshot::{
 };
 pub use store::*;
 pub use tokio_util::sync::CancellationToken;
-pub use ui::{UiContext, UiProvider, envelope_messages};
+#[cfg(feature = "ui")]
+pub use ui::{UiAccess, UiContext, UiProvider, UiRequest, UiSource};
 pub type Result<T> = std::result::Result<T, ActError>;
 
 pub(crate) use crate::scheduler::NodeKind;

@@ -1,18 +1,39 @@
-//! The provider-level tests: the spec shapes over a live `render`, the
-//! data-source contract over a loopback server, and one engine e2e. The
-//! pure pieces (checklist, pointer merge, placeholders, egress posture)
-//! have their own suites in `spec` and `http`.
+//! The provider-level tests: the spec shapes over a live `envelopes()`, the
+//! data-source contract over a loopback server, the `data` param over a
+//! `catalog: ui` package row (the plugin's storage shares the package
+//! table and publish path), and the engine e2es (render + close over the
+//! stream, the decision schema the kernel enforces — inline *and* stored).
+//! The pure pieces (checklist, pointer merge, placeholders, egress posture,
+//! templates, wire shape, seed registry) have their own suites in `spec`,
+//! `http`, `template`, `message` and `store`.
 
 use super::*;
+use crate::message::{WIRE_ENVELOPE, WIRE_OPTIONS};
 use crate::provider::derive_decision_schema;
 use acts::actions::apply_as;
-use acts::{Principal, Vars, Workflow};
+
+/// The stored row a test seeds directly — the shape `ui:publish` writes.
+fn ui_row(id: &str, data: &serde_json::Value) -> acts::data::UiData {
+    acts::data::UiData {
+        id: id.to_string(),
+        name: id.to_string(),
+        provider: PACKAGE_ID.to_string(),
+        data: data.to_string(),
+        ..Default::default()
+    }
+}
+use acts::{Engine, Principal, Vars, Workflow};
 use serde_json::{Value as JsonValue, json};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
-fn provider(config: UiConfig) -> A2uiProvider {
-    A2uiProvider::new(config, Arc::default())
+async fn provider(config: UiConfig) -> A2uiProvider {
+    // the provider holds an engine: its `fetch` sends the render stream
+    // through it, and its stored-declaration reads go to the engine's
+    // package table. These tests exercise the pure core (`envelopes`,
+    // `fetch_source`), so any live engine answers.
+    let engine = Engine::builder().start().await.unwrap();
+    A2uiProvider::new(config, Arc::default(), engine)
 }
 
 fn ctx(ui: JsonValue) -> UiContext {
@@ -20,6 +41,16 @@ fn ctx(ui: JsonValue) -> UiContext {
 }
 
 fn ctx_with(ui: JsonValue, args: Vars) -> UiContext {
+    ctx_source(
+        UiSource {
+            ui: Some(ui),
+            params: json!({}),
+        },
+        args,
+    )
+}
+
+fn ctx_source(source: UiSource, args: Vars) -> UiContext {
     UiContext {
         pid: "p1".to_string(),
         tid: "t1".to_string(),
@@ -32,7 +63,7 @@ fn ctx_with(ui: JsonValue, args: Vars) -> UiContext {
         assignee: None,
         rn: Some("orders:eu".to_string()),
         inputs: Vars::new().with("amount", 800),
-        ui,
+        source,
         args,
     }
 }
@@ -49,23 +80,29 @@ fn simple_ui() -> JsonValue {
 
 // ----- spec shape over render -----
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_declaration_needs_exactly_one_shape() {
-    let provider = provider(UiConfig::dev());
-    let error = provider.render(&ctx(json!({}))).await.unwrap_err();
+    let provider = provider(UiConfig::dev()).await;
+    let error = provider
+        .envelopes(&ctx(json!({})), "p1/t1")
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("neither"), "{error:?}");
 
     let error = provider
-        .render(&ctx(json!({
-            "components": [{ "id": "root", "component": "Text" }],
-            "envelopes": [{ "version": "1.0", "deleteSurface": { "surfaceId": "s" } }],
-        })))
+        .envelopes(
+            &ctx(json!({
+                "components": [{ "id": "root", "component": "Text" }],
+                "envelopes": [{ "version": "1.0", "deleteSurface": { "surfaceId": "s" } }],
+            })),
+            "p1/t1",
+        )
         .await
         .unwrap_err();
     assert!(error.to_string().contains("both"), "{error:?}");
 
     let error = provider
-        .render(&ctx(json!({ "components": [] })))
+        .envelopes(&ctx(json!({ "components": [] })), "p1/t1")
         .await
         .unwrap_err();
     assert!(
@@ -74,17 +111,17 @@ async fn a_declaration_needs_exactly_one_shape() {
     );
 
     let error = provider
-        .render(&ctx(json!({ "envelopes": [] })))
+        .envelopes(&ctx(json!({ "envelopes": [] })), "p1/t1")
         .await
         .unwrap_err();
     assert!(error.to_string().contains("empty 'envelopes'"), "{error:?}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn simple_components_must_have_exactly_one_root() {
-    let provider = provider(UiConfig::dev());
+    let provider = provider(UiConfig::dev()).await;
     let ui = json!({ "components": [{ "id": "title", "component": "Text" }] });
-    let error = provider.render(&ctx(ui)).await.unwrap_err();
+    let error = provider.envelopes(&ctx(ui), "p1/t1").await.unwrap_err();
     assert!(error.to_string().contains("'root'"), "{error:?}");
 
     let ui = json!({
@@ -93,23 +130,23 @@ async fn simple_components_must_have_exactly_one_root() {
             { "id": "root", "component": "Text" },
         ]
     });
-    let error = provider.render(&ctx(ui)).await.unwrap_err();
+    let error = provider.envelopes(&ctx(ui), "p1/t1").await.unwrap_err();
     assert!(error.to_string().contains("found 2"), "{error:?}");
 }
 
 // ----- simple render -----
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn render_wraps_the_declaration_into_three_envelopes() {
-    let provider = provider(UiConfig::dev());
+    let provider = provider(UiConfig::dev()).await;
     let ui = json!({
         "theme": { "primaryColor": "#0a7cff" },
         "components": simple_ui()["components"],
-        // the kernel already resolved the templates: a provider test hands it
-        // the resolved data model, not the ${{ }} text
-        "dataModel": { "amount": 800 },
+        // the provider resolves the templates itself, against the context's
+        // scope inputs
+        "dataModel": { "amount": "${{ amount }}" },
     });
-    let envelopes = provider.render(&ctx(ui)).await.unwrap();
+    let envelopes = provider.envelopes(&ctx(ui), "p1/t1").await.unwrap();
     assert_eq!(envelopes.len(), 3);
     assert_eq!(envelopes[0]["createSurface"]["surfaceId"], "p1/t1");
     assert_eq!(envelopes[0]["createSurface"]["catalogId"], BASIC_CATALOG);
@@ -124,46 +161,438 @@ async fn render_wraps_the_declaration_into_three_envelopes() {
         envelopes[1]["updateComponents"]["components"][0]["id"],
         "root"
     );
-    // the kernel's template answer rides the data model
+    // the provider's template answer rides the data model
     assert_eq!(envelopes[2]["updateDataModel"]["value"]["amount"], 800);
     assert_eq!(envelopes[2]["updateDataModel"]["path"], "/");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn render_skips_the_data_model_when_there_is_none() {
-    let provider = provider(UiConfig::dev());
+    let provider = provider(UiConfig::dev()).await;
     let ui = json!({
         "sendDataModel": false,
         "catalogId": "corp:widgets",
         "components": [{ "id": "root", "component": "Text" }],
     });
-    let envelopes = provider.render(&ctx(ui)).await.unwrap();
+    let envelopes = provider.envelopes(&ctx(ui), "p1/t1").await.unwrap();
     assert_eq!(envelopes.len(), 2);
     assert_eq!(envelopes[0]["createSurface"]["sendDataModel"], json!(false));
     assert_eq!(envelopes[0]["createSurface"]["catalogId"], "corp:widgets");
     assert!(envelopes[1]["updateComponents"].is_object());
 }
 
+// ----- the ui data store -----
+
+/// A stored declaration renders through the `data` param: no `Step.ui` at
+/// all — the `ui_datas` row of that id answers, and the `data` id wins
+/// over an inline declaration.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_data_param_serves_a_stored_declaration() {
+    let engine = Engine::builder().start().await.unwrap();
+    let rows = engine.store().ui_data();
+    rows.create(&ui_row(
+        "expense",
+        &json!({
+            "components": [{ "id": "root", "component": "Text" }],
+            "dataModel": { "amount": "${{ amount }}" },
+        }),
+    ))
+    .await
+    .unwrap();
+    let provider = A2uiProvider::new(UiConfig::dev(), Arc::default(), engine);
+
+    // params name the stored declaration; the templates resolve here
+    let source = UiSource {
+        ui: None,
+        params: json!({ "data": "expense" }),
+    };
+    let envelopes = provider
+        .envelopes(&ctx_source(source, Vars::new()), "p1/t1")
+        .await
+        .unwrap();
+    assert_eq!(envelopes.len(), 3);
+    assert_eq!(envelopes[2]["updateDataModel"]["value"]["amount"], 800);
+
+    // an explicit data id wins over an inline declaration
+    let source = UiSource {
+        ui: Some(json!({
+            "components": [{ "id": "root", "component": "Text" }],
+            "dataModel": { "amount": "inline" },
+        })),
+        params: json!({ "data": "expense" }),
+    };
+    let envelopes = provider
+        .envelopes(&ctx_source(source, Vars::new()), "p1/t1")
+        .await
+        .unwrap();
+    assert_eq!(envelopes[2]["updateDataModel"]["value"]["amount"], 800);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_or_missing_data_id_is_a_not_found() {
+    let provider = provider(UiConfig::dev()).await;
+
+    // a params id nobody stored
+    let source = UiSource {
+        ui: None,
+        params: json!({ "data": "nope" }),
+    };
+    let error = provider
+        .envelopes(&ctx_source(source, Vars::new()), "p1/t1")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("is not stored"), "{error:?}");
+
+    // neither an id nor an inline declaration
+    let source = UiSource {
+        ui: None,
+        params: json!({}),
+    };
+    let error = provider
+        .envelopes(&ctx_source(source, Vars::new()), "p1/t1")
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("neither a ui nor a ui data id"),
+        "{error:?}"
+    );
+
+    // an empty id names nothing: the inline declaration answers
+    let source = UiSource {
+        ui: Some(json!({ "components": [{ "id": "root", "component": "Text" }] })),
+        params: json!({ "data": "  " }),
+    };
+    provider
+        .envelopes(&ctx_source(source, Vars::new()), "p1/t1")
+        .await
+        .unwrap();
+
+    // a stored row whose declaration is broken JSON is a store error, not
+    // a panic
+    let engine = Engine::builder().start().await.unwrap();
+    let ui_data = engine.store().ui_data();
+    ui_data
+        .create(&acts::data::UiData {
+            id: "broken".to_string(),
+            provider: PACKAGE_ID.to_string(),
+            data: "not json".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let broken = A2uiProvider::new(UiConfig::dev(), Arc::default(), engine);
+    let source = UiSource {
+        ui: None,
+        params: json!({ "data": "broken" }),
+    };
+    let error = broken
+        .envelopes(&ctx_source(source, Vars::new()), "p1/t1")
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("broken declaration"),
+        "{error:?}"
+    );
+}
+
+/// The `ui:publish`/`ui:get`/`ui:rm` actions drive this plugin's data
+/// store: a declaration published over the wire (the CLI's or the web
+/// plugin's path — they funnel into the same action table) is live for the
+/// next `ui:fetch`, and removable again.
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_publish_get_rm_drive_the_plugin_data_store() {
+    let engine = Engine::builder()
+        .add_plugin(&UiPlugin::with_config(UiConfig::dev()))
+        .start()
+        .await
+        .unwrap();
+    let workflow = Workflow::from_yml(
+        r#"
+id: m-published
+ver: 0.1.0
+steps:
+  - name: approve
+    id: approve
+    uses: acts.ui.a2ui
+    params:
+      data: published-form
+"#,
+    )
+    .unwrap();
+    engine
+        .executor(&Principal::unrestricted())
+        .model()
+        .deploy(&workflow, None)
+        .await
+        .unwrap();
+
+    let (tx, rx) = mpsc::channel::<acts::Message>();
+    engine.channel().on_message(move |e| {
+        let tx = tx.clone();
+        async move {
+            let _ = tx.send(e.inner().clone());
+        }
+    });
+    let principal = Principal::unrestricted();
+    let pid = engine
+        .executor(&principal)
+        .proc()
+        .start(&workflow.id, Vars::new().with("amount", 42))
+        .await
+        .unwrap()
+        .pid()
+        .to_string();
+    let mut tid = String::new();
+    while tid.is_empty() {
+        let message = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        if message.r#type == "step"
+            && message.state == MessageState::Created
+            && message.nid == "approve"
+        {
+            tid = message.tid.clone();
+        }
+    }
+
+    // before the publish: the data id answers nothing
+    let error = apply_as(
+        &engine,
+        &principal,
+        acts::ACTION_UI_FETCH,
+        Vars::new()
+            .with("pid", pid.as_str())
+            .with("tid", tid.as_str()),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("is not stored"), "{error:?}");
+
+    // publish over the wire, get it back
+    let reply = apply_as(
+        &engine,
+        &principal,
+        acts::ACTION_UI_PUBLISH,
+        Vars::new()
+            .with("id", "published-form")
+            .with("provider", PACKAGE_ID)
+            .with("name", "published")
+            .with(
+                "declaration",
+                json!({
+                    "sendDataModel": false,
+                    "dataModel": { "amount": "${{ amount }}" },
+                    "components": [
+                        { "id": "root", "component": "Column", "children": ["title"] },
+                        { "id": "title", "component": "Text", "text": "${{ amount }}" },
+                    ],
+                }),
+            ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply, json!({"id": "published-form", "stored": true}));
+
+    let reply = apply_as(
+        &engine,
+        &principal,
+        acts::ACTION_UI_GET,
+        Vars::new().with("id", "published-form"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["name"], "published");
+    assert_eq!(reply["declaration"]["sendDataModel"], json!(false));
+
+    // the published declaration renders, templates resolved
+    let reply = apply_as(
+        &engine,
+        &principal,
+        acts::ACTION_UI_FETCH,
+        Vars::new()
+            .with("pid", pid.as_str())
+            .with("tid", tid.as_str()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["envelopes"], json!(3));
+    let mut data = None;
+    while data.is_none() {
+        let message = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        if message.r#type != "ui" {
+            continue;
+        }
+        let envelope: JsonValue = message.inputs.get(WIRE_ENVELOPE).unwrap();
+        if let Some(update) = envelope.get("updateDataModel") {
+            data = Some(update["value"].clone());
+        }
+    }
+    assert_eq!(data.unwrap()["amount"], 42);
+
+    // remove: the next get misses, and a second rm removed nothing
+    let reply = apply_as(
+        &engine,
+        &principal,
+        acts::ACTION_UI_RM,
+        Vars::new().with("id", "published-form"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply, json!({"id": "published-form", "removed": true}));
+    let error = apply_as(
+        &engine,
+        &principal,
+        acts::ACTION_UI_GET,
+        Vars::new().with("id", "published-form"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, acts::actions::Error::NotFound(_)),
+        "{error:?}"
+    );
+    let error = apply_as(
+        &engine,
+        &principal,
+        acts::ACTION_UI_RM,
+        Vars::new().with("id", "published-form"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, acts::actions::Error::NotFound(_)),
+        "{error:?}"
+    );
+}
+
+/// A stored declaration is a model-class resource: a row with an `rn`
+/// answers only the runs whose model `rn` the pattern covers, and a run
+/// without an `rn` may reference only unrestricted rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_row_is_bound_by_its_rn() {
+    let engine = Engine::builder().start().await.unwrap();
+    let ui_data = engine.store().ui_data();
+    let declaration = json!({ "components": [{ "id": "root", "component": "Text" }] });
+    ui_data
+        .create(&ui_row("unscoped", &declaration))
+        .await
+        .unwrap();
+    let mut scoped = ui_row("scoped", &declaration);
+    scoped.rn = Some("orders:*".to_string());
+    ui_data.create(&scoped).await.unwrap();
+    let provider = A2uiProvider::new(UiConfig::dev(), Arc::default(), engine);
+
+    // an unrestricted row answers any run
+    let source = UiSource {
+        ui: None,
+        params: json!({ "data": "unscoped" }),
+    };
+    provider
+        .envelopes(&ctx_source(source, Vars::new()), "p1/t1")
+        .await
+        .unwrap();
+
+    // the scoped row answers the run its rn covers (the context's rn)
+    let source = UiSource {
+        ui: None,
+        params: json!({ "data": "scoped" }),
+    };
+    provider
+        .envelopes(&ctx_source(source.clone(), Vars::new()), "p1/t1")
+        .await
+        .unwrap();
+
+    // a run outside the resource is refused — the reference, not the caller
+    let mut outside = ctx_source(source.clone(), Vars::new());
+    outside.rn = Some("other:eu".to_string());
+    let error = provider.envelopes(&outside, "p1/t1").await.unwrap_err();
+    assert!(
+        error.to_string().contains("does not belong to"),
+        "{error:?}"
+    );
+
+    // a run without an rn claims no resource: only unrestricted rows answer
+    let mut unclaimed = ctx_source(source, Vars::new());
+    unclaimed.rn = None;
+    let error = provider.envelopes(&unclaimed, "p1/t1").await.unwrap_err();
+    assert!(
+        error.to_string().contains("does not belong to"),
+        "{error:?}"
+    );
+
+    // the unrestricted row answers the rn-less run
+    let source = UiSource {
+        ui: None,
+        params: json!({ "data": "unscoped" }),
+    };
+    let mut unclaimed = ctx_source(source, Vars::new());
+    unclaimed.rn = None;
+    provider.envelopes(&unclaimed, "p1/t1").await.unwrap();
+}
+
+/// The decision schema derives from a stored declaration through the same
+/// `UiSource` the kernel hands over at decision time.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_schema_derives_from_a_stored_declaration() {
+    let engine = Engine::builder().start().await.unwrap();
+    let rows = engine.store().ui_data();
+    rows
+        .create(&ui_row(
+            "approve-form",
+            &json!({
+                "sendDataModel": false,
+                "components": [
+                    { "id": "root", "component": "Column", "children": ["ok", "no"] },
+                    { "id": "ok", "component": "Button",
+                      "action": { "event": { "name": "approve", "context": { "decision": "approve" } } } },
+                    { "id": "no", "component": "Button",
+                      "action": { "event": { "name": "reject", "context": { "decision": "reject" } } } },
+                ],
+            }),
+        ))
+        .await
+        .unwrap();
+    let provider = A2uiProvider::new(UiConfig::dev(), Arc::default(), engine);
+
+    let source = UiSource {
+        ui: None,
+        params: json!({ "data": "approve-form" }),
+    };
+    let schema = provider
+        .schema(&source, None)
+        .await
+        .expect("derives a schema");
+    assert_eq!(
+        schema["properties"]["decision"],
+        json!({ "type": "string", "enum": ["approve", "reject"] })
+    );
+
+    // no data id and no inline declaration: no opinion
+    let source = UiSource {
+        ui: None,
+        params: json!({}),
+    };
+    assert!(provider.schema(&source, None).await.is_none());
+}
+
 // ----- passthrough -----
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn passthrough_validates_and_substitutes_the_placeholders() {
-    let provider = provider(UiConfig::dev());
+    let provider = provider(UiConfig::dev()).await;
     let ui = json!({
         "envelopes": [
             { "version": "1.0", "deleteSurface": { "surfaceId": "{{surface}}" } },
             { "version": "1.0", "createSurface": { "surfaceId": "{{pid}}/{{tid}}", "catalogId": "corp:widgets" } },
         ]
     });
-    let envelopes = provider.render(&ctx(ui)).await.unwrap();
+    let envelopes = provider.envelopes(&ctx(ui), "p1/t1").await.unwrap();
     assert_eq!(envelopes[0]["deleteSurface"]["surfaceId"], "p1/t1");
     assert_eq!(envelopes[1]["createSurface"]["surfaceId"], "p1/t1");
     assert_eq!(envelopes[1]["version"], "1.0");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn the_checklist_runs_on_every_passthrough_envelope() {
-    let provider = provider(UiConfig::dev());
+    let provider = provider(UiConfig::dev()).await;
     let ui = json!({
         "envelopes": [
             {
@@ -173,7 +602,7 @@ async fn the_checklist_runs_on_every_passthrough_envelope() {
             },
         ]
     });
-    let error = provider.render(&ctx(ui)).await.unwrap_err();
+    let error = provider.envelopes(&ctx(ui), "p1/t1").await.unwrap_err();
     assert!(error.to_string().contains("exactly one"), "{error:?}");
 }
 
@@ -206,22 +635,22 @@ fn serve(body: String, content_type: &'static str, delay_ms: u64) -> String {
     format!("http://{addr}")
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_data_source_answers_through_the_config_contract() {
     let url = serve(
         json!([{"name": "a"}, {"name": "b"}]).to_string(),
         "application/json",
         0,
     );
-    let provider = provider(UiConfig::dev());
+    let provider = provider(UiConfig::dev()).await;
     let ui = json!({ "dataSource": { "items": { "url": url, "path": "/items" } } });
-    let mut ctx = ctx(ui);
-    ctx.args = Vars::new().with("parent", "dept-1");
-    let value = provider.fetch_source(&ctx, "items").await.unwrap();
+    let mut local = ctx(ui);
+    local.args = Vars::new().with("parent", "dept-1");
+    let value = provider.fetch_source(&local, "items").await.unwrap();
     assert_eq!(value[0]["name"], "a");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn templates_in_a_source_read_the_scope_and_the_args() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -247,7 +676,7 @@ async fn templates_in_a_source_read_the_scope_and_the_args() {
         }
     });
 
-    let provider = provider(UiConfig::dev());
+    let provider = provider(UiConfig::dev()).await;
     let ui = json!({
         "dataSource": { "children": {
             "url": "http://".to_owned() + &addr.to_string() + "/children?amount=${{ amount }}&parent=${{ args.parentId }}",
@@ -258,9 +687,9 @@ async fn templates_in_a_source_read_the_scope_and_the_args() {
     assert_eq!(value["parent"], "dept-9");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn broken_data_sources_answer_caller_errors() {
-    let provider = provider(UiConfig::dev());
+    let provider = provider(UiConfig::dev()).await;
     let empty = ctx(json!({}));
     let error = provider.fetch_source(&empty, "items").await.unwrap_err();
     assert!(error.to_string().contains("no data source"), "{error:?}");
@@ -278,10 +707,10 @@ async fn broken_data_sources_answer_caller_errors() {
     assert!(error.to_string().contains("invalid"), "{error:?}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn the_egress_guard_refuses_private_hosts_by_default() {
     let url = serve(json!([]).to_string(), "application/json", 0);
-    let strict = provider(UiConfig::default());
+    let strict = provider(UiConfig::default()).await;
     let ui = json!({ "dataSource": { "items": { "url": url } } });
     let error = strict
         .fetch_source(&ctx(ui.clone()), "items")
@@ -289,15 +718,15 @@ async fn the_egress_guard_refuses_private_hosts_by_default() {
         .unwrap_err();
     assert!(error.to_string().contains("private address"), "{error:?}");
 
-    let dev = provider(UiConfig::dev());
+    let dev = provider(UiConfig::dev()).await;
     let value = dev.fetch_source(&ctx(ui), "items").await.unwrap();
     assert!(value.is_array());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_slow_answer_times_out_and_a_big_answer_is_refused() {
     let slow = serve(json!([]).to_string(), "application/json", 500);
-    let provider = provider(UiConfig::dev());
+    let provider = provider(UiConfig::dev()).await;
     let ui = json!({ "dataSource": { "items": { "url": slow, "timeoutMs": 50 } } });
     let error = provider.fetch_source(&ctx(ui), "items").await.unwrap_err();
     assert!(error.to_string().contains("request failed"), "{error:?}");
@@ -308,10 +737,10 @@ async fn a_slow_answer_times_out_and_a_big_answer_is_refused() {
     assert!(error.to_string().contains("the cap is"), "{error:?}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_non_json_answer_and_a_broken_body_are_refused() {
     let html = serve("<html>nope</html>".to_string(), "text/html", 0);
-    let provider = provider(UiConfig::dev());
+    let provider = provider(UiConfig::dev()).await;
     let ui = json!({ "dataSource": { "items": { "url": html } } });
     let error = provider.fetch_source(&ctx(ui), "items").await.unwrap_err();
     assert!(error.to_string().contains("not json"), "{error:?}");
@@ -322,10 +751,10 @@ async fn a_non_json_answer_and_a_broken_body_are_refused() {
     assert!(error.to_string().contains("invalid json"), "{error:?}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn methods_and_headers_validate() {
     let url = serve(json!(1).to_string(), "application/json", 0);
-    let provider = provider(UiConfig::dev());
+    let provider = provider(UiConfig::dev()).await;
     let ui = json!({ "dataSource": { "items": { "url": url, "method": "PUT" } } });
     let error = provider.fetch_source(&ctx(ui), "items").await.unwrap_err();
     assert!(error.to_string().contains("GET or POST"), "{error:?}");
@@ -339,19 +768,6 @@ async fn methods_and_headers_validate() {
     assert!(error.to_string().contains("must be a string"), "{error:?}");
 }
 
-// ----- close -----
-
-#[tokio::test]
-async fn close_answers_the_surface_removal() {
-    let provider = provider(UiConfig::dev());
-    let empty = ctx(json!({}));
-    let envelopes = provider.close(&empty).await.unwrap();
-    assert_eq!(
-        envelopes,
-        vec![json!({"version": "1.0", "deleteSurface": {"surfaceId": "p1/t1"}})]
-    );
-}
-
 // ----- engine e2e -----
 
 #[tokio::test(flavor = "multi_thread")]
@@ -361,7 +777,7 @@ async fn the_plugin_drives_render_and_close_over_the_engine() {
         "application/json",
         0,
     );
-    let engine = acts::Engine::builder()
+    let engine = Engine::builder()
         .add_plugin(&UiPlugin::with_config(UiConfig::dev()))
         .start()
         .await
@@ -449,8 +865,8 @@ async fn the_plugin_drives_render_and_close_over_the_engine() {
         if message.r#type != "ui" {
             continue;
         }
-        let envelope: JsonValue = message.inputs.get(acts::ui::WIRE_ENVELOPE).unwrap();
-        let options: Vars = message.inputs.get(acts::ui::WIRE_OPTIONS).unwrap();
+        let envelope: JsonValue = message.inputs.get(WIRE_ENVELOPE).unwrap();
+        let options: Vars = message.inputs.get(WIRE_OPTIONS).unwrap();
         assert_eq!(options.get::<String>("pid").unwrap(), pid);
         assert_eq!(options.get::<String>("tid").unwrap(), tid);
         if let Some(create) = envelope.get("createSurface") {
@@ -495,7 +911,7 @@ async fn the_plugin_drives_render_and_close_over_the_engine() {
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(message) => {
                 if message.r#type == "ui" && message.state == MessageState::Completed {
-                    let envelope: JsonValue = message.inputs.get(acts::ui::WIRE_ENVELOPE).unwrap();
+                    let envelope: JsonValue = message.inputs.get(WIRE_ENVELOPE).unwrap();
                     assert_eq!(
                         envelope["deleteSurface"]["surfaceId"],
                         format!("{pid}/{tid}")
@@ -513,11 +929,11 @@ async fn the_plugin_drives_render_and_close_over_the_engine() {
 
 // ----- provider glue -----
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn lazy_sources_are_skipped_at_render_time() {
     // the lazy source points at a port nobody listens on: if the render
     // fetched it, the render would fail instead of answering two envelopes
-    let provider = provider(UiConfig::dev());
+    let provider = provider(UiConfig::dev()).await;
     let ui = json!({
         "components": [{ "id": "root", "component": "Text" }],
         "dataModel": { "base": 1 },
@@ -525,7 +941,7 @@ async fn lazy_sources_are_skipped_at_render_time() {
             "dead": { "url": "http://127.0.0.1:9/never", "lazy": true, "path": "/dead" },
         },
     });
-    let envelopes = provider.render(&ctx(ui)).await.unwrap();
+    let envelopes = provider.envelopes(&ctx(ui), "p1/t1").await.unwrap();
     // create + components + data (the non-empty static data model); the lazy
     // `dead` source never fetched, never merged
     assert_eq!(envelopes.len(), 3);
@@ -537,7 +953,7 @@ async fn lazy_sources_are_skipped_at_render_time() {
 // ----- plugin lifecycle -----
 
 #[test]
-fn the_plugin_constructs_with_defaults_and_config() {
+fn the_plugin_constructs_with_defaults_config_store_and_data() {
     let plugin = UiPlugin::new();
     let _configured = UiPlugin::with_config(UiConfig {
         allowed_hosts: vec!["corp.internal".to_string()],
@@ -546,37 +962,9 @@ fn the_plugin_constructs_with_defaults_and_config() {
     let _ = plugin;
 }
 
-#[test]
-fn close_messages_map_the_three_outcomes() {
-    let context = ctx(json!({}));
-    let surface = "p/t";
-
-    let ok = close_messages(Ok(vec![json!({"x": 1})]), PACKAGE_ID, surface, &context).unwrap();
-    assert_eq!(ok.len(), 1);
-    assert_eq!(ok[0].state, MessageState::Completed);
-    assert_eq!(ok[0].name, "close");
-    assert_eq!(
-        ok[0].inputs.get::<String>(acts::ui::WIRE_SURFACE).unwrap(),
-        surface
-    );
-
-    // an empty answer and a failure both close silently: the engine's pump
-    // must never see the close path panic
-    assert!(close_messages(Ok(Vec::new()), PACKAGE_ID, surface, &context).is_none());
-    assert!(
-        close_messages(
-            Err(acts::ActError::Action("boom".to_string())),
-            PACKAGE_ID,
-            surface,
-            &context
-        )
-        .is_none()
-    );
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn acts_that_never_rendered_keep_no_surface_record() {
-    let engine = acts::Engine::builder()
+    let engine = Engine::builder()
         .add_plugin(&UiPlugin::with_config(UiConfig::dev()))
         .start()
         .await
@@ -759,7 +1147,7 @@ fn a_passthrough_declaration_derives_no_schema() {
 /// one completes it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_decision_off_the_declared_layout_is_refused() {
-    let engine = acts::Engine::builder()
+    let engine = Engine::builder()
         .add_plugin(&UiPlugin::with_config(UiConfig::dev()))
         .start()
         .await
@@ -906,4 +1294,134 @@ steps:
         "a text field must stay a string in the scope, got {remark}"
     );
     assert_eq!(remark.as_str(), Some("123"));
+}
+
+/// The stored-declaration path end to end: the model declares no `ui` at
+/// all — the ui package's `data` param names a declaration in the plugin's
+/// store, `ui:fetch` renders it, and the kernel still schema-checks the
+/// decision against the schema the stored layout derives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_params_data_id_declares_the_ui_and_the_decision_is_schema_checked() {
+    let engine = Engine::builder()
+        .add_plugin(&UiPlugin::with_config(UiConfig::dev()))
+        .start()
+        .await
+        .unwrap();
+    engine
+        .store()
+        .ui_data()
+        .create(&ui_row(
+            "approve-form",
+            &json!({
+                "sendDataModel": false,
+                "dataModel": { "amount": "${{ amount }}" },
+                "components": [
+                    { "id": "root", "component": "Column", "children": ["title", "ok", "no"] },
+                    { "id": "title", "component": "Text", "text": "${{ amount }}" },
+                    { "id": "ok", "component": "Button",
+                      "action": { "event": { "name": "approve", "context": {
+                        "decision": "approve" } } } },
+                    { "id": "no", "component": "Button",
+                      "action": { "event": { "name": "reject", "context": {
+                        "decision": "reject" } } } },
+                ],
+            }),
+        ))
+        .await
+        .unwrap();
+    let workflow = Workflow::from_yml(
+        r#"
+id: m-stored
+ver: 0.1.0
+steps:
+  - name: approve
+    id: approve
+    uses: acts.ui.a2ui
+    params:
+      data: approve-form
+"#,
+    )
+    .unwrap();
+    engine
+        .executor(&Principal::unrestricted())
+        .model()
+        .deploy(&workflow, None)
+        .await
+        .unwrap();
+
+    let (tx, rx) = mpsc::channel::<acts::Message>();
+    engine.channel().on_message(move |e| {
+        let tx = tx.clone();
+        async move {
+            let _ = tx.send(e.inner().clone());
+        }
+    });
+    let principal = Principal::unrestricted();
+    let pid = engine
+        .executor(&principal)
+        .proc()
+        .start(&workflow.id, Vars::new().with("amount", 800))
+        .await
+        .unwrap()
+        .pid()
+        .to_string();
+    let mut tid = String::new();
+    while tid.is_empty() {
+        let message = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        if message.r#type == "step"
+            && message.state == MessageState::Created
+            && message.nid == "approve"
+        {
+            tid = message.tid.clone();
+        }
+    }
+
+    // the stored declaration renders, templates resolved against the scope
+    let reply = apply_as(
+        &engine,
+        &principal,
+        acts::ACTION_UI_FETCH,
+        Vars::new()
+            .with("pid", pid.as_str())
+            .with("tid", tid.as_str()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["provider"], PACKAGE_ID);
+    assert_eq!(reply["envelopes"], json!(3));
+
+    let mut data = None;
+    while data.is_none() {
+        let message = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        if message.r#type != "ui" {
+            continue;
+        }
+        let envelope: JsonValue = message.inputs.get(WIRE_ENVELOPE).unwrap();
+        if let Some(update) = envelope.get("updateDataModel") {
+            data = Some(update["value"].clone());
+        }
+    }
+    let data = data.unwrap();
+    assert_eq!(
+        data["amount"], 800,
+        "the stored declaration's template resolves"
+    );
+
+    // the decision is schema-checked against the stored layout
+    let error = engine
+        .executor(&principal)
+        .act()
+        .complete(&pid, &tid, Vars::new().with("decision", "maybe"))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("do not satisfy the declared ui"),
+        "{error}"
+    );
+    engine
+        .executor(&principal)
+        .act()
+        .complete(&pid, &tid, Vars::new().with("decision", "approve"))
+        .await
+        .unwrap();
 }

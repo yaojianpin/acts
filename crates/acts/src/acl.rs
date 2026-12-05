@@ -52,14 +52,31 @@ pub const ACTION_WHOAMI: &str = "acl:whoami";
 /// any other: a user may subscribe only if `msg:sub` is in its `allow` list.
 pub const ACTION_SUBSCRIBE: &str = "msg:sub";
 
-/// `ui:fetch { pid, tid }` — render a human act's declared UI (`Step.ui`).
+/// `ui:fetch { pid, tid }` — render a human act's declared UI (`Step.ui` or
+/// a plugin-stored declaration named by the ui package's params).
 /// Authorized by an explicit grant on the action or by being the act's
 /// owner / active delegatee (see `crate::ui` and `doc/design/ui.md`).
+#[cfg(feature = "ui")]
 pub const ACTION_UI_FETCH: &str = "ui:fetch";
 
 /// `ui:data { pid, tid, source, args }` — one lazy UI data source's value;
 /// the same gate as [`ACTION_UI_FETCH`].
+#[cfg(feature = "ui")]
 pub const ACTION_UI_DATA: &str = "ui:data";
+
+/// `ui:publish { id, name?, desc?, declaration }` — store (or replace) one
+/// named ui declaration; a control-plane write (`deploy` category), the
+/// same grant style as `pack:publish`. The ui plugin's data store answers.
+#[cfg(feature = "ui")]
+pub const ACTION_UI_PUBLISH: &str = "ui:publish";
+
+/// `ui:get { id }` — read back one stored ui declaration (`read`).
+#[cfg(feature = "ui")]
+pub const ACTION_UI_GET: &str = "ui:get";
+
+/// `ui:rm { id }` — remove one stored ui declaration (`deploy`).
+#[cfg(feature = "ui")]
+pub const ACTION_UI_RM: &str = "ui:rm";
 
 /// `acl:login` — exchange user + password for a session token pair. Allowed
 /// without a credential: the credentials are the payload.
@@ -429,9 +446,14 @@ pub fn action_catalog(action: &str) -> &'static str {
         "model:ls" | "model:get" | "pack:ls" | "pack:get" | "proc:ls" | "proc:get"
         | "proc:graph" | "task:ls" | "task:get" | "msg:ls" | "msg:get" | "msg:channels"
         | "msg:channel" | "evt:ls" | "evt:get" | "snap:ls" | ACTION_WHOAMI | ACTION_GETUSER
-        | ACTION_USERS | ACTION_SUBSCRIBE | ACTION_UI_FETCH | ACTION_UI_DATA => "read",
+        | ACTION_USERS | ACTION_SUBSCRIBE => "read",
+        // the declared-ui reads (the `ui` feature)
+        #[cfg(feature = "ui")]
+        ACTION_UI_FETCH | ACTION_UI_DATA | ACTION_UI_GET => "read",
         // A provider registration is control plane, like the publishes it
         // sits beside; `snap:reply` is the provider's data-plane answer.
+        #[cfg(feature = "ui")]
+        ACTION_UI_PUBLISH | ACTION_UI_RM => "deploy",
         "model:deploy" | "pack:publish" | "snap:add" | "snap:rm" => "deploy",
         "proc:start"
         | "proc:start_from_model"

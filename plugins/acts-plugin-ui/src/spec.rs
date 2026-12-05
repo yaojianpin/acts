@@ -4,7 +4,7 @@
 //! substitution and the JSON-pointer merge the static data sources land
 //! through.
 
-use acts::{ActError, UiContext};
+use acts::ActError;
 use serde_json::{Value as JsonValue, json};
 
 /// A2UI v1.0's basic component/function catalog — the default `catalogId`.
@@ -23,9 +23,9 @@ pub(crate) enum Spec<'a> {
     Passthrough(&'a [JsonValue]),
 }
 
-pub(crate) fn spec_of<'a>(ctx: &'a UiContext) -> acts::Result<Spec<'a>> {
-    let components = ctx.ui.get("components").and_then(JsonValue::as_array);
-    let envelopes = ctx.ui.get("envelopes").and_then(JsonValue::as_array);
+pub(crate) fn spec_of<'a>(declaration: &'a JsonValue) -> acts::Result<Spec<'a>> {
+    let components = declaration.get("components").and_then(JsonValue::as_array);
+    let envelopes = declaration.get("envelopes").and_then(JsonValue::as_array);
     match (components, envelopes) {
         (Some(_), Some(_)) => Err(ActError::Action(
             "the ui declares both 'components' and 'envelopes'; keep one".to_string(),

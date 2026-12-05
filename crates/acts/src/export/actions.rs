@@ -113,7 +113,7 @@ fn pop(options: &mut Vars, key: &str) -> std::result::Result<String, Error> {
 
 /// Map an ACL refusal onto the action protocol's error kinds, so every
 /// transport answers "no credential" and "wrong credential" distinctly.
-fn deny(err: crate::AclError) -> Error {
+pub(crate) fn deny(err: crate::AclError) -> Error {
     match err {
         crate::AclError::Unauthenticated(msg) => Error::Unauthenticated(msg),
         crate::AclError::Denied(msg) => Error::Denied(msg),
@@ -229,7 +229,15 @@ pub async fn apply_as(
         // explicit grant is one way in, being the act's owner or active
         // delegatee is the other — neither implies the other, so the global
         // grant check alone would wrongly refuse an owner without grants.
-        if !name.starts_with("ui:") {
+        // Every other `ui:*` action (`ui:publish`/`ui:get`/`ui:rm`) is a
+        // plain control-plane action the global check covers. With the `ui`
+        // feature compiled out, the whole `ui:` namespace answers the same
+        // explicit refusal below — never a bare denial.
+        #[cfg(feature = "ui")]
+        let self_gated = name == crate::acl::ACTION_UI_FETCH || name == crate::acl::ACTION_UI_DATA;
+        #[cfg(not(feature = "ui"))]
+        let self_gated = name.starts_with("ui:");
+        if !self_gated {
             crate::acl::check_action(principal, name).map_err(deny)?;
         }
     }
@@ -251,12 +259,33 @@ pub async fn apply_as(
         }
         // The declared-UI request pipeline (`crate::ui`): its own gate, its
         // own provider routing, no executor handle.
+        #[cfg(feature = "ui")]
         name if name == crate::acl::ACTION_UI_FETCH => {
             value(crate::ui::fetch(engine, principal, options).await)
         }
+        #[cfg(feature = "ui")]
         name if name == crate::acl::ACTION_UI_DATA => {
             value(crate::ui::data(engine, principal, options).await)
         }
+        // The ui data store actions: control plane, governed by the ACL
+        // like every other action — the executor checks the grant again and
+        // binds the caller to the row's `rn` scope.
+        #[cfg(feature = "ui")]
+        name if name == crate::acl::ACTION_UI_PUBLISH
+            || name == crate::acl::ACTION_UI_GET
+            || name == crate::acl::ACTION_UI_RM =>
+        {
+            executor.ui().action(principal, name, options).await
+        }
+        // The `ui` feature is compiled out: everything under `ui:` answers
+        // the same explicit refusal — a caller (the CLI, a channel client)
+        // must be told the engine carries no ui at all, not that it was
+        // denied.
+        #[cfg(not(feature = "ui"))]
+        name if name.starts_with("ui:") => Err(Error::Invalid(format!(
+            "the action '{name}' needs the ui feature, which this engine was not \
+             built with (rebuild with the 'ui' feature of the acts crate)"
+        ))),
         "act:submit" => {
             let pid = pop(&mut options, "pid")?;
             let tid = pop(&mut options, "tid")?;

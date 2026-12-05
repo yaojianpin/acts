@@ -108,6 +108,14 @@ impl Store {
         self.collection()
     }
 
+    /// The stored ui declarations (`data::UiData`): the rows a ui step's
+    /// `data` param names, written and read by the `ui:publish`/`ui:get`/
+    /// `ui:rm` actions ([`crate::ui::UiAccess`]). A ui declaration is data,
+    /// not a runnable package — its own collection on the same store.
+    pub fn ui_data(&self) -> Arc<dyn DbCollection<Item = data::UiData>> {
+        self.collection()
+    }
+
     pub fn models(&self) -> Arc<dyn DbCollection<Item = data::Model>> {
         self.collection()
     }

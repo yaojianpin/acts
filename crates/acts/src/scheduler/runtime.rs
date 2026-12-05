@@ -51,6 +51,7 @@ pub struct Runtime {
     /// The fetch-on-demand single-flight coordinator (see `crate::snapshot`).
     fetches: crate::snapshot::SnapFetchRegistry,
     /// The declared-UI providers (`Step.ui`, see `crate::ui`).
+    #[cfg(feature = "ui")]
     ui: Arc<crate::ui::UiRegistry>,
     /// The deterministic kernel host: it *is* the engine — it owns every
     /// started process (start, actions, effects, messages) and drives the operations
@@ -75,22 +76,21 @@ pub(crate) const TEST_TICK_MS: u64 = 800;
 
 impl std::fmt::Debug for Runtime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Runtime")
+        // named bindings and a mutable builder: `format_args!` temporaries
+        // cannot live across the (possibly cfg-split) field statements
+        let schema_cache = format!("<{} entries>", self.schema_cache.len());
+        let snapshots = format!("<{} entries>", self.snapshots.len());
+        let mut debug = f.debug_struct("Runtime");
+        debug
             .field("config", &self.config)
             .field("env", &self.env)
             .field("emitter", &self.emitter)
             .field("package", &self.package)
-            .field(
-                "schema_cache",
-                &format_args!("<{} entries>", self.schema_cache.len()),
-            )
-            .field(
-                "snapshots",
-                &format_args!("<{} entries>", self.snapshots.len()),
-            )
-            .field("ui", &self.ui)
-            .field("health", &self.scheduler_health())
-            .finish()
+            .field("schema_cache", &schema_cache)
+            .field("snapshots", &snapshots);
+        #[cfg(feature = "ui")]
+        debug.field("ui", &self.ui);
+        debug.field("health", &self.scheduler_health()).finish()
     }
 }
 
@@ -277,6 +277,7 @@ impl Runtime {
     }
 
     /// The declared-UI providers (`Step.ui`, see `crate::ui`).
+    #[cfg(feature = "ui")]
     pub fn ui_registry(&self) -> Arc<crate::ui::UiRegistry> {
         self.ui.clone()
     }
@@ -787,6 +788,7 @@ impl Runtime {
             snapshots,
             snap_write: Arc::new(tokio::sync::Mutex::new(())),
             fetches: crate::snapshot::SnapFetchRegistry::new(),
+            #[cfg(feature = "ui")]
             ui: Arc::new(crate::ui::UiRegistry::new()),
             workers,
             driver: Arc::new(parking_lot::Mutex::new(None)),
@@ -803,6 +805,7 @@ impl Runtime {
         host.attach_effect_runner(Arc::new(crate::scheduler::shell::PackageEffectRunner::new(
             runtime.clone(),
         )));
+        #[cfg(feature = "ui")]
         host.attach_ui_registry(runtime.ui_registry());
         let emitter = runtime.emitter.clone();
         let publisher = Arc::new(

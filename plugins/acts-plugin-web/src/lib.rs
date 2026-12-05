@@ -242,6 +242,12 @@ impl WebPlugin {
             )
             .route("/ui/fetch", capped("/ui/fetch", post(routes::ui_fetch)))
             .route("/ui/data", capped("/ui/data", post(routes::ui_data)))
+            .route(
+                "/ui/publish",
+                capped("/ui/publish", post(routes::ui_publish)),
+            )
+            .route("/ui/get", capped("/ui/get", post(routes::ui_get)))
+            .route("/ui/rm", capped("/ui/rm", post(routes::ui_rm)))
             .route_layer(middleware::from_fn_with_state(
                 engine.clone(),
                 auth::require_auth,

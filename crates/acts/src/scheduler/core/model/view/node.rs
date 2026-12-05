@@ -95,6 +95,9 @@ impl NodeContent {
         }
     }
 
+    /// The node's `uses` package id: the ui pipeline routes its provider
+    /// by it (the only reader), `None` for a workflow/branch node.
+    #[cfg(feature = "ui")]
     pub fn uses(&self) -> Option<String> {
         match self {
             NodeContent::Step(node) => node.uses.clone(),
@@ -102,6 +105,10 @@ impl NodeContent {
         }
     }
 
+    /// The node's package params: the step's `uses` package inputs
+    /// (`scope.rs` fills the act's inputs from them), `null` for a
+    /// workflow/branch node. The ui pipeline hands the same params to the
+    /// provider (a dialect reads its data id from there).
     pub fn params(&self) -> serde_json::Value {
         match self {
             NodeContent::Step(node) => node.params.clone(),
@@ -111,6 +118,7 @@ impl NodeContent {
 
     /// The node's declared ui: a step's `ui` declaration (`crate::ui`),
     /// `None` for a workflow/branch node.
+    #[cfg(feature = "ui")]
     pub fn ui(&self) -> Option<&serde_json::Value> {
         match self {
             NodeContent::Step(node) => node.ui.as_ref(),

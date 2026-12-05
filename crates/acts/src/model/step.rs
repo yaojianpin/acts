@@ -363,7 +363,12 @@ pub struct Step {
     /// package, whose Irq run-as parks the act). The value is
     /// provider-native and rides `tasks.node_data` (see `crate::ui` and
     /// `doc/design/ui.md`); `${{ }}` templates in it resolve at request
-    /// time against the act's scope.
+    /// time against the act's scope — by the provider, which receives the
+    /// declaration raw. A dialect that keeps declarations in its own store
+    /// (see `acts-plugin-ui`'s ui data store) reads the id from the step's
+    /// `params` instead; this inline declaration stays the compatible way
+    /// to declare one.
+    #[cfg(feature = "ui")]
     #[serde(default)]
     pub ui: Option<JsonValue>,
 
@@ -536,6 +541,7 @@ impl Step {
     }
 
     /// Declare the act's UI (see [`Step::ui`]).
+    #[cfg(feature = "ui")]
     pub fn with_ui(mut self, ui: JsonValue) -> Self {
         self.ui = Some(ui);
         self
@@ -653,6 +659,7 @@ mod tests {
         assert_eq!(parsed, assign);
     }
 
+    #[cfg(feature = "ui")]
     #[test]
     fn ui_round_trips_and_defaults_to_none() {
         // a declaration carries no provider: the kernel routes it to the
@@ -685,6 +692,7 @@ mod tests {
         assert!(serde_json::to_value(&plain).is_ok());
     }
 
+    #[cfg(feature = "ui")]
     #[test]
     fn with_ui_sets_the_declaration() {
         let step = Step::default().with_id("s1").with_ui(json!({

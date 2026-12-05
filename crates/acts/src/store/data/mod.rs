@@ -6,6 +6,7 @@ mod model;
 mod package;
 mod proc;
 mod task;
+mod ui_data;
 
 pub use channel::Channel;
 pub use delivery::Delivery;
@@ -16,3 +17,4 @@ pub use package::Package;
 pub use proc::Proc;
 pub use task::Task;
 pub use task::TaskVars;
+pub use ui_data::UiData;

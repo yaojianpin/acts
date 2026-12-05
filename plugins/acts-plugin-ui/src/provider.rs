@@ -1,16 +1,20 @@
-//! The A2UI provider: a step's declaration → the envelope stream, and the
-//! data sources behind it.
+//! The A2UI provider: the act's raw ui source → the envelope stream, sent
+//! plugin-side; the data sources behind it; the decision schema the layout
+//! derives.
 
-use crate::{PACKAGE_ID, http, spec};
-use acts::{
-    ActError, UiContext, UiProvider, Vars,
-    ui::{DATA_SOURCE_KEY, resolve_templates},
-};
+use crate::{PACKAGE_ID, http, message, spec, template};
+use acts::{ActError, Engine, MessageState, UiContext, UiProvider, UiRequest, UiSource};
 use serde_json::{Value as JsonValue, json};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
+
+/// The declaration key holding the provider's named data sources. The
+/// provider holds the whole subtree out of the render-time resolution: the
+/// lazy sources resolve per `ui:data` call against the caller's `args`,
+/// which only this provider sees.
+pub(crate) const DATA_SOURCE_KEY: &str = "dataSource";
 
 /// The surfaces the provider rendered, keyed `"{pid}/{tid}"` — what the
 /// plugin's terminal close consumes.
@@ -20,16 +24,22 @@ pub(crate) type Rendered = Arc<Mutex<HashMap<String, String>>>;
 pub struct A2uiProvider {
     config: crate::UiConfig,
     rendered: Rendered,
+    engine: Engine,
 }
 
 impl A2uiProvider {
-    pub(crate) fn new(config: crate::UiConfig, rendered: Rendered) -> Self {
-        Self { config, rendered }
+    pub(crate) fn new(config: crate::UiConfig, rendered: Rendered, engine: Engine) -> Self {
+        Self {
+            config,
+            rendered,
+            engine,
+        }
     }
 
-    /// A provider without the render bookkeeping — the close path only.
-    pub(crate) fn bare(config: crate::UiConfig) -> Self {
-        Self::new(config, Arc::default())
+    /// A provider without the render bookkeeping — the close path only (the
+    /// terminal watcher answers `deleteSurface`).
+    pub(crate) fn bare(config: crate::UiConfig, engine: Engine) -> Self {
+        Self::new(config, Arc::default(), engine)
     }
 }
 
@@ -41,15 +51,150 @@ impl UiProvider for A2uiProvider {
         PACKAGE_ID
     }
 
-    async fn schema(&self, declaration: &JsonValue) -> Option<JsonValue> {
-        derive_decision_schema(declaration)
+    async fn schema(&self, source: &UiSource, rn: Option<&str>) -> Option<JsonValue> {
+        let declaration = self.declaration(source, rn).await.ok()?;
+        derive_decision_schema(&declaration)
     }
 
-    async fn render(&self, ctx: &UiContext) -> acts::Result<Vec<JsonValue>> {
-        let surface = format!("{}/{}", ctx.pid, ctx.tid);
-        let envelopes = match spec::spec_of(ctx)? {
+    async fn fetch(&self, ctx: &UiContext, request: UiRequest) -> acts::Result<JsonValue> {
+        match request {
+            UiRequest::Fetch => {
+                let surface = format!("{}/{}", ctx.pid, ctx.tid);
+                let envelopes = self.envelopes(ctx, &surface).await?;
+                let messages = message::envelope_messages(
+                    ctx,
+                    self.name(),
+                    &surface,
+                    &envelopes,
+                    MessageState::Created,
+                    "render",
+                );
+                let count = messages.len();
+                self.engine.emit_ui(&messages);
+                Ok(json!({
+                    "provider": self.name(),
+                    "surfaceId": surface,
+                    "envelopes": count,
+                }))
+            }
+            UiRequest::Data { source } => {
+                let value = self.fetch_source(ctx, &source).await?;
+                Ok(json!({ "value": value }))
+            }
+            // the act's end: the removal stream goes out with the terminal
+            // state — the same wire shape the render used, `state=completed`
+            UiRequest::Close => {
+                let surface = format!("{}/{}", ctx.pid, ctx.tid);
+                let envelopes = vec![json!({
+                    "version": "1.0",
+                    "deleteSurface": { "surfaceId": surface },
+                })];
+                let messages = message::envelope_messages(
+                    ctx,
+                    self.name(),
+                    &surface,
+                    &envelopes,
+                    MessageState::Completed,
+                    "close",
+                );
+                self.engine.emit_ui(&messages);
+                Ok(json!({ "closed": true }))
+            }
+        }
+    }
+}
+impl A2uiProvider {
+    /// The declaration this provider reads: the ui package's params may name
+    /// one stored in the engine's ui data store (`{ "data": "<id>" }` — a
+    /// `ui_datas` row, its `rn` matched against the run's model resource);
+    /// without an id, the act's inline `Step.ui` declaration. Both reach
+    /// here raw.
+    async fn declaration(&self, source: &UiSource, rn: Option<&str>) -> acts::Result<JsonValue> {
+        let named = source
+            .params
+            .get("data")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if let Some(id) = named {
+            return self.stored_declaration(rn, id).await;
+        }
+        source.ui.clone().ok_or_else(|| {
+            ActError::NotFound(
+                "the step declares neither a ui nor a ui data id ('data' in the ui \
+                 package's params)"
+                    .to_string(),
+            )
+        })
+    }
+
+    /// The declaration behind a `data` id: the `ui_datas` row of that id,
+    /// its `data` JSON. A stored declaration is a model-class resource: its
+    /// `rn` must cover this run's model `rn` (`None` claims no resource), or
+    /// the reference is refused before anything renders.
+    async fn stored_declaration(&self, rn: Option<&str>, id: &str) -> acts::Result<JsonValue> {
+        let row = self
+            .engine
+            .store()
+            .ui_data()
+            .find(id)
+            .await?
+            .ok_or_else(|| {
+                ActError::NotFound(format!(
+                    "the ui data '{id}' is not stored (publish it through ui:publish or \
+                     seed it through the plugin)"
+                ))
+            })?;
+        if row.provider != self.name() {
+            return Err(ActError::NotFound(format!(
+                "the ui data '{id}' belongs to the ui provider '{}', not '{}'",
+                row.provider,
+                self.name()
+            )));
+        }
+        if let Some(pattern) = &row.rn
+            && !rn.is_some_and(|run_rn| acts::ui::resource_matches(pattern, run_rn))
+        {
+            return Err(ActError::NotFound(format!(
+                "the ui data '{id}' is scoped to the resource '{pattern}', which this \
+                 run does not belong to"
+            )));
+        }
+        serde_json::from_str(&row.data).map_err(|error| {
+            ActError::Store(format!(
+                "the ui data '{id}' carries a broken declaration: {error}"
+            ))
+        })
+    }
+
+    /// The declaration ready to render: `${{ }}` resolved against the act's
+    /// scope (plain names, the `vars` object, the caller's `args`), the
+    /// `dataSource` subtree held back — the lazy sources resolve per
+    /// `ui:data` call against the caller's `args`.
+    async fn resolved_declaration(&self, ctx: &UiContext) -> acts::Result<JsonValue> {
+        let mut declaration = self.declaration(&ctx.source, ctx.rn.as_deref()).await?;
+        let data_sources = declaration
+            .as_object_mut()
+            .and_then(|map| map.remove(DATA_SOURCE_KEY));
+        let mut resolved = template::resolve_templates(&declaration, &scope_pairs(ctx))?;
+        if let (Some(map), Some(raw)) = (resolved.as_object_mut(), data_sources) {
+            map.insert(DATA_SOURCE_KEY.to_string(), raw);
+        }
+        Ok(resolved)
+    }
+
+    /// The envelope stream for one fetch. A provider that produces nothing
+    /// fails instead of answering an empty stream.
+    pub(crate) async fn envelopes(
+        &self,
+        ctx: &UiContext,
+        surface: &str,
+    ) -> acts::Result<Vec<JsonValue>> {
+        let declaration = self.resolved_declaration(ctx).await?;
+        let envelopes = match spec::spec_of(&declaration)? {
             spec::Spec::Simple { components } => {
-                self.render_simple(ctx, components, &surface).await?
+                self.render_simple(ctx, &declaration, components, surface)
+                    .await?
             }
             spec::Spec::Passthrough(envelopes) => {
                 for envelope in envelopes {
@@ -58,40 +203,28 @@ impl UiProvider for A2uiProvider {
                 envelopes
                     .iter()
                     .map(|envelope| {
-                        spec::substitute_placeholders(envelope, &surface, &ctx.pid, &ctx.tid)
+                        spec::substitute_placeholders(envelope, surface, &ctx.pid, &ctx.tid)
                     })
                     .collect()
             }
         };
+        if envelopes.is_empty() {
+            return Err(ActError::Action(format!(
+                "the ui provider '{}' returned no envelopes",
+                self.name()
+            )));
+        }
         self.rendered
             .lock()
             .unwrap()
-            .insert(surface.clone(), surface);
+            .insert(surface.to_string(), surface.to_string());
         Ok(envelopes)
     }
 
-    async fn close(&self, ctx: &UiContext) -> acts::Result<Vec<JsonValue>> {
-        Ok(vec![json!({
-            "version": "1.0",
-            "deleteSurface": { "surfaceId": format!("{}/{}", ctx.pid, ctx.tid) },
-        })])
-    }
-
-    async fn data(
-        &self,
-        ctx: &UiContext,
-        source: &str,
-        // the caller's args ride `ctx.args`; the trait keeps the param
-        _args: &Vars,
-    ) -> acts::Result<JsonValue> {
-        self.fetch_source(ctx, source).await
-    }
-}
-
-impl A2uiProvider {
     async fn render_simple(
         &self,
         ctx: &UiContext,
+        declaration: &JsonValue,
         components: &[JsonValue],
         surface: &str,
     ) -> acts::Result<Vec<JsonValue>> {
@@ -106,29 +239,29 @@ impl A2uiProvider {
         }
         let mut create = json!({
             "surfaceId": surface,
-            "catalogId": ctx
-                .ui
+            "catalogId": declaration
                 .get("catalogId")
                 .and_then(JsonValue::as_str)
                 .unwrap_or(spec::BASIC_CATALOG),
-            "sendDataModel": ctx
-                .ui
+            "sendDataModel": declaration
                 .get("sendDataModel")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(true),
         });
-        if let Some(theme) = ctx.ui.get("theme") {
+        if let Some(theme) = declaration.get("theme") {
             create["theme"] = theme.clone();
         }
         let mut envelopes = vec![json!({ "version": "1.0", "createSurface": create })];
 
         // static data sources fetch here; lazy ones wait for their `ui:data`
-        let mut data_model = ctx
-            .ui
+        let mut data_model = declaration
             .get("dataModel")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        if let Some(sources) = ctx.ui.get(DATA_SOURCE_KEY).and_then(JsonValue::as_object) {
+        if let Some(sources) = declaration
+            .get(DATA_SOURCE_KEY)
+            .and_then(JsonValue::as_object)
+        {
             for (name, source) in sources {
                 if source
                     .get("lazy")
@@ -164,16 +297,18 @@ impl A2uiProvider {
         Ok(envelopes)
     }
 
-    /// One named data source: resolve its templates (plain scope names, the
-    /// `vars` object and the caller's `args` object), then fetch it under
-    /// the config's egress contract.
+    /// One named data source: read it from the raw declaration (inline or
+    /// stored), resolve its templates (plain scope names, the `vars` object
+    /// and the caller's `args` object), then fetch it under the config's
+    /// egress contract.
     pub(crate) async fn fetch_source(
         &self,
         ctx: &UiContext,
         name: &str,
     ) -> acts::Result<JsonValue> {
-        let source = ctx
-            .ui
+        let source = self
+            .declaration(&ctx.source, ctx.rn.as_deref())
+            .await?
             .get(DATA_SOURCE_KEY)
             .and_then(|sources| sources.get(name))
             .cloned()
@@ -183,7 +318,7 @@ impl A2uiProvider {
                     ctx.name
                 ))
             })?;
-        let resolved = resolve_templates(&source, &scope_pairs(ctx))?;
+        let resolved = template::resolve_templates(&source, &scope_pairs(ctx))?;
         let url = resolved
             .get("url")
             .and_then(JsonValue::as_str)
@@ -213,28 +348,7 @@ fn scope_pairs(ctx: &UiContext) -> Vec<(String, String)> {
 
 /// The decision contract the layout declares (`doc/design/ui.md` §6.5),
 /// derived for [`UiProvider::schema`]: every button's `action.event.context`
-/// names a key the decision submits, and its value names the shape —
-///
-/// - a literal is the only value that key may carry; the same key bound to
-///   distinct literals across buttons becomes the enum of them
-///   (`decision: "approve" | "reject"`),
-/// - a `@path` into a `ChoicePicker`'s value binding becomes the picker's
-///   option values (the single-select string list the component writes),
-/// - a `@path` into a `TextField` becomes `number` for the `number`
-///   variant, `string` otherwise,
-/// - a `TextField`/`ChoicePicker` declaring a `required` check (`@checks`
-///   or the legacy `checks` mixin with `@call: required`) adds the matching
-///   non-empty rule — `minLength: 1` for text, `minItems: 1` for a picker —
-///   so the same check the renderer shows is enforced before the decision is
-///   stored,
-/// - a key bound by every button is `required`; a key bound by no button
-///   is client-local and rejected (`additionalProperties: false`),
-/// - `sendDataModel: true` adds the optional `dataModel` key the client
-///   merges into the outputs.
-///
-/// `None` for a passthrough declaration (`envelopes`): the author's own
-/// envelopes carry no derivable form. No components either way (an empty
-/// surface) yields no keys to derive, so `None` too.
+/// names a key the decision submits, and its value names the shape.
 pub(crate) fn derive_decision_schema(declaration: &JsonValue) -> Option<JsonValue> {
     let components = declaration.get("components")?.as_array()?;
     let send_data_model = declaration
@@ -242,13 +356,8 @@ pub(crate) fn derive_decision_schema(declaration: &JsonValue) -> Option<JsonValu
         .and_then(JsonValue::as_bool)
         .unwrap_or(true);
 
-    // the field components bound to a data-model path: the type source for
-    // whatever a button's context binds
     let mut pickers: HashMap<&str, (Vec<&str>, bool)> = HashMap::new();
     let mut fields: HashMap<&str, &str> = HashMap::new();
-    // a field whose component declares a `required` check: its submitted
-    // value must also satisfy the type's non-empty rule (`minLength` /
-    // `minItems`), not just be present
     let mut required_paths: HashSet<&str> = HashSet::new();
     for component in components {
         let kind = component.get("component").and_then(JsonValue::as_str);
@@ -291,7 +400,6 @@ pub(crate) fn derive_decision_schema(declaration: &JsonValue) -> Option<JsonValu
         }
     }
 
-    // the buttons' context bindings, per key
     let mut buttons: Vec<Vec<(&str, &JsonValue)>> = Vec::new();
     for component in components {
         if component.get("component").and_then(JsonValue::as_str) != Some("Button") {
@@ -334,7 +442,6 @@ pub(crate) fn derive_decision_schema(declaration: &JsonValue) -> Option<JsonValu
         if bound == count {
             required.push(key.to_string());
         }
-        // the distinct sources this key is bound to across its buttons
         let sources: Vec<&JsonValue> = buttons
             .iter()
             .filter_map(|context| {
@@ -358,10 +465,6 @@ pub(crate) fn derive_decision_schema(declaration: &JsonValue) -> Option<JsonValu
     }))
 }
 
-/// Whether a component declares an A2UI `required` check (the `@checks`
-/// mixin or its legacy bare `checks` name). The renderer shows the check's
-/// message; the derived decision schema enforces the same non-empty rule
-/// server-side.
 fn declares_required_check(component: &JsonValue) -> bool {
     ["@checks", "checks"].iter().any(|key| {
         component
@@ -379,10 +482,6 @@ fn declares_required_check(component: &JsonValue) -> bool {
     })
 }
 
-/// The property schema for one submitted key, from the distinct bindings its
-/// buttons declare. Bindings that disagree (a literal here, a path there, two
-/// different fields) leave the key unconstrained — the layout is ambiguous,
-/// so the kernel enforces only what the layout states unambiguously.
 fn derive_property(
     sources: &[&JsonValue],
     pickers: &HashMap<&str, (Vec<&str>, bool)>,
@@ -415,9 +514,6 @@ fn derive_property(
                 "type": "array",
                 "items": { "type": "string", "enum": values },
             });
-            // a mutually-exclusive picker submits exactly one string list;
-            // an empty selection is not a decision the layout declares. A
-            // required check makes even a multi-select non-empty.
             if *single || required_paths.contains(path) {
                 property["minItems"] = json!(1);
             }
@@ -426,8 +522,6 @@ fn derive_property(
         if let Some(variant) = fields.get(path) {
             let mut property =
                 json!({ "type": if *variant == "number" { "number" } else { "string" } });
-            // text fields are strings; a required check additionally means
-            // the string cannot be empty
             if *variant != "number" && required_paths.contains(path) {
                 property["minLength"] = json!(1);
             }

@@ -2,7 +2,15 @@
 
 - Status: proposal (2026-11-26), revised 2026-11-27 (provider routing by
   `uses`; the a2ui-web example is a vite build whose page renders through a
-  shadcn/ui-backed catalog)
+  shadcn/ui-backed catalog), revised 2026-12-04 (the plugin owns the
+  dialect: templates, the envelope wire and the send path moved into
+  `acts-plugin-ui`; the kernel keeps the gate and the routing only; stored
+  ui declarations live in the engine's `ui_datas` collection
+  (`data::UiData`, `Store::ui_data`) — the same storage mechanism every
+  collection shares, written and read by the `ui:publish`/`ui:get`/`ui:rm`
+  actions through `crate::ui::UiAccess`, each row naming its dialect
+  (`provider`) and resource (`rn`); the surface is feature-gated behind
+  `acts`' `ui` feature)
 - Scope: `crates/acts`, `plugins/acts-plugin-ui` (new), `examples/plugins/a2ui`
   (new), `examples/plugins/a2ui-web` (new), `plugins/acts-plugin-web` (+2
   routes), `doc/design/message.md`
@@ -225,12 +233,49 @@ fails `ui:data` with `400`.
   path, and the submit returns it with the outputs (§6.2). Row buttons do
   the same with the entry's fields (or `@index`) under `/selected`.
 
+### 2.6 Stored declarations: the ui data store
+
+A declaration can live inline on `Step.ui` (the compatible way) or be
+stored and referenced: the ui package's params name one by id —
+`{ "data": "expense-form" }` — and the provider loads it at request time.
+
+- Storage: the engine's `ui_datas` collection (`data::UiData`,
+  `Store::ui_data`) — the same single-store mechanism every collection
+  shares (sled/sqlite/postgres/rocks/memory), the way the ACL keeps its
+  users. A declaration is data, not a runnable package: its row
+  (`UiData { id, name, desc, provider, rn, data }`) borrows none of the
+  package shape (`run_as`, `schema`, version conflicts), and it lives
+  beside the packages, not inside them. `provider` names the dialect the
+  declaration belongs to — a provider refuses a row of another dialect.
+- Resource: a stored declaration is a **model-class resource** — its `rn`
+  scopes it like a model's. `ui:publish` accepts an optional `rn` (the
+  caller's own resource scope must cover it, and so must the replaced
+  row's), `ui:get`/`ui:rm` are bound by the row's `rn`; at `ui:fetch` the
+  row answers only a run whose model `rn` the row's pattern covers (`None`
+  claims no resource — any run; a run without an `rn` may reference only
+  unrestricted rows). The decision schema derives under the same `rn`.
+- Writing: rows enter through the `ui:publish` action (§3.2.2) — the
+  same operation for the CLI, the web routes, NATS and an embedder holding
+  the store; there is no side channel.
+- Resolution: an explicit `data` id wins over an inline declaration; the
+  declaration's `${{ }}` templates resolve against the act's scope exactly
+  like an inline one's (§2.3), per request — a row rewritten in the store
+  is live for the next `ui:fetch`. An id nothing stored answers is a `404`,
+  as is a step with neither an id nor an inline declaration.
+
 ## 3. Kernel
 
 ### 3.1 Provider registry and trait
 
 ```rust
-// crates/acts/src/ui.rs (new module); Runtime holds `ui: Arc<UiRegistry>`
+// crates/acts/src/ui.rs (feature-gated: `acts`' `ui` feature); Runtime
+// holds `ui: Arc<UiRegistry>`
+/// The kernel hands the raw pieces over — no interpretation.
+pub struct UiSource {
+    pub ui: Option<JsonValue>,   // the inline declaration (`Step.ui`), raw
+    pub params: JsonValue,       // the step's package params, raw
+}
+
 #[derive(Clone, Debug)]
 pub struct UiContext {
     pub pid: String, pub tid: String, pub nid: String, pub mid: String,
@@ -239,8 +284,7 @@ pub struct UiContext {
     pub uses: Option<String>,          // the act's package = the provider name
     pub owner: Option<String>, pub assignee: Option<String>,
     pub inputs: Vars,                  // resolved scope data, private keys out
-    pub ui: JsonValue,                 // the declaration (`dataSource` left in,
-                                       // `${{ }}` resolved)
+    pub source: UiSource,              // the raw ui source
     pub args: Vars,                    // the ui:data caller's args
 }
 
@@ -248,22 +292,36 @@ pub struct UiContext {
 pub trait UiProvider: Send + Sync {
     /// The registration name — the step's `uses` id routes to it.
     fn name(&self) -> &str;
-    /// The envelopes a `ui:fetch` for (pid, tid) answers with.
-    async fn render(&self, ctx: &UiContext) -> Result<Vec<JsonValue>>;
-    /// Terminal envelopes at the act's end; default empty. The a2ui
-    /// implementation answers deleteSurface.
+    /// The decision schema the raw ui source derives (`None` = no opinion).
+    async fn schema(&self, source: &UiSource) -> Option<JsonValue> { None }
+    /// The `ui:fetch` answer: render the raw source *and send* the
+    /// envelope stream (`Engine::emit_ui`); the reply is metadata only.
+    async fn fetch(&self, ctx: &UiContext) -> Result<JsonValue>;
+    /// One lazy source's value; the caller's args ride `ctx.args`.
+    async fn data(&self, ctx: &UiContext, source: &str) -> Result<JsonValue>;
+    /// Terminal envelopes at the act's end; default empty.
     async fn close(&self, ctx: &UiContext) -> Result<Vec<JsonValue>> { Ok(vec![]) }
-    /// One lazy source's value; `args` rides `ctx.args`.
-    async fn data(&self, ctx: &UiContext, source: &str, args: &Vars)
-        -> Result<JsonValue>;
 }
 ```
 
+- The kernel is the gate and the router, nothing more: authentication, the
+  snapshot/scope read (the context) and the routing. Everything
+  dialect-shaped is the provider's — reading the source (a dialect that
+  keeps declarations in its own store resolves its `data` param id itself),
+  the `${{ }}` template resolution against the scope (`ctx.inputs`), the
+  envelope stream, its emission. The kernel carries no parsing at all; the
+  shipped provider (`acts-plugin-ui`) owns the templates and the wire
+  shape, and sends through `Engine::emit_ui` (the delivery gates — the
+  fetch-request gate and the per-subscriber resource gate — stay
+  kernel-side and key on the message type only).
 - Registration: `Engine::register_ui(provider)` (callable in `prepare`).
   Conflict rule as `register_var`: a second registration under a taken name
   is refused — the name is the registrant's identity.
 - `UiRegistry` sits beside `SnapFetchRegistry` on the `Runtime`; its `Debug`
   prints the count only.
+- Optionality: the module, the `ui:fetch`/`ui:data` actions, the registry
+  and `Step.ui` are behind `acts`' `ui` feature (default on);
+  `default-features = false` compiles an engine with no ui code at all.
 
 ### 3.2 Actions `ui:fetch` / `ui:data`: the wire
 
@@ -344,6 +402,33 @@ When the renderer sends v1.0 `callAgentFunction` for a
 - budget: each fetch is bounded by the source's `timeoutMs`/`maxBytes`;
   egress contract as §2.5; concurrency shares the existing package effect
   capacity.
+
+#### 3.2.2 The ui data store wire: `ui:publish` / `ui:get` / `ui:rm`
+
+Stored declarations are managed over the same action table every transport
+funnels into (gRPC `Send`, the web routes `/ui/publish` `/ui/get` `/ui/rm`
+behind `require_auth`, NATS commands, the CLI's `ui publish|get|rm`):
+
+```json
+{ "id": "expense-form", "name": "expense form", "desc": "…", "rn": "orders:*",
+  "declaration": { "components": [ … ] } }
+```
+
+- `ui:publish` (catalog `deploy`, the grant class of `pack:publish`) stores
+  or replaces the row; the reply is `{ "id": …, "stored": true }`. The `rn`
+  a caller claims must be within the caller's own resource scope, and so
+  must the `rn` of the row it replaces — the same rule a model deploy
+  answers to.
+- `ui:get` (`read`) answers `{ "id", "name", "desc", "rn", "declaration" }`
+  for a row whose `rn` the caller covers, `404` otherwise.
+- `ui:rm` (`deploy`) removes one row, bound by its `rn`; the reply carries
+  whether a row went away.
+- All three run through [`crate::ui::UiAccess`] over the engine's
+  `ui_datas` collection (`data::UiData`) — the storage is the engine's,
+  the dialect is named per row (`provider`), and the resource is bound per
+  row (`rn`). A kernel built without the `ui` feature refuses every `ui:*`
+  action with an explicit "not built with the ui feature" answer — never a
+  bare denial.
 
 ### 3.3 Message vocabulary: `type: "ui"`
 

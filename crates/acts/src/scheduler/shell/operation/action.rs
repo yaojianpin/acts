@@ -22,6 +22,7 @@ use crate::scheduler::{
 /// the declared property type settles the ambiguity: a string property keeps
 /// the literal text, every other shape decodes as JSON (falling back to text
 /// so the validator can report the type error).
+#[cfg(feature = "ui")]
 fn decision_input_value(property: Option<&serde_json::Value>, raw: &str) -> serde_json::Value {
     let declared = property
         .and_then(|property| property.get("type"))
@@ -35,13 +36,14 @@ fn decision_input_value(property: Option<&serde_json::Value>, raw: &str) -> serd
 impl ApplyAction {
     /// The declared-UI decision contract (`doc/design/ui.md` §6.5): a parked
     /// act whose `uses` names a ui provider validates its decision payload
-    /// against the schema the provider derives from the declaration — the
-    /// dynamic layout is the contract (the buttons' context bindings name
-    /// the submitted keys; the value bindings and literals name the shapes).
-    /// A violating decision is refused here, before anything durable exists:
-    /// the act keeps waiting and the submitter corrects the form. No ui, no
-    /// provider under that `uses`, or no derived schema = the payload passes
-    /// as any decision would.
+    /// against the schema the provider derives from the act's raw ui source
+    /// (`Step.ui` and/or the ui package's params — the dynamic layout is the
+    /// contract; a dialect that stores declarations itself reads its data id
+    /// from the params). A violating decision is refused here, before
+    /// anything durable exists: the act keeps waiting and the submitter
+    /// corrects the form. No provider under that `uses`, or no derived
+    /// schema = the payload passes as any decision would.
+    #[cfg(feature = "ui")]
     async fn validate_decision_inputs(
         host: &Workers,
         snapshot: &crate::scheduler::core::commit::aggregate::ProcessSnapshot,
@@ -51,10 +53,10 @@ impl ApplyAction {
         let Some(model) = model_of(snapshot)? else {
             return Ok(());
         };
+        // a model without an rn claims no resource: only unrestricted rows
+        // answer it
+        let run_rn = Some(model.rn.clone()).filter(|rn| !rn.is_empty());
         let Some(step) = find_step_in_model(&model, task.model_node.as_str()) else {
-            return Ok(());
-        };
-        let Some(declaration) = step.ui.as_ref() else {
             return Ok(());
         };
         let Some(uses) = step
@@ -71,7 +73,13 @@ impl ApplyAction {
         let Some(provider) = registry.get(uses) else {
             return Ok(());
         };
-        let Some(schema) = provider.schema(declaration).await else {
+        // the raw source, handed over untouched: what is a declaration and
+        // what is a template in it is the provider's reading
+        let source = crate::ui::UiSource {
+            ui: step.ui.clone(),
+            params: step.params.clone(),
+        };
+        let Some(schema) = provider.schema(&source, run_rn.as_deref()).await else {
             return Ok(());
         };
         let mut payload = serde_json::Map::new();
@@ -129,6 +137,7 @@ impl ApplyAction {
     // (operation, execution, claim) as separate parameters; bundling them
     // into a struct would only rename the same nine fields.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(feature = "ui"), allow(unused_mut))]
     async fn completion_plan(
         host: &Workers,
         snapshot: &crate::scheduler::core::commit::aggregate::ProcessSnapshot,
@@ -301,6 +310,7 @@ impl ApplyAction {
                 // `catches` included: the completion is its *act* completing,
                 // which then runs into its handlers.
                 let success = matches!(kind, ActionKind::Complete | ActionKind::Submit);
+                #[cfg(feature = "ui")]
                 if success {
                     Self::validate_decision_inputs(host, snapshot, task, &mut inputs).await?;
                 }

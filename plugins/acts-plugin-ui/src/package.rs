@@ -42,14 +42,22 @@ impl ActPackage for A2uiPackage {
             icon: "icon-ui-a2ui",
             doc: "https://a2ui.org/specification/v1.0-a2ui/",
             version: "1.0.0",
-            // The schema validates the step's **params**, and a UI step
-            // carries none — the declaration rides `Step.ui`, where the
-            // provider validates it at render (spec checklist §4.2). This
+            // The schema validates the step's **params**: either empty (the
+            // declaration rides `Step.ui`, the compatible way) or a `data`
+            // id naming a declaration in the plugin's ui data store
+            // (the `ui:publish` action). The provider validates the
+            // declaration itself at render (spec checklist §4.2). This
             // definition's `resources` carry a ready-made declaration.
             schema: json!({
                 "type": ["object", "null"],
                 "title": "Parameters",
-                "description": "The declared UI lives in `Step.ui`, not in params",
+                "description": "Either empty (the declared UI lives in `Step.ui`) or { \"data\": \"<id>\" } naming a declaration in the plugin's ui data store",
+                "properties": {
+                    "data": {
+                        "type": "string",
+                        "description": "id of a declaration stored in the engine's ui data store (the plugin publishes its seeds there)"
+                    }
+                },
                 "default": {}
             }),
             options: None,

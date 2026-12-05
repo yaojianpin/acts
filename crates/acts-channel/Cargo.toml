@@ -24,7 +24,7 @@ tokio = { workspace = true }
 tokio-stream = { features = ["net"], workspace = true }
 
 [dev-dependencies]
-acts = { workspace = true }
+acts = { workspace = true, features = ["ui"] }
 # The user registry lives in its own crate now: a case that logs in (or reads
 # `engine.acl()`'s user registry) installs it on the builder with
 # `with_user_acl()`.

@@ -49,8 +49,14 @@ xxhash-rust = { workspace = true }
 # The functional-test harness (`acts::testing::FlowFixture`) for downstream
 # crates: a package or plugin enables it in dev-dependencies and drives its
 # tests through the same public engine API the kernel's own cells use.
+# The `ui` feature compiles the declared-UI surface in (`crate::ui`: the
+# provider registry, the `ui:*` actions, `Step.ui`). It is opt-in — the
+# shipped dialect lives in the `acts-plugin-ui` plugin, which enables the
+# feature; without it the `ui:*` actions answer an explicit "not built
+# with the ui feature" refusal.
 default = []
 test-utils = []
+ui = []
 
 [dev-dependencies]
 clap = { workspace = true, features = ["derive"] }

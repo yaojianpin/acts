@@ -1,6 +1,8 @@
+#[cfg(feature = "ui")]
+use crate::Message;
 use crate::{
     AccessControl, ActFunction, ActPackage, ActPlugin, ActUserVar, Channel, ChannelOptions, Config,
-    Message, Principal, Signal, Vars,
+    Principal, Signal, Vars,
     builder::EngineBuilder,
     export::Executor,
     package::{self, ActPackageRegister},
@@ -178,20 +180,34 @@ impl Engine {
         self.runtime.env().register_fn(function, provider)
     }
 
+    /// The engine's durable store: the packages, models, procs, tasks,
+    /// messages and vars tables, over the configured [`KvStore`](crate::store::KvStore)
+    /// backend. A plugin that owns durable data reaches the same rows every
+    /// subsystem reads and writes through here (see `acts-plugin-ui`, whose
+    /// ui declarations live as `catalog: ui` package rows, published and
+    /// resolved through the same [`Store::publish`](crate::Store::publish)
+    /// path `pack:publish` uses).
+    pub fn store(&self) -> Arc<crate::Store> {
+        self.runtime.store()
+    }
+
     /// Register a UI provider under its own [`crate::ui::UiProvider::name`]
     /// — the name the declaring step's `uses` package routes to (the shipped
     /// dialect is the `acts.ui.a2ui` package's id, see `doc/design/ui.md`).
     /// One name, one provider: a second registration under a taken name is
     /// refused. Call it from [`ActPlugin::prepare`] or an embedder.
+    #[cfg(feature = "ui")]
     pub fn register_ui(&self, provider: Arc<dyn crate::ui::UiProvider>) -> crate::Result<()> {
         self.runtime.ui_registry().register(provider)
     }
 
     /// Emit UI envelopes as `type: "ui"` messages on the engine's channels.
     ///
-    /// This is the plugin-side path: the kernel emits the `ui:fetch` render
-    /// stream itself; a provider's terminal [`crate::ui::UiProvider::close`]
-    /// envelopes go out through here when the act settles.
+    /// This is the plugin-side path: a provider's [`crate::ui::UiProvider::fetch`]
+    /// sends its render stream through here, and its terminal
+    /// [`crate::ui::UiProvider::close`] envelopes go out when the act
+    /// settles.
+    #[cfg(feature = "ui")]
     pub fn emit_ui(&self, messages: &[Message]) {
         let emitter = self.runtime.emitter();
         for message in messages {
@@ -463,6 +479,7 @@ impl Engine {
                         // still applies the resource gate to the envelope's
                         // rn/owner/assignee, so a render only reaches
                         // subscribers the run's resource policy admits.
+                        #[cfg(feature = "ui")]
                         if msg.r#type == crate::ui::MESSAGE_TYPE {
                             return true;
                         }

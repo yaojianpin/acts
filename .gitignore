@@ -21,8 +21,8 @@ doc/book/
 .claude
 docs/
 .superpowers/
-data/
-logs/
+/data/
+/logs/
 # the a2ui-web example: bun/vite workspace and its static build output
 node_modules/
 examples/plugins/a2ui-web/web/dist/

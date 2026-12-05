@@ -426,6 +426,34 @@ pub async fn ui_data(
     call(&state, &principal, acts::ACTION_UI_DATA, data).await
 }
 
+/// Store (or replace) one named ui declaration (`ui:publish`) — the ACL's
+/// `deploy` grant gates it, the same category `pack:publish` sits in.
+pub async fn ui_publish(
+    State(state): State<Arc<Engine>>,
+    Extension(principal): Extension<Principal>,
+    Json(data): Json<Vars>,
+) -> Result<impl IntoResponse, AppError> {
+    call(&state, &principal, acts::ACTION_UI_PUBLISH, data).await
+}
+
+/// Read back one stored ui declaration (`ui:get`, `read` grant).
+pub async fn ui_get(
+    State(state): State<Arc<Engine>>,
+    Extension(principal): Extension<Principal>,
+    Json(data): Json<Vars>,
+) -> Result<impl IntoResponse, AppError> {
+    call(&state, &principal, acts::ACTION_UI_GET, data).await
+}
+
+/// Remove one stored ui declaration (`ui:rm`, `deploy` grant).
+pub async fn ui_rm(
+    State(state): State<Arc<Engine>>,
+    Extension(principal): Extension<Principal>,
+    Json(data): Json<Vars>,
+) -> Result<impl IntoResponse, AppError> {
+    call(&state, &principal, acts::ACTION_UI_RM, data).await
+}
+
 /// Fire a deployed trigger from an HTTP POST whose JSON body becomes the
 /// trigger payload — a webhook-style URL trigger is just a `manual` trigger
 /// reached over HTTP.

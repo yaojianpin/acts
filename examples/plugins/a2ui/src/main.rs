@@ -21,10 +21,8 @@
 //! fills the remark field · `w <path> <value>` writes any data-model path ·
 //! `refresh` refetches the surface · `q` quits.
 
-use acts::{
-    ChannelOptions, Message, MessageState, Principal, Vars, Workflow,
-    ui::{WIRE_ENVELOPE, WIRE_SURFACE},
-};
+use acts::{ChannelOptions, Message, MessageState, Principal, Vars, Workflow};
+use acts_plugin_ui::{WIRE_ENVELOPE, WIRE_SURFACE};
 use serde_json::{Value as JsonValue, json};
 use std::{collections::HashMap, io::BufRead, time::Duration};
 use tokio::sync::mpsc;

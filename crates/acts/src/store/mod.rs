@@ -52,6 +52,8 @@ pub enum StoreIden {
     Channels,
     #[strum(serialize = "events")]
     Events,
+    #[strum(serialize = "ui_datas")]
+    UiData,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
