@@ -22,24 +22,39 @@
 //! real engine, a real run and a real channel — and its doc says so rather than
 //! re-deriving the store's own setup.
 
+#[cfg(feature = "delivery")]
 use std::time::Duration;
 
+#[cfg(feature = "delivery")]
 use parking_lot::Mutex;
+#[cfg(feature = "delivery")]
 use serial_test::serial;
 
+#[cfg(feature = "delivery")]
+use crate::Store;
+#[cfg(feature = "delivery")]
+use crate::TaskState;
+#[cfg(feature = "delivery")]
 use crate::config::ConfigData;
+#[cfg(feature = "delivery")]
 use crate::data::DeliveryStatus;
+#[cfg(feature = "delivery")]
 use crate::scheduler::core::health::HealthState;
+#[cfg(feature = "delivery")]
 use crate::scheduler::runtime::TEST_TICK_MS;
+#[cfg(feature = "delivery")]
 use crate::utils::test::USES_SET;
-use crate::{ChannelOptions, Message, Store, TaskState};
+#[cfg(feature = "delivery")]
+use crate::{ChannelOptions, Message};
 
+#[cfg(feature = "delivery")]
 use super::*;
 
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "delivery")]
 type Seen = Arc<Mutex<Vec<Message>>>;
 
 /// Register an ack channel that records the irq act's message but never
@@ -53,6 +68,7 @@ type Seen = Arc<Mutex<Vec<Message>>>;
 /// deliveries per run and store two delivery rows. Scoped this way `seen` names
 /// exactly the act's deliveries: the first is the initial dispatch and every
 /// later one is a retry-timer re-send of the very same delivery row.
+#[cfg(feature = "delivery")]
 fn record_without_ack(engine: &Engine, id: &str) -> Seen {
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let rx = seen.clone();
@@ -77,6 +93,7 @@ fn record_without_ack(engine: &Engine, id: &str) -> Seen {
 
 /// A process's delivery rows. A one-step irq run on one ack channel has exactly
 /// one (its act message); a cell names it to follow the retry timer's unit.
+#[cfg(feature = "delivery")]
 async fn deliveries_of(store: &Store, pid: &str) -> Vec<crate::data::Delivery> {
     store
         .deliveries()
@@ -104,6 +121,7 @@ async fn deliveries_of(store: &Store, pid: &str) -> Vec<crate::data::Delivery> {
 /// loop's own health. The store-level scan is pinned by
 /// `retry_scan_rearms_open_rows_and_errors_the_exhausted`, which reads a frozen
 /// row directly.
+#[cfg(feature = "delivery")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_timer_message_retry_survives_store_outage_and_rearms_on_heal() {
@@ -114,6 +132,7 @@ async fn sch_timer_message_retry_survives_store_outage_and_rearms_on_heal() {
     .await;
 }
 
+#[cfg(feature = "delivery")]
 async fn message_retry_survives_store_outage_and_rearms_on_heal_inner() {
     let kv = OutageKv::new();
     let engine = engine_on(kv.store()).await;
@@ -220,6 +239,7 @@ async fn message_retry_survives_store_outage_and_rearms_on_heal_inner() {
 /// `Created`/`Delivered`). The store-level half of the error transition is
 /// `retry_scan_rearms_open_rows_and_errors_the_exhausted`; this cell is the
 /// engine-level half across a restart.
+#[cfg(feature = "delivery")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_timer_message_retry_resumes_after_restart_and_errored_stays_dead() {
@@ -230,6 +250,7 @@ async fn sch_timer_message_retry_resumes_after_restart_and_errored_stays_dead() 
     .await;
 }
 
+#[cfg(feature = "delivery")]
 async fn message_retry_resumes_after_restart_and_errored_stays_dead_inner() {
     let store: Arc<dyn KvStore> = Arc::new(MemoryStore::new());
     let config = Config {
@@ -381,6 +402,7 @@ async fn message_retry_resumes_after_restart_and_errored_stays_dead_inner() {
 /// Poll the first delivery row of `pid` into existence: the act message's
 /// dispatch stores it on the process's own shard, so it appears an operation after the
 /// run starts.
+#[cfg(feature = "delivery")]
 async fn poll_first_delivery(engine: &Engine, store: &Store, pid: &str) -> crate::data::Delivery {
     let what = format!("the first delivery row of {pid}");
     poll_until_dumped(
@@ -407,6 +429,7 @@ async fn poll_first_delivery(engine: &Engine, store: &Store, pid: &str) -> crate
 /// reached through a real run, a real ack channel and the engine's own
 /// redelivery path (`emit_delivery`), so the channel sees the re-send rather
 /// than the store test's returned row.
+#[cfg(feature = "delivery")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_timer_unacked_delivery_is_re_sent_with_its_own_row() {
@@ -417,6 +440,7 @@ async fn sch_timer_unacked_delivery_is_re_sent_with_its_own_row() {
     .await;
 }
 
+#[cfg(feature = "delivery")]
 async fn an_unacked_delivery_is_re_sent_with_its_own_row_inner() {
     let engine = engine_on(Arc::new(MemoryStore::new())).await;
     let store = engine.runtime().store();
@@ -496,6 +520,7 @@ async fn an_unacked_delivery_is_re_sent_with_its_own_row_inner() {
 /// `retry_scan_rearms_open_rows_and_errors_the_exhausted`, reached through a
 /// real engine and a real channel: the *observable* is that the channel stops
 /// being re-sent.
+#[cfg(feature = "delivery")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_timer_unacked_delivery_exhausts_its_retries_into_error() {
@@ -506,6 +531,7 @@ async fn sch_timer_unacked_delivery_exhausts_its_retries_into_error() {
     .await;
 }
 
+#[cfg(feature = "delivery")]
 async fn an_unacked_delivery_exhausts_its_retries_into_error_inner() {
     let config = Config {
         data: ConfigData {
@@ -597,6 +623,7 @@ async fn an_unacked_delivery_exhausts_its_retries_into_error_inner() {
 /// what this cell pins, is that a *durably* acknowledged delivery is never
 /// retried again: its row keeps the retry count and update time the ack wrote,
 /// across the retry windows that follow.
+#[cfg(feature = "delivery")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_timer_redelivery_reaches_only_its_owning_channel() {
@@ -607,6 +634,7 @@ async fn sch_timer_redelivery_reaches_only_its_owning_channel() {
     .await;
 }
 
+#[cfg(feature = "delivery")]
 async fn a_redelivery_reaches_only_its_owning_channel_inner() {
     let engine = engine_on(Arc::new(MemoryStore::new())).await;
 
@@ -781,6 +809,7 @@ async fn a_redelivery_reaches_only_its_owning_channel_inner() {
 /// the same outcome is reached through a real run, a real channel and the
 /// engine's own emission path — and then, by finishing the run, that the row
 /// cannot hold it out of the sweeper.
+#[cfg(feature = "delivery")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_timer_delivery_stored_after_its_task_closed_is_born_settled() {
@@ -791,6 +820,7 @@ async fn sch_timer_delivery_stored_after_its_task_closed_is_born_settled() {
     .await;
 }
 
+#[cfg(feature = "delivery")]
 async fn a_delivery_stored_after_its_task_closed_is_born_settled_inner() {
     let engine = engine_on(Arc::new(MemoryStore::new())).await;
     let store = engine.runtime().store();

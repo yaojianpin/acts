@@ -297,6 +297,7 @@ async fn cleanup_process(
     // reclamation leaves blocks every later one.
     let _projection = runtime.workers().lock_projection(pid).await;
     runtime.writer().flush_pid(pid).await?;
+    #[cfg(feature = "delivery")]
     if runtime.store().has_unsettled_deliveries(pid).await? {
         return Ok(false);
     }

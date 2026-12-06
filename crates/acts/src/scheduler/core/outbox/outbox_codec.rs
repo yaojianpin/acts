@@ -241,6 +241,7 @@ impl std::error::Error for OutboxCodecError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "delivery")]
     use crate::scheduler::core::outbox::records::OutboxEvent;
 
     fn pending() -> OutboxRecord {
@@ -388,6 +389,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "delivery")]
     #[test]
     fn codec_round_trips_a_typed_receipt_and_reads_a_v1_string() {
         let base = pending();

@@ -27,8 +27,9 @@ tokio-stream = { features = ["net"], workspace = true }
 # `acl` brings the store-backed user registry and `snap` the secure-variable
 # registry: a case that logs in (or reads `engine.acl()`'s user registry)
 # installs them on the builder, and the snap client surface drives the
-# `snap:*` actions against a real engine.
-acts = { workspace = true, features = ["ui", "acl", "snap"] }
+# `snap:*` actions against a real engine. `delivery` is the server-side
+# subscription surface the client's ack flows exercise.
+acts = { workspace = true, features = ["delivery", "ui", "acl", "snap"] }
 futures = { workspace = true }
 # The tests boot the server the way `acts-server` boots it — the shipped engine
 # with the shipped gRPC plugin — so the client is exercised against the server

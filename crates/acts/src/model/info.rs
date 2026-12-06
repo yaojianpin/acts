@@ -526,6 +526,7 @@ impl From<&data::Task> for TaskInfo {
     }
 }
 
+#[cfg(feature = "delivery")]
 impl MessageInfo {
     /// Build the manager view of one delivery: delivery state/identity joined
     /// with the payload and workflow context of its canonical message.

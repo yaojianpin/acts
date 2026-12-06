@@ -776,6 +776,7 @@ impl RowProjector {
             return Ok(false);
         }
         self.writer.flush_pid(&snapshot.process_id).await?;
+        #[cfg(feature = "delivery")]
         if self
             .store()
             .has_unsettled_deliveries(&snapshot.process_id)
@@ -925,6 +926,7 @@ impl RowProjector {
         }
 
         if task.state.is_terminal() && !was_terminal {
+            #[cfg(feature = "delivery")]
             self.store()
                 .close_deliveries(&snapshot.process_id, wire)
                 .await?;

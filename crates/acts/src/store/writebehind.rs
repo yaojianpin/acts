@@ -43,6 +43,7 @@ pub(crate) enum WriteOp {
     /// The rows are boxed: every shard's bounded queue is pre-allocated at
     /// op-size slots, and a message plus a delivery inline would multiply that
     /// buffer by their ~500 bytes for an op that is one row pair.
+    #[cfg(feature = "delivery")]
     StoreDelivery {
         message: Box<crate::data::Message>,
         delivery: Box<crate::data::Delivery>,
@@ -65,6 +66,7 @@ impl WriteOp {
             WriteOp::RemoveProc { pid } => Some(pid.as_str()),
             // the message's process is the shard its row must follow: the
             // task writes and the removal of that process
+            #[cfg(feature = "delivery")]
             WriteOp::StoreDelivery { delivery, .. } => Some(delivery.pid.as_str()),
             // Only the barrier has no process: `flush` queues one on every
             // shard, so it acks once the whole backlog is applied.
@@ -390,6 +392,7 @@ impl StoreWriter {
                 // routes to the same shard.
                 Ok(())
             }
+            #[cfg(feature = "delivery")]
             WriteOp::StoreDelivery {
                 message,
                 delivery,
@@ -435,6 +438,7 @@ impl StoreWriter {
 /// [`WriteOp::StoreDelivery`]. `Ok(false)` means nothing was stored: the
 /// process is gone, so the message is delivered without a delivery row instead
 /// of re-creating rows behind its removal.
+#[cfg(feature = "delivery")]
 pub(crate) async fn store_delivery(
     writer: &StoreWriter,
     message: &crate::data::Message,
@@ -576,14 +580,17 @@ mod tests {
             }
         }
 
+        #[cfg(feature = "delivery")]
         fn set_fail(&self, fail: bool) {
             self.fail_put.store(fail, Ordering::SeqCst);
         }
 
+        #[cfg(feature = "delivery")]
         fn arm_gate(&self) {
             self.gate.store(true, Ordering::SeqCst);
         }
 
+        #[cfg(feature = "delivery")]
         fn disarm_gate(&self) {
             self.gate.store(false, Ordering::SeqCst);
         }
@@ -591,10 +598,12 @@ mod tests {
         /// Park only the `put`s whose key carries this pid (a collection row's
         /// index keys embed the pid): that pid's shard writer stalls inside
         /// the store while every other shard keeps working.
+        #[cfg(feature = "delivery")]
         fn gate_pid(&self, pid: &str) {
             *self.gate_key.lock() = Some(pid.to_string());
         }
 
+        #[cfg(feature = "delivery")]
         fn disarm_pid_gate(&self) {
             *self.gate_key.lock() = None;
         }
@@ -612,6 +621,7 @@ mod tests {
         /// ever waits for one that already finished. A writer that applies its
         /// ops one after another never reaches the latch, so its caller times
         /// out instead of the two writes ever overlapping.
+        #[cfg(feature = "delivery")]
         fn arm_join(&self, writes: usize) {
             self.in_flight.store(0, Ordering::SeqCst);
             self.open.store(false, Ordering::SeqCst);
@@ -620,11 +630,13 @@ mod tests {
         }
 
         /// Most `put`s observed inside the store at the same time.
+        #[cfg(feature = "delivery")]
         fn peak(&self) -> usize {
             self.peak.load(Ordering::SeqCst)
         }
 
         /// Yield until the writer task is parked inside a gated `put`.
+        #[cfg(feature = "delivery")]
         async fn wait_entered(&self) {
             while !self.in_gate.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
@@ -711,6 +723,7 @@ mod tests {
 
     /// Two pids the shard router assigns to distinct shards. The mapping is a
     /// hash now, so the second name is searched for rather than assumed.
+    #[cfg(feature = "delivery")]
     fn pids_on_distinct_shards(shards: usize) -> (String, String) {
         assert!(shards > 1, "distinct shards need more than one shard");
         let router = LaneRouter::new(shards);
@@ -730,6 +743,7 @@ mod tests {
     /// test here drives the shards with. `tid` stays empty: a delivery that
     /// names a task is dropped unless that task's process row exists, and the
     /// tests here are about the write path, not the read model.
+    #[cfg(feature = "delivery")]
     fn delivery(pid: &str, mid: &str) -> WriteOp {
         let (reply, _rx) = oneshot::channel();
         WriteOp::StoreDelivery {
@@ -748,20 +762,24 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "delivery")]
     async fn enqueue(writer: &StoreWriter, pid: &str) {
         writer.send(delivery(pid, &message_id(pid))).await.unwrap();
     }
 
+    #[cfg(feature = "delivery")]
     fn message_id(pid: &str) -> String {
         format!("msg-{pid}")
     }
 
+    #[cfg(feature = "delivery")]
     async fn durable(store: &Store, pid: &str) -> bool {
         matches!(store.messages().find(&message_id(pid)).await, Ok(Some(_)))
     }
 
     /// `flush` acks `Ok` only when every write queued before the barrier was
     /// applied: a failing write is reported to the caller that flushes.
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn flush_reports_earlier_write_failure_and_recovers() {
         let (store, kv, writer) = test_writer();
@@ -801,6 +819,7 @@ mod tests {
 
     /// Two failing writes on one shard: the shard keeps the first failure
     /// (the second does not replace it) and the flush still reports it.
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn flush_keeps_the_first_of_several_shard_failures() {
         let (_, kv, writer) = test_writer();
@@ -815,6 +834,7 @@ mod tests {
 
     /// Two shards whose consumers are aborted after their barriers were
     /// queued: the flush sees two dropped acks and keeps the first one.
+    #[cfg(feature = "delivery")]
     #[tokio::test(flavor = "multi_thread")]
     async fn flush_keeps_the_first_of_two_dropped_barrier_acks() {
         let kv = Arc::new(TestKv::new());
@@ -864,6 +884,7 @@ mod tests {
 
     /// `flush_pid` barriers the pid's own shard only: it acks while another
     /// shard is stuck mid-write — where the global `flush` waits for it.
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn flush_pid_waits_only_for_its_own_shard() {
         let (store, kv, writer) = test_writer();
@@ -902,6 +923,7 @@ mod tests {
     /// `close` flushes pending writes first, waits for an in-flight write to
     /// finish, and joins the writer tasks, so nothing is left running when it
     /// returns.
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn close_waits_for_in_flight_write_and_joins_the_thread() {
         let (store, kv, writer) = test_writer();
@@ -938,6 +960,7 @@ mod tests {
 
     /// After `close` the writer is gone: further sends fail with the
     /// structured shutdown error, and `close` is idempotent.
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn send_and_flush_fail_after_close() {
         let (store, _, writer) = test_writer();
@@ -962,6 +985,7 @@ mod tests {
     /// `RemoveProc` is applied after the writes queued before it, then
     /// deletes the process's rows; one flush covers both and reports no
     /// failure. Removing an absent process is a no-op.
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn remove_proc_drops_rows_after_pending_writes() {
         let (store, _, writer) = test_writer();
@@ -993,6 +1017,7 @@ mod tests {
 
     /// Writer depth is the number of accepted-but-not-consumed operations;
     /// in-flight writes are not part of depth. The watermark stays observable.
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn writer_tracks_backlog_watermark() {
         let kv = Arc::new(TestKv::new());
@@ -1017,6 +1042,7 @@ mod tests {
     /// A full shard makes the bookkeeping wait for room (never drop it) and
     /// latches the writer saturated, so producers can see that the store is
     /// behind instead of piling more work onto it.
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn a_full_shard_stalls_bookkeeping_and_latches_saturation() {
         let kv = Arc::new(TestKv::new());
@@ -1074,6 +1100,7 @@ mod tests {
     /// concurrently — two of them sit inside the store at the same time — while
     /// every op of one pid is applied by one shard in enqueue order, which is
     /// what the deferred removal of a process relies on.
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn independent_pids_overlap_while_one_pid_keeps_its_order() {
         let (store, kv, writer) = test_writer();
@@ -1108,6 +1135,7 @@ mod tests {
 
     // ========== backlog accounting, closed writers and workdir removal ==========
 
+    #[cfg(feature = "delivery")]
     #[test]
     fn write_op_pid_and_barrier_have_no_process() {
         let (tx, _rx) = oneshot::channel();
@@ -1159,6 +1187,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn send_fails_when_the_consumer_is_gone() {
         let kv = Arc::new(TestKv::new());
@@ -1173,6 +1202,7 @@ mod tests {
         assert!(matches!(err, ActError::Shutdown), "got: {err}");
     }
 
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn flush_reports_a_barrier_whose_consumer_was_aborted() {
         let kv = Arc::new(TestKv::new());
@@ -1200,6 +1230,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn flush_pid_reports_a_barrier_whose_consumer_was_aborted() {
         let kv = Arc::new(TestKv::new());
@@ -1226,6 +1257,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn store_delivery_reports_a_closed_writer() {
         let (_, _, writer) = test_writer();

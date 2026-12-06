@@ -79,6 +79,7 @@ fn serve_provider(engine: &Engine, provider: &Principal) -> (Arc<AtomicUsize>, A
     let denied = Arc::new(AtomicUsize::new(0));
     let chan = engine.channel_with_options(&ChannelOptions {
         id: provider.subject().to_string(),
+        #[cfg(feature = "delivery")]
         ack: false,
         r#type: "req".into(),
         uses: PROVIDER.into(),
@@ -134,6 +135,7 @@ fn watch_act(
     let seen = Arc::new(std::sync::Mutex::new(None));
     let chan = engine.channel_with_options(&ChannelOptions {
         id: "watcher".into(),
+        #[cfg(feature = "delivery")]
         ack: false,
         r#type: "step".into(),
         state: "created".into(),

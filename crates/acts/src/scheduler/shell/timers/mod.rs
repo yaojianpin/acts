@@ -13,6 +13,7 @@
 //! also drives ready, recovery and outbox.
 
 mod cleanup;
+#[cfg(feature = "delivery")]
 mod retry;
 mod trigger;
 

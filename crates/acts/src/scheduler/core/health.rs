@@ -376,7 +376,8 @@ pub(crate) struct KernelSchedule {
     pub(crate) projection: Duration,
     /// The schedule-trigger timer (due `schedule` rows).
     pub(crate) trigger: Duration,
-    /// The message-retry timer (unacked deliveries).
+    /// The message-retry timer (unacked deliveries). The pass itself exists
+    /// only with the `delivery` feature; the slot keeps the loop's cadence.
     pub(crate) retry: Duration,
     /// The terminal-run cleanup loop.
     pub(crate) cleanup: Duration,
@@ -433,6 +434,7 @@ impl TimerGuards {
     }
 
     /// The message-retry timer's guard.
+    #[cfg(feature = "delivery")]
     pub(crate) fn retry(&self) -> &Arc<LoopGuard> {
         &self.retry
     }

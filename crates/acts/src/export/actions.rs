@@ -479,12 +479,14 @@ pub async fn apply_as(
             value(executor.task().get(&pid, &tid).await)
         }
         // msg
+        #[cfg(feature = "delivery")]
         "msg:ls" => {
             let query = options
                 .get::<crate::query::Query>("query")
                 .unwrap_or_else(|| crate::query::Query::new().limit(100));
             value(executor.msg().list(&query).await)
         }
+        #[cfg(feature = "delivery")]
         "msg:get" => {
             let id = pop(&mut options, "id")?;
             value(executor.msg().get(&id).await)
@@ -493,12 +495,14 @@ pub async fn apply_as(
         // (`msg:sub`), the filters it carries and when it was last seen —
         // the read side of the durable subscription (`msg chans`/`msg chan`
         // over the CLI).
+        #[cfg(feature = "delivery")]
         "msg:channels" => {
             let query = options
                 .get::<crate::query::Query>("query")
                 .unwrap_or_else(|| crate::query::Query::new().limit(100));
             value(executor.msg().channels(&query).await)
         }
+        #[cfg(feature = "delivery")]
         "msg:channel" => {
             let id = pop(&mut options, "id")?;
             value(executor.msg().channel(&id).await)
@@ -514,6 +518,7 @@ pub async fn apply_as(
                 &client_id,
             )))
         }
+        #[cfg(feature = "delivery")]
         "msg:ack" => {
             let id = pop(&mut options, "id")?;
             value(executor.msg().ack(&id).await)
@@ -521,11 +526,14 @@ pub async fn apply_as(
         // Re-sending is split by scope: `msg:redo` re-sends one error
         // delivery to its channel, `msg:redo_all` re-sends every error
         // delivery (the retry timer carries them out).
+        #[cfg(feature = "delivery")]
         "msg:redo" => {
             let id = pop(&mut options, "id")?;
             value(executor.msg().redo(&id).await)
         }
+        #[cfg(feature = "delivery")]
         "msg:redo_all" => value(executor.msg().redo_all().await),
+        #[cfg(feature = "delivery")]
         "msg:clear" => {
             if let Some(id) = options.get::<String>("id") {
                 // clear one error delivery
@@ -535,16 +543,30 @@ pub async fn apply_as(
                 value(executor.msg().clear(pid).await)
             }
         }
+        #[cfg(feature = "delivery")]
         "msg:rm" => {
             let id = pop(&mut options, "id")?;
             value(executor.msg().rm(&id).await)
         }
+        #[cfg(feature = "delivery")]
         "msg:unsub" => {
             let client_id = pop(&mut options, "client_id")?;
             // The channel key carries the subscriber's subject, so a caller
             // only names a channel in its own namespace.
             let chan_id = ChannelOptions::subscription_id(principal.subject(), &client_id);
             value(executor.msg().unsub(&chan_id).await)
+        }
+        // The `delivery` feature is compiled out: every delivery-backed
+        // `msg:` action answers the same explicit refusal — a caller (the
+        // CLI, a channel client) must be told the engine stores no
+        // deliveries at all, not that the action was unknown. `msg:sub`
+        // stays: composing a subscription key needs no stored delivery.
+        #[cfg(not(feature = "delivery"))]
+        name if name.starts_with("msg:") && name != crate::acl::ACTION_SUBSCRIBE => {
+            Err(Error::Invalid(format!(
+                "the action '{name}' needs the delivery feature, which this engine was not \
+                 built with (rebuild with the 'delivery' feature of the acts crate)"
+            )))
         }
         // event
         "evt:ls" => {
@@ -1220,11 +1242,13 @@ mod tests {
 
     /// The grants the two users share in the message tests: the delivery's
     /// owner and the channel's namespace decide the rest.
+    #[cfg(feature = "delivery")]
     const MSG_ALLOW: &[&str] = &["model:deploy", "proc:start", "msg:ack", "msg:unsub"];
 
     /// Acking needs both the `msg:ack` grant and the delivery's channel
     /// subject: a peer with the same grant cannot settle another subject's
     /// delivery, while the channel's own subject can.
+    #[cfg(feature = "delivery")]
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial]
     async fn an_ack_is_scoped_to_the_channel_subject() {
@@ -1319,6 +1343,7 @@ mod tests {
 
     /// ...and a user without the grant cannot ack, however the delivery
     /// belongs.
+    #[cfg(feature = "delivery")]
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial]
     async fn an_ack_without_the_grant_is_refused() {
@@ -1389,6 +1414,7 @@ mod tests {
     /// `msg:unsub` names a client id, not a channel: the subject is prefixed
     /// server-side, so the subscription a caller opened is the one its own
     /// unsub reaches — and no other subject's, whatever id it names.
+    #[cfg(feature = "delivery")]
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial]
     async fn an_unsub_reaches_only_the_callers_own_namespace() {
@@ -1509,6 +1535,7 @@ mod tests {
     /// channel key, subject, declared filters), and a caller without the
     /// grant is refused — a subscription's configuration is a read, like
     /// every catalogue row.
+    #[cfg(feature = "delivery")]
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial]
     async fn persisted_channels_are_readable_through_the_action_table() {
@@ -2219,47 +2246,51 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("tid is required"));
 
-        // message catalogue and deliveries
-        assert!(apply(&engine, "msg:ls", Vars::new()).await.is_ok());
-        assert!(
-            apply(&engine, "msg:get", Vars::new().with("id", "gone"))
-                .await
-                .is_err()
-        );
-        let _ = apply(&engine, "msg:ack", Vars::new().with("id", "gone")).await;
-        assert_eq!(
-            apply(&engine, "msg:redo_all", Vars::new()).await.unwrap(),
-            JsonValue::Null
-        );
-        assert_eq!(
-            apply(&engine, "msg:redo", Vars::new().with("id", "gone"))
-                .await
-                .unwrap(),
-            JsonValue::Null
-        );
-        assert_eq!(
-            apply(&engine, "msg:clear", Vars::new()).await.unwrap(),
-            JsonValue::Null
-        );
-        assert_eq!(
-            apply(&engine, "msg:clear", Vars::new().with("pid", "gone"))
-                .await
-                .unwrap(),
-            JsonValue::Null
-        );
-        assert_eq!(
-            apply(&engine, "msg:clear", Vars::new().with("id", "gone"))
-                .await
-                .unwrap(),
-            JsonValue::Null
-        );
-        assert_eq!(
-            apply(&engine, "msg:rm", Vars::new().with("id", "gone"))
-                .await
-                .unwrap(),
-            json!(true),
-            "deleting an absent delivery is an idempotent success"
-        );
+        // message catalogue and deliveries (`delivery` feature; without it
+        // every `msg:` action but `msg:sub` answers the feature refusal)
+        #[cfg(feature = "delivery")]
+        {
+            assert!(apply(&engine, "msg:ls", Vars::new()).await.is_ok());
+            assert!(
+                apply(&engine, "msg:get", Vars::new().with("id", "gone"))
+                    .await
+                    .is_err()
+            );
+            let _ = apply(&engine, "msg:ack", Vars::new().with("id", "gone")).await;
+            assert_eq!(
+                apply(&engine, "msg:redo_all", Vars::new()).await.unwrap(),
+                JsonValue::Null
+            );
+            assert_eq!(
+                apply(&engine, "msg:redo", Vars::new().with("id", "gone"))
+                    .await
+                    .unwrap(),
+                JsonValue::Null
+            );
+            assert_eq!(
+                apply(&engine, "msg:clear", Vars::new()).await.unwrap(),
+                JsonValue::Null
+            );
+            assert_eq!(
+                apply(&engine, "msg:clear", Vars::new().with("pid", "gone"))
+                    .await
+                    .unwrap(),
+                JsonValue::Null
+            );
+            assert_eq!(
+                apply(&engine, "msg:clear", Vars::new().with("id", "gone"))
+                    .await
+                    .unwrap(),
+                JsonValue::Null
+            );
+            assert_eq!(
+                apply(&engine, "msg:rm", Vars::new().with("id", "gone"))
+                    .await
+                    .unwrap(),
+                json!(true),
+                "deleting an absent delivery is an idempotent success"
+            );
+        }
         let sub = apply(
             &engine,
             crate::acl::ACTION_SUBSCRIBE,
@@ -2268,14 +2299,17 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(sub, json!("system/c1"));
-        let err = apply(&engine, "msg:unsub", Vars::new()).await.unwrap_err();
-        assert!(err.to_string().contains("client_id is required"));
-        assert_eq!(
-            apply(&engine, "msg:unsub", Vars::new().with("client_id", "c1"))
-                .await
-                .unwrap(),
-            JsonValue::Null
-        );
+        #[cfg(feature = "delivery")]
+        {
+            let err = apply(&engine, "msg:unsub", Vars::new()).await.unwrap_err();
+            assert!(err.to_string().contains("client_id is required"));
+            assert_eq!(
+                apply(&engine, "msg:unsub", Vars::new().with("client_id", "c1"))
+                    .await
+                    .unwrap(),
+                JsonValue::Null
+            );
+        }
 
         // trigger catalogue
         assert!(apply(&engine, "evt:ls", Vars::new()).await.is_ok());

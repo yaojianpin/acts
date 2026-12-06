@@ -13,12 +13,16 @@
 //! and is passed through verbatim (`fill_params`); that pass-through is pinned
 //! below so nobody mistakes the legacy expectations for kernel behavior.
 
+#[cfg(feature = "delivery")]
 use crate::{
-    ChannelOptions, MessageState, Principal, Step, Vars, Workflow,
-    acl::UserPolicy,
+    ChannelOptions,
     data::DeliveryStatus,
-    event::EventAction,
     query::{Expr, Filter, Query},
+};
+use crate::{
+    MessageState, Principal, Step, Vars, Workflow,
+    acl::UserPolicy,
+    event::EventAction,
     scheduler::{
         core::model::task_graph::TaskState,
         tests::{
@@ -2343,6 +2347,7 @@ fn assigner(name: &str) -> Principal {
 }
 
 /// Every delivery row of one execution instance.
+#[cfg(feature = "delivery")]
 async fn deliveries_of(fixture: &FlowFixture, tid: &str) -> Vec<crate::data::Delivery> {
     let q = Query::new().filter(Filter::and().expr(Expr::eq("tid", tid.to_string())));
     fixture
@@ -2356,6 +2361,7 @@ async fn deliveries_of(fixture: &FlowFixture, tid: &str) -> Vec<crate::data::Del
         .rows
 }
 
+#[cfg(feature = "delivery")]
 async fn wait_delivery_present(fixture: &FlowFixture, tid: &str, msg_id: &str) {
     poll_until("the act delivery row", || async {
         deliveries_of(fixture, tid)
@@ -2366,6 +2372,7 @@ async fn wait_delivery_present(fixture: &FlowFixture, tid: &str, msg_id: &str) {
     .await;
 }
 
+#[cfg(feature = "delivery")]
 async fn wait_delivery_status(
     fixture: &FlowFixture,
     tid: &str,
@@ -2387,6 +2394,7 @@ async fn wait_delivery_status(
 }
 
 /// The announced `type=assignment` notification.
+#[cfg(feature = "delivery")]
 async fn wait_assignment(fixture: &FlowFixture) -> crate::Message {
     poll_until("the assignment notification", || async {
         fixture
@@ -2406,6 +2414,7 @@ async fn wait_assignment(fixture: &FlowFixture) -> crate::Message {
 /// its id/state, the old delivery is superseded, the new owner receives the
 /// `type=assignment` message, the old owner is refused and the new one can
 /// decide. The durable action fact makes the transfer replayable.
+#[cfg(feature = "delivery")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_transfer_moves_the_owner_without_deciding_the_act() {
@@ -2763,6 +2772,7 @@ async fn sch_act_transfer_and_complete_have_one_winner() {
 
 /// Restart: `#assignment`, the superseded delivery and the assignment
 /// message are durable, and the new owner can decide the recovered act.
+#[cfg(feature = "delivery")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_transfer_survives_restart() {
@@ -3509,6 +3519,7 @@ async fn sch_act_transfer_and_delegate_have_one_winner() {
 
 /// Restart: the delegation, the assignment and the wire action survive, and
 /// the recovered delegatee decides with the audit fields intact.
+#[cfg(feature = "delivery")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_delegate_survives_restart() {

@@ -1489,9 +1489,15 @@ impl Workers {
                     }
                 }
                 _ = retry_ticker.tick() => {
-                    let timers = self.timer_guider.read().clone();
-                    if let Some(timers) = timers {
-                        timers.retry_tick().await;
+                    // The message-retry timer (`delivery` feature). Without
+                    // it the ticker keeps its select slot — an interval tick
+                    // with no store pass behind it.
+                    #[cfg(feature = "delivery")]
+                    {
+                        let timers = self.timer_guider.read().clone();
+                        if let Some(timers) = timers {
+                            timers.retry_tick().await;
+                        }
                     }
                 }
                 id = wake_rx.recv() => {
@@ -2927,7 +2933,9 @@ impl Workers {
 
     /// The assignment revision of the newest execution addressed by `wire`,
     /// when it declares one. The runtime reads it back after a committed
-    /// transfer to supersede the deliveries of the previous assignment.
+    /// transfer to supersede the deliveries of the previous assignment
+    /// (`delivery` feature).
+    #[cfg(feature = "delivery")]
     pub(crate) async fn assignment_rev(&self, process_id: &str, wire: &str) -> Result<Option<u64>> {
         let Some(snapshot) = self.snapshot(process_id).await? else {
             return Ok(None);

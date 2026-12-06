@@ -32,5 +32,7 @@ tokio = { features = ["rt-multi-thread"], workspace = true }
 # `acl` brings the store-backed user registry and `snap` the secure-variable
 # registry: a case that logs in installs them on the builder, and the
 # `snapshot` commands drive the `snap:*` actions against a real engine.
-acts = { workspace = true, features = ["acl", "snap"] }
+# `delivery` is what the server's transports subscribe with, so the repl
+# cases that observe a subscription's delivery rows need it too.
+acts = { workspace = true, features = ["acl", "delivery", "snap"] }
 acts-plugin-grpc = { workspace = true }

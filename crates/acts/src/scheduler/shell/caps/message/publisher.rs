@@ -8,12 +8,13 @@
 //! checkable, and every ack channel's delivery responsibility recoverable by
 //! the retry timer.
 
-use crate::{
-    Message, Result,
-    event::{DeliveryTargets, Emitter},
-    scheduler::core::outbox::records::{DurableMessageReceipt, OutboxReceipt},
-    store::{Store, writebehind::StoreWriter},
-};
+#[cfg(feature = "delivery")]
+use crate::event::{DeliveryTargets, Emitter};
+#[cfg(feature = "delivery")]
+use crate::scheduler::core::outbox::records::DurableMessageReceipt;
+#[cfg(feature = "delivery")]
+use crate::store::writebehind::StoreWriter;
+use crate::{Message, Result, scheduler::core::outbox::records::OutboxReceipt, store::Store};
 use std::sync::Arc;
 
 /// Why a durable handover did not complete.
@@ -24,6 +25,8 @@ pub(crate) enum PublishError {
     Store(crate::ActError),
     /// The ids are already bound to different content, or a derived row is
     /// inconsistent. Retrying cannot repair it; the record is quarantined.
+    /// (`delivery` feature: only the durable-row path can produce it.)
+    #[cfg(feature = "delivery")]
     Corrupt(String),
 }
 
@@ -36,16 +39,21 @@ impl From<crate::ActError> for PublishError {
 /// Writes one message's durable facts and reports their addressable receipt.
 pub(crate) struct DurableMessagePublisher {
     store: Arc<Store>,
+    /// The write-behind queue the delivery rows ride (`delivery` feature).
+    #[cfg(feature = "delivery")]
     writer: StoreWriter,
+    #[cfg(feature = "delivery")]
     targets: Arc<DeliveryTargets>,
     /// The emitter, for the message-delivery gate (see
     /// [`crate::event::MsgGate`]): a delivery row is a responsibility to
     /// hand the message over, so one is only created for a channel whose
-    /// subject may see the message.
+    /// subject may see the message. (`delivery` feature.)
+    #[cfg(feature = "delivery")]
     emitter: Arc<Emitter>,
 }
 
 impl DurableMessagePublisher {
+    #[cfg(feature = "delivery")]
     pub(crate) fn new(
         store: Arc<Store>,
         writer: StoreWriter,
@@ -60,6 +68,14 @@ impl DurableMessagePublisher {
         }
     }
 
+    /// The no-`delivery` build: the serving transport still hydrates the
+    /// message window from the durable task row, but no message or delivery
+    /// row exists to write.
+    #[cfg(not(feature = "delivery"))]
+    pub(crate) fn new(store: Arc<Store>) -> Self {
+        Self { store }
+    }
+
     /// Persist `message` and every matching ack channel's delivery row.
     ///
     /// The message's window is taken from the durable task row, not from any
@@ -72,51 +88,65 @@ impl DurableMessagePublisher {
         message: &mut Message,
     ) -> std::result::Result<OutboxReceipt, PublishError> {
         self.hydrate_timing(message).await?;
+        #[cfg(feature = "delivery")]
         let row = message.clone().into_message();
-        let targets = self.targets.matching(message);
-        let gate = self.emitter.msg_gate();
-        let mut delivery_ids = Vec::with_capacity(targets.len());
-        for target in targets {
-            // The delivery row is the channel's responsibility to hand the
-            // message over: a channel whose subject does not own the
-            // message's resource gets no row, so the retry timer never
-            // re-sends a message a subject must not read. A channel without
-            // a subject is an engine-side channel — the online dispatch's
-            // rule admits it (and `None` — no user registry — admits every
-            // matching channel).
-            if let Some(subject) = &target.subject
-                && let Some(gate) = &gate
-                && !gate(subject, message).await
-            {
-                continue;
+        #[cfg(feature = "delivery")]
+        let mut delivery_ids = {
+            let targets = self.targets.matching(message);
+            let gate = self.emitter.msg_gate();
+            let mut delivery_ids = Vec::with_capacity(targets.len());
+            for target in targets {
+                // The delivery row is the channel's responsibility to hand the
+                // message over: a channel whose subject does not own the
+                // message's resource gets no row, so the retry timer never
+                // re-sends a message a subject must not read. A channel without
+                // a subject is an engine-side channel — the online dispatch's
+                // rule admits it (and `None` — no user registry — admits every
+                // matching channel).
+                if let Some(subject) = &target.subject
+                    && let Some(gate) = &gate
+                    && !gate(subject, message).await
+                {
+                    continue;
+                }
+                let delivery = message.into_delivery(&target.chan_id, &target.pattern);
+                match crate::store::writebehind::store_delivery(&self.writer, &row, &delivery).await
+                {
+                    Ok(true) => delivery_ids.push(delivery.id),
+                    // The process's rows were already swept: there is no owner
+                    // left for a delivery responsibility. The canonical row is
+                    // still stored below, so the receipt remains addressable.
+                    Ok(false) => {}
+                    Err(error) => return Err(PublishError::Store(error)),
+                }
             }
-            let delivery = message.into_delivery(&target.chan_id, &target.pattern);
-            match crate::store::writebehind::store_delivery(&self.writer, &row, &delivery).await {
-                Ok(true) => delivery_ids.push(delivery.id),
-                // The process's rows were already swept: there is no owner
-                // left for a delivery responsibility. The canonical row is
-                // still stored below, so the receipt remains addressable.
-                Ok(false) => {}
-                Err(error) => return Err(PublishError::Store(error)),
+            if delivery_ids.is_empty() {
+                self.store.store_canonical_message(&row).await?;
             }
-        }
-        if delivery_ids.is_empty() {
-            self.store.store_canonical_message(&row).await?;
-        }
-        delivery_ids.sort_unstable();
-        let delivery_hash = delivery_hash(&delivery_ids);
-        let receipt = DurableMessageReceipt {
-            message_id: row.id.clone(),
-            payload_hash: row.content_hash(),
-            delivery_count: u32::try_from(delivery_ids.len()).unwrap_or(u32::MAX),
-            delivery_hash,
+            delivery_ids
         };
-        if !receipt.validate() {
-            return Err(PublishError::Corrupt(
-                "durable message receipt exceeds its bounds".into(),
-            ));
+        // Without the `delivery` feature no row is written: the receipt
+        // reports the empty delivery set and the online notification stays the
+        // only handover.
+        #[cfg(not(feature = "delivery"))]
+        return Ok(OutboxReceipt::legacy("message"));
+        #[cfg(feature = "delivery")]
+        {
+            delivery_ids.sort_unstable();
+            let delivery_hash = delivery_hash(&delivery_ids);
+            let receipt = DurableMessageReceipt {
+                message_id: row.id.clone(),
+                payload_hash: row.content_hash(),
+                delivery_count: u32::try_from(delivery_ids.len()).unwrap_or(u32::MAX),
+                delivery_hash,
+            };
+            if !receipt.validate() {
+                return Err(PublishError::Corrupt(
+                    "durable message receipt exceeds its bounds".into(),
+                ));
+            }
+            Ok(OutboxReceipt::durable(receipt))
         }
-        Ok(OutboxReceipt::durable(receipt))
     }
 
     /// Fill the message's wall-clock window from the task row the projection
@@ -158,6 +188,7 @@ impl DurableMessagePublisher {
     }
 }
 
+#[cfg(feature = "delivery")]
 fn delivery_hash(ids: &[String]) -> u64 {
     let mut bytes = Vec::new();
     for id in ids {
@@ -167,7 +198,7 @@ fn delivery_hash(ids: &[String]) -> u64 {
     xxhash_rust::xxh3::xxh3_64(&bytes)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "delivery"))]
 mod tests {
     use super::*;
     use crate::{MessageState, Vars, event::DeliveryTarget, store::MemoryStore};

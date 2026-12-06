@@ -456,14 +456,14 @@
 //! condition that holds runs its `action`:
 //!
 //! - `error` (the default) fails the step before the act reaches a client, with
-//!  `error.code = "validation_failed"` and the rule's own message — a `catches`
-//!  handler picks it up like any other failure.
+//!   `error.code = "validation_failed"` and the rule's own message — a `catches`
+//!   handler picks it up like any other failure.
 //! - `skip` drops the step and lets the flow continue (a concurrent-post approval
-//!  where the same person holds both posts).
+//!   where the same person holds both posts).
 //! - `next`/`submit` start the act and apply the action as its first decision —
-//!  automatic approval, with no `Created` request to a client; `abort`/`remove`
-//!  close it the same way. `back`, `cancel` and `push` need a target or `uses` a
-//!  rule does not carry and are refused.
+//!   automatic approval, with no `Created` request to a client; `abort`/`remove`
+//!   close it the same way. `back`, `cancel` and `push` need a target or `uses` a
+//!   rule does not carry and are refused.
 //!
 //! A condition that does not hold moves on to the next rule; when no rule fires,
 //! the act starts normally. A condition that cannot be evaluated always fails the
@@ -525,7 +525,7 @@
 //! - `SledStore` — `acts-store` feature `sled`
 //! - `RocksdbStore` — `acts-store` feature `rocksdb`
 //! - `ShardedStore` — no feature; spreads process-owned keys over several of the
-//!  backends above
+//!   backends above
 //!
 //! SQLite and Postgres make each commit durable before it returns. `SledStore`
 //! applies writes immediately and flushes in the background every 50 ms;

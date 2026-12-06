@@ -1,6 +1,7 @@
 pub(crate) mod act_executor;
 pub(crate) mod event_executor;
 pub(crate) mod ext_executor;
+#[cfg(feature = "delivery")]
 pub(crate) mod message_executor;
 pub(crate) mod model_executor;
 pub(crate) mod package_executor;
@@ -36,6 +37,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Executor {
     principal: Arc<Principal>,
+    #[cfg(feature = "delivery")]
     msg: message_executor::MessageExecutor,
     act: act_executor::ActExecutor,
     model: model_executor::ModelExecutor,
@@ -112,6 +114,7 @@ impl Executor {
         // rest of the runtime.
         let store = rt.store();
         Self {
+            #[cfg(feature = "delivery")]
             msg: message_executor::MessageExecutor::new(rt, &principal),
             act: act_executor::ActExecutor::new(rt, &principal),
             model: model_executor::ModelExecutor::new(&store, rt, &principal),
@@ -146,6 +149,7 @@ impl Executor {
     }
 
     /// executor for related message functions
+    #[cfg(feature = "delivery")]
     pub fn msg(&self) -> &message_executor::MessageExecutor {
         &self.msg
     }
@@ -265,14 +269,23 @@ mod tests {
             executor.proc().get("p1").await.map(|_| ()),
             executor.task().list(&Query::new()).await.map(|_| ()),
             executor.task().get("p1", "t1").await.map(|_| ()),
+            #[cfg(feature = "delivery")]
             executor.msg().list(&Query::new()).await.map(|_| ()),
+            #[cfg(feature = "delivery")]
             executor.msg().get("d1").await.map(|_| ()),
+            #[cfg(feature = "delivery")]
             executor.msg().ack("d1").await,
+            #[cfg(feature = "delivery")]
             executor.msg().rm("d1").await.map(|_| ()),
+            #[cfg(feature = "delivery")]
             executor.msg().clear(None).await,
+            #[cfg(feature = "delivery")]
             executor.msg().redo_all().await,
+            #[cfg(feature = "delivery")]
             executor.msg().clear_delivery("d1").await,
+            #[cfg(feature = "delivery")]
             executor.msg().redo("d1").await,
+            #[cfg(feature = "delivery")]
             executor.msg().unsub("c1").await,
             executor.evt().list(&Query::new()).await.map(|_| ()),
             executor.evt().get("e1").await.map(|_| ()),

@@ -34,6 +34,9 @@ pub(crate) enum OutboxReceipt {
 }
 
 impl OutboxReceipt {
+    /// The typed receipt of a durable message handover (`delivery` feature:
+    /// only the durable publisher confirms with it).
+    #[cfg(feature = "delivery")]
     pub(crate) fn durable(receipt: DurableMessageReceipt) -> Self {
         Self::DurableMessage(receipt)
     }

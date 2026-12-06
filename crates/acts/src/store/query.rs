@@ -287,9 +287,11 @@ impl TryFrom<Query> for JsonValue {
 #[cfg(test)]
 mod tests {
     use super::Expr;
+    #[cfg(feature = "delivery")]
+    use crate::store::DeliveryStatus;
     use crate::{
         query::{OrderBy, Sort},
-        store::{DeliveryStatus, ExprOp},
+        store::ExprOp,
     };
     use serde_json::json;
 
@@ -373,6 +375,7 @@ mod tests {
         assert_eq!(expr.op, ExprOp::GE);
     }
 
+    #[cfg(feature = "delivery")]
     #[test]
     fn store_query_expr_enum() {
         let expr = Expr::eq("a", DeliveryStatus::Acked);

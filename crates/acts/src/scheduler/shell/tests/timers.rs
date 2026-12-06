@@ -19,11 +19,13 @@ fn guider(runtime: &Arc<Runtime>) -> Arc<TimerGuider> {
 /// A store that fails exactly the next canonical-message point read. The
 /// delivery scan still works, so the retry pass reaches the per-row message
 /// lookup and must distinguish "the message is gone" from "the read failed".
+#[cfg(feature = "delivery")]
 struct MessageReadFaultKv {
     inner: crate::store::MemoryStore,
     armed: std::sync::atomic::AtomicBool,
 }
 
+#[cfg(feature = "delivery")]
 impl MessageReadFaultKv {
     fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -37,6 +39,7 @@ impl MessageReadFaultKv {
     }
 }
 
+#[cfg(feature = "delivery")]
 #[async_trait::async_trait]
 impl crate::store::KvStore for MessageReadFaultKv {
     async fn one(&self, key: &str) -> crate::Result<Option<Vec<u8>>> {
@@ -178,6 +181,7 @@ async fn sch_timers_trigger_pass_survives_a_failing_fire() {
     runtime.close().await;
 }
 
+#[cfg(feature = "delivery")]
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 async fn sch_timers_retry_drops_a_delivery_without_a_canonical_message() {
@@ -224,6 +228,7 @@ async fn sch_timers_retry_drops_a_delivery_without_a_canonical_message() {
 /// orphan. The retry pass must keep the delivery row (the responsibility is
 /// still open) and report the pass degraded; deleting here would erase a real
 /// client's unacked delivery on one I/O error.
+#[cfg(feature = "delivery")]
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 async fn sch_timers_retry_keeps_a_delivery_when_the_message_read_fails() {

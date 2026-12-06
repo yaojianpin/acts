@@ -60,6 +60,7 @@ Run the same per-crate suites CI runs (`.github/workflows/test.yml`) — every
 cargo test -p acts --lib
 cargo test -p acts --doc
 cargo test -p acts --features acl,snap,ui
+cargo test -p acts --features delivery
 cargo test -p acts-expr --lib --all-features
 cargo test -p acts-channel --lib
 cargo test -p acts-plugin-* --lib
@@ -75,6 +76,12 @@ cargo test -p acts-server --lib
   end-to-end cases are `crates/acts/tests/acl_users.rs` and
   `crates/acts/tests/snap_fetch.rs`. The other commands run the
   default-feature builds.
+- `cargo test -p acts --features delivery` runs the ack-channel delivery
+  surface (`ChannelOptions.ack`, the durable delivery rows, the persisted
+  subscriptions, the retry timer and the `msg:*` actions). The grpc/web/nats
+  plugins and `acts-server` enable the feature in their own manifests; a
+  default `acts` build has no delivery machinery at all — channels are
+  transient and the `msg:*` actions answer the feature refusal.
 - `acts-store`'s postgres suite (`tests/postgres.rs`) needs a Postgres 16 on
   `localhost:5433` (password `yao`, db `tests`); the broker-backed suites of
   `acts-channel`/`acts-plugin-nats`/`acts-server` need NATS with JetStream on

@@ -170,7 +170,8 @@ impl OutboxTransport for ShadowTransport {
 /// is not settled, and a historical `shadow` receipt is known never to have
 /// sent anything.
 pub(crate) async fn delivered_receipts_verified(
-    store: &crate::store::Store,
+    #[cfg(feature = "delivery")] store: &crate::store::Store,
+    #[cfg(not(feature = "delivery"))] _store: &crate::store::Store,
     snapshot: &crate::scheduler::core::commit::aggregate::ProcessSnapshot,
 ) -> crate::Result<bool> {
     use crate::scheduler::core::outbox::records::{OutboxReceipt, OutboxState};
@@ -180,6 +181,7 @@ pub(crate) async fn delivered_receipts_verified(
             continue;
         };
         match receipt {
+            #[cfg(feature = "delivery")]
             OutboxReceipt::DurableMessage(receipt) => {
                 let Some(message) = store.messages().find(&receipt.message_id).await? else {
                     tracing::error!(
@@ -199,6 +201,13 @@ pub(crate) async fn delivered_receipts_verified(
                     );
                     return Ok(false);
                 }
+            }
+            #[cfg(not(feature = "delivery"))]
+            OutboxReceipt::DurableMessage(_) => {
+                // A no-delivery build confirms its forwarder records with a
+                // legacy receipt, so it never writes this shape; a row left by
+                // a delivery-enabled build has no machinery left to re-send
+                // anything — the record is treated as settled.
             }
             OutboxReceipt::Legacy(value) => {
                 if value == "shadow" {
@@ -583,8 +592,10 @@ impl Workers {
 #[cfg(test)]
 mod receipt_tests {
     use super::*;
+    #[cfg(feature = "delivery")]
+    use crate::scheduler::core::outbox::records::DurableMessageReceipt;
     use crate::scheduler::core::outbox::records::{
-        DurableMessageReceipt, OutboxId, OutboxReceipt, OutboxRecord, OutboxState,
+        OutboxId, OutboxReceipt, OutboxRecord, OutboxState,
     };
     use crate::store::MemoryStore;
     use std::sync::Arc;
@@ -613,6 +624,7 @@ mod receipt_tests {
         snapshot
     }
 
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn a_verified_durable_receipt_passes() {
         let store = crate::store::Store::new(Arc::new(MemoryStore::new()));
@@ -637,6 +649,7 @@ mod receipt_tests {
         );
     }
 
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn a_missing_or_mismatched_message_blocks_cleanup() {
         let store = crate::store::Store::new(Arc::new(MemoryStore::new()));

@@ -24,8 +24,10 @@ use std::time::Instant;
 
 use serial_test::serial;
 
+#[cfg(feature = "delivery")]
 use crate::ChannelOptions;
 use crate::scheduler::core::model::task_graph::TaskState;
+#[cfg(feature = "delivery")]
 use crate::store::data::DeliveryStatus;
 
 use super::*;
@@ -504,6 +506,7 @@ async fn a_duplicate_delivery_is_refused_without_effect_inner() {
 /// the row stays open while the act runs, and the act's terminal state
 /// (`Removed` included) *closes* it — which is what lets the finished run be
 /// marked removable and swept, message and delivery rows included.
+#[cfg(feature = "delivery")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_remove_completed_run_is_swept_with_its_message_and_delivery_rows() {
@@ -514,6 +517,7 @@ async fn sch_remove_completed_run_is_swept_with_its_message_and_delivery_rows() 
     .await;
 }
 
+#[cfg(feature = "delivery")]
 async fn a_completed_run_is_swept_with_its_message_and_delivery_rows_inner() {
     let engine = engine_on(FaultKv::new().store()).await;
 

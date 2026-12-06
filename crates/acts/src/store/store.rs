@@ -14,11 +14,12 @@ use crate::{
     utils,
 };
 
+#[cfg(feature = "delivery")]
+use super::data::DeliveryStatus;
 use super::{
     DbCollection, DbCollectionIden, StoreBatchOp, StoreIden,
     collection::{DocLocks, KvCollection, lock_docs},
     data,
-    data::DeliveryStatus,
 };
 
 pub struct Store {
@@ -120,10 +121,17 @@ impl Store {
         self.collection()
     }
 
+    /// The canonical emitted-message rows (`data::Message`): written for and
+    /// read by the delivery paths (the `msg:*` actions' join, the retry
+    /// timer), so they exist only with the `delivery` feature.
+    #[cfg(feature = "delivery")]
     pub fn messages(&self) -> Arc<dyn DbCollection<Item = data::Message>> {
         self.collection()
     }
 
+    /// One delivery of a canonical message to one channel — the ack unit
+    /// (`delivery` feature).
+    #[cfg(feature = "delivery")]
     pub fn deliveries(&self) -> Arc<dyn DbCollection<Item = data::Delivery>> {
         self.collection()
     }
@@ -165,8 +173,11 @@ impl Store {
         total += Self::rebuild_one::<data::Proc>(self).await?;
         total += Self::rebuild_one::<data::Package>(self).await?;
         total += Self::rebuild_one::<data::Model>(self).await?;
-        total += Self::rebuild_one::<data::Message>(self).await?;
-        total += Self::rebuild_one::<data::Delivery>(self).await?;
+        #[cfg(feature = "delivery")]
+        {
+            total += Self::rebuild_one::<data::Message>(self).await?;
+            total += Self::rebuild_one::<data::Delivery>(self).await?;
+        }
         Ok(total)
     }
 
@@ -490,8 +501,10 @@ impl Store {
 
         let procs = KvCollection::<data::Proc>::new(StoreIden::Procs.as_ref(), self.kv.clone());
         let tasks = KvCollection::<data::Task>::new(StoreIden::Tasks.as_ref(), self.kv.clone());
+        #[cfg(feature = "delivery")]
         let messages =
             KvCollection::<data::Message>::new(StoreIden::Messages.as_ref(), self.kv.clone());
+        #[cfg(feature = "delivery")]
         let deliveries =
             KvCollection::<data::Delivery>::new(StoreIden::Deliveries.as_ref(), self.kv.clone());
         let vars = KvCollection::<data::TaskVars>::new(StoreIden::Vars.as_ref(), self.kv.clone());
@@ -509,8 +522,11 @@ impl Store {
         let filter = Filter::and().expr(Expr::eq("pid", pid.to_string()));
         let vars_ids = vars.matching_ids(Some(&filter)).await?;
         let task_ids = tasks.matching_ids(Some(&filter)).await?;
+        #[cfg(feature = "delivery")]
         let msg_ids = messages.matching_ids(Some(&filter)).await?;
+        #[cfg(feature = "delivery")]
         let dlv_ids = deliveries.matching_ids(Some(&filter)).await?;
+        #[cfg(feature = "delivery")]
         let _locks = lock_docs(
             vars_ids
                 .iter()
@@ -518,6 +534,15 @@ impl Store {
                 .chain(task_ids.iter().map(|id| tasks.data_key(id)))
                 .chain(msg_ids.iter().map(|id| messages.data_key(id)))
                 .chain(dlv_ids.iter().map(|id| deliveries.data_key(id)))
+                .chain([procs.data_key(pid)]),
+        )
+        .await;
+        #[cfg(not(feature = "delivery"))]
+        let _locks = lock_docs(
+            vars_ids
+                .iter()
+                .map(|id| vars.data_key(id))
+                .chain(task_ids.iter().map(|id| tasks.data_key(id)))
                 .chain([procs.data_key(pid)]),
         )
         .await;
@@ -529,9 +554,11 @@ impl Store {
         for id in &task_ids {
             batch.extend(tasks.delete_ops(id).await?);
         }
+        #[cfg(feature = "delivery")]
         for id in &msg_ids {
             batch.extend(messages.delete_ops(id).await?);
         }
+        #[cfg(feature = "delivery")]
         for id in &dlv_ids {
             batch.extend(deliveries.delete_ops(id).await?);
         }
@@ -569,6 +596,7 @@ impl Store {
     /// (acked, closed by the task, or errored out): when the process is
     /// terminal and nothing is left open it marks the proc row `removable`
     /// for the sweeper.
+    #[cfg(feature = "delivery")]
     pub(crate) async fn try_mark_removable(&self, pid: &str) -> Result<bool> {
         let procs = KvCollection::<data::Proc>::new(StoreIden::Procs.as_ref(), self.kv.clone());
         let Ok(Some(proc)) = procs.find(pid).await else {
@@ -596,6 +624,7 @@ impl Store {
     /// exhausted; only a manual resend/clear resolves it, the process must
     /// stay until then) all block it. A process with no delivery rows at all
     /// is deletable.
+    #[cfg(feature = "delivery")]
     pub(crate) async fn has_unsettled_deliveries(&self, pid: &str) -> Result<bool> {
         use super::query::{Expr, Filter, Query};
         // Exhaustive: a delivery past a page limit would be invisible to a
@@ -627,6 +656,7 @@ impl Store {
     /// stale read ("still `Delivered`, re-arm it") must never overwrite a
     /// state another transition already committed (`Completed` closed the
     /// message, `Error` exhausted its retries).
+    #[cfg(feature = "delivery")]
     async fn rewrite_deliveries<F>(&self, ids: &[String], mut f: F) -> Result<Vec<data::Delivery>>
     where
         F: FnMut(data::Delivery) -> Option<data::Delivery>,
@@ -659,6 +689,7 @@ impl Store {
 
     /// [`Store::rewrite_deliveries`] for one row: the written replacement, or
     /// `None` when the row is absent or `f` declined it.
+    #[cfg(feature = "delivery")]
     pub(crate) async fn update_delivery<F>(&self, id: &str, f: F) -> Result<Option<data::Delivery>>
     where
         F: FnMut(data::Delivery) -> Option<data::Delivery>,
@@ -669,6 +700,7 @@ impl Store {
 
     /// The delivery ids of one task — exhaustive, so a row past a page limit
     /// cannot survive a transition of the task as a row nothing ever settles.
+    #[cfg(feature = "delivery")]
     async fn task_delivery_ids(&self, pid: &str, tid: &str) -> Result<Vec<String>> {
         use super::query::{Expr, Filter, Query};
         let q = Query::new().filter(
@@ -692,6 +724,7 @@ impl Store {
     /// the client acking it — either lands before this read (the row is
     /// skipped or closed from its actual state) or after this batch (it sees
     /// `Completed`), never between the check and the write.
+    #[cfg(feature = "delivery")]
     pub(crate) async fn close_deliveries(&self, pid: &str, tid: &str) -> Result<()> {
         let ids = self.task_delivery_ids(pid, tid).await?;
         self.rewrite_deliveries(&ids, |mut delivery| {
@@ -732,6 +765,7 @@ impl Store {
     /// A message emitted outside a process (`Emitter::emit_message` from an
     /// embedder or a transport) names neither process nor task: there is no
     /// lifecycle to be ordered against, so it is stored the way it always was.
+    #[cfg(feature = "delivery")]
     pub(crate) async fn store_message_delivery(
         &self,
         message: &data::Message,
@@ -801,6 +835,7 @@ impl Store {
     /// durable handover the outbox confirmation is allowed to trust: a retry
     /// converges on the first attempt's row and a same-id/different-content
     /// write is reported as corruption.
+    #[cfg(feature = "delivery")]
     pub(crate) async fn store_canonical_message(&self, message: &data::Message) -> Result<()> {
         if let Some(existing) = self.messages().find(&message.id).await? {
             if !existing.same_content(message) {
@@ -845,6 +880,7 @@ impl Store {
     /// ack a delivered message. Absence caused by a removal is the caller's
     /// process check, which the shared shard keeps in the order of the removal
     /// itself.
+    #[cfg(feature = "delivery")]
     async fn task_closed(&self, pid: &str, tid: &str) -> Result<bool> {
         let id = utils::Id::new(pid, tid).id();
         // a read the store cannot answer is not a closed task: the caller
@@ -869,6 +905,7 @@ impl Store {
     /// the engine closed, the client acked or a manual resend re-armed while
     /// this pass runs is left alone instead of being overwritten by a stale
     /// read and re-sent after the message already settled.
+    #[cfg(feature = "delivery")]
     pub async fn with_no_response_deliveries(
         &self,
         timeout_millis: i64,
@@ -1019,12 +1056,16 @@ fn terminal_proc_states() -> Vec<String> {
 mod tests {
     use super::Store;
     use crate::Workflow;
+    #[cfg(feature = "delivery")]
     use crate::store::data::DeliveryStatus;
     use crate::store::query::{Expr, Filter, Query};
     use crate::store::{KvStore, MemoryStore, ScanOptions, StoreBatchOp, StoreGuard};
     use crate::utils::consts::MODEL_ID;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    #[cfg(feature = "delivery")]
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(feature = "delivery")]
     use std::time::Duration;
 
     /// Kv wrapper that counts how the store writes: a whole `deploy` (model
@@ -1072,6 +1113,7 @@ mod tests {
     /// delivery write in flight) or `get` (a row read in flight). Lets a test
     /// hold one delivery transition inside the store at a chosen point and run
     /// a second one against the row it holds.
+    #[cfg(feature = "delivery")]
     #[derive(Default)]
     struct GateKv {
         inner: MemoryStore,
@@ -1080,6 +1122,7 @@ mod tests {
         in_gate: AtomicBool,
     }
 
+    #[cfg(feature = "delivery")]
     impl GateKv {
         async fn park(&self, armed: &AtomicBool) {
             if armed.load(Ordering::SeqCst) {
@@ -1111,6 +1154,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "delivery")]
     #[async_trait::async_trait]
     impl KvStore for GateKv {
         async fn one(&self, key: &str) -> crate::Result<Option<Vec<u8>>> {
@@ -1370,6 +1414,7 @@ mod tests {
     /// A process is swept only once it is finished AND every delivery of its
     /// messages settled `Completed`. `Acked` is only an intermediate state and
     /// `Error` needs manual handling — both keep the process alive.
+    #[cfg(feature = "delivery")]
     async fn seed_terminal_proc_with_delivery(
         store: &Store,
         pid: &str,
@@ -1410,6 +1455,7 @@ mod tests {
         store.deliveries().create(&delivery).await.unwrap();
     }
 
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn only_completed_deliveries_mark_finished_proc_removable() {
         let (_, store) = counting_store();
@@ -1501,6 +1547,7 @@ mod tests {
     /// The store must accept the duplicate when the content agrees, and report
     /// a collision when one id names different content or another channel:
     /// silently overwriting either would break the outbox receipt's proof.
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn canonical_message_and_delivery_creates_are_idempotent_and_checked() {
         let (_, store) = counting_store();
@@ -1564,6 +1611,7 @@ mod tests {
     /// - the message names no process at all: nothing to order it against;
     /// - the process is gone: nothing is written, so no message/delivery row
     ///   is re-created behind the removal that swept them.
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn a_delivery_is_born_settled_when_its_task_already_closed() {
         let (_, store) = counting_store();
@@ -1712,6 +1760,7 @@ mod tests {
     /// and leaves an `Error` one untouched: retries exhausted before the task
     /// finished keep the failed delivery — and its process — for manual
     /// handling, until the operator resends or clears it.
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn close_deliveries_preserves_error_rows() {
         let (_, store) = counting_store();
@@ -1820,6 +1869,7 @@ mod tests {
     }
 
     /// Seed one delivery row whose last write is `age_millis` in the past.
+    #[cfg(feature = "delivery")]
     async fn seed_delivery(
         store: &Store,
         id: &str,
@@ -1852,6 +1902,7 @@ mod tests {
     /// whose retries are exhausted becomes `Error` (kept for manual resend, not
     /// re-sent), and a settled (`Completed`/`Acked`) or freshly written row is
     /// left alone.
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn retry_scan_rearms_open_rows_and_errors_the_exhausted() {
         let (_, store) = counting_store();
@@ -1946,6 +1997,7 @@ mod tests {
     /// write, so a close of the same task cannot slip in between: the close
     /// waits, sees the re-armed `Delivered` row and closes it `Completed`
     /// instead of leaving the pass's stale write on top of a finished task.
+    #[cfg(feature = "delivery")]
     #[tokio::test(flavor = "multi_thread")]
     async fn retry_scan_does_not_overwrite_a_concurrent_close() {
         let kv = Arc::new(GateKv::default());
@@ -1996,6 +2048,7 @@ mod tests {
     /// message was just handed over (or re-armed by an operator), so it is left
     /// to the next timeout window instead of being re-sent on the stale
     /// candidate view — no duplicate delivery, no inflated retry count.
+    #[cfg(feature = "delivery")]
     #[tokio::test(flavor = "multi_thread")]
     async fn retry_scan_skips_a_row_rewritten_after_its_candidate_scan() {
         use super::{KvCollection, StoreIden};
@@ -2051,6 +2104,7 @@ mod tests {
     /// stored state: it can no longer leave an `Acked` row behind on a
     /// delivery the engine already closed (which nothing would ever settle
     /// again — the process would stay unsettled and never be swept).
+    #[cfg(feature = "delivery")]
     #[tokio::test(flavor = "multi_thread")]
     async fn ack_waits_for_a_close_in_flight_and_keeps_it_closed() {
         let kv = Arc::new(GateKv::default());
@@ -2092,6 +2146,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "delivery")]
     async fn delivery_count(store: &Store, q: &Query) -> usize {
         store.deliveries().query(q).await.unwrap().rows.len()
     }
@@ -2099,6 +2154,7 @@ mod tests {
     /// `ExprOp::In` on an indexed field must behave exactly like the matching
     /// `Eq` scans: single value, multiple values, and combined with other
     /// ANDed clauses. Guards the index scan path against regressions.
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn store_in_query_matches_eq_on_indexed_field() {
         let (_, store) = counting_store();
@@ -2241,6 +2297,7 @@ mod tests {
     /// (with their index rows) behind as orphans. The set below crosses the
     /// 100000 page limit, so a limit-capped read or delete fails the count
     /// assertions.
+    #[cfg(feature = "delivery")]
     #[tokio::test(flavor = "multi_thread")]
     async fn recovery_and_removal_are_exhaustive_past_one_query_page() {
         use super::{KvCollection, StoreIden};
@@ -2314,7 +2371,9 @@ mod tests {
 
     // ========== index rebuild, publish/deploy validation and sweep helpers ==========
 
-    use crate::store::data::{Delivery, Package, Proc};
+    #[cfg(feature = "delivery")]
+    use crate::store::data::Delivery;
+    use crate::store::data::{Package, Proc};
 
     fn empty_store() -> Store {
         Store::new(Arc::new(MemoryStore::new()))
@@ -2434,6 +2493,7 @@ mod tests {
         assert_eq!(stored.content_hash, Store::package_hash(&next));
     }
 
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn try_mark_removable_covers_absent_unfinished_marked_and_unsettled() {
         let store = empty_store();
@@ -2503,6 +2563,7 @@ mod tests {
         assert!(store.has_unsettled_deliveries("p-acked").await.unwrap());
     }
 
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn update_delivery_ignores_an_absent_row() {
         let store = empty_store();

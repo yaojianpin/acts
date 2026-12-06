@@ -45,6 +45,7 @@ A started run is one aggregate; a client action (`act:*`, `proc:*`) is re-planne
 - **Packages** — declare `uses` in YAML and implement effects in Rust, JavaScript, HTTP, shell or state; see `examples/custom_package` and `packages/`.
 - **Plugins and channels** — gRPC, web and NATS integrations under `plugins/`, with delivery and transport seams in the kernel.
 - **Control** — roles and principals via the `acl` feature (`UserAcl`), secure variables via the `snap` feature's provider registrations (`snap:add`) and the env resolver, expressions via `acts-expr`.
+- **Delivery** — the `delivery` feature carries the ack-channel surface: durable delivery rows, persisted subscriptions, the unacked-message retry timer and the `msg:*` actions. The gRPC/web/NATS plugins and `acts-server` enable it; without it a channel is a transient dispatch and nothing is stored.
 
 ## Performance and stress gates
 

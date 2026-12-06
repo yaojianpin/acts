@@ -15,7 +15,7 @@ anyhow = { workspace = true }
 # the shipped user registry (`acts::acl::user`) and the secure-variable
 # registry (`acts::snap`): `[acl]` config, the login/session face and the
 # `snap:*` actions run on them
-acts = { workspace = true, features = ["acl", "snap"] }
+acts = { workspace = true, features = ["acl", "delivery", "snap"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 time = { version = "0.3.36", features = ["macros"] }
@@ -42,7 +42,7 @@ acts-store = { workspace = true, features = [
     "rocksdb",
 ] }
 [dev-dependencies]
-acts = { workspace = true, features = ["test-utils", "ui"] }
+acts = { workspace = true, features = ["delivery", "test-utils", "ui"] }
 async-nats = { workspace = true }
 async-trait = { workspace = true }
 toml = { workspace = true }

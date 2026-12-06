@@ -1698,6 +1698,7 @@ async fn export_channel_namespace_keeps_subscribers_apart() {
         let notified = engine.signal(false);
         let chan = engine.channel_with_options(&ChannelOptions {
             id: ChannelOptions::subscription_id(subject, "client-1"),
+            #[cfg(feature = "delivery")]
             ack: true,
             ..Default::default()
         });
@@ -1895,6 +1896,7 @@ async fn export_emitter_on_message_with_dup_id() {
     assert_eq!(ret.len(), 1);
 }
 
+#[cfg(feature = "delivery")]
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn export_message_store_with_emit_id() {
@@ -1942,6 +1944,7 @@ async fn export_message_store_with_emit_id() {
     assert_eq!(delivery.chan_id, "my_emit_id");
 }
 
+#[cfg(feature = "delivery")]
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn export_message_store_with_emit_id_and_options() {
@@ -1990,6 +1993,7 @@ async fn export_message_store_with_emit_id_and_options() {
 /// signs off from inside itself, and the handover it caused is recorded after
 /// the handler returns — so a single read can catch the row in its previous
 /// state.
+#[cfg(feature = "delivery")]
 async fn wait_for_delivery(
     store: &Arc<crate::store::Store>,
     delivery_id: &str,
@@ -2005,6 +2009,7 @@ async fn wait_for_delivery(
     }
 }
 
+#[cfg(feature = "delivery")]
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn export_message_multi_channels_share_message_single_delivery_each() {
@@ -2092,6 +2097,7 @@ async fn export_message_multi_channels_share_message_single_delivery_each() {
     assert_eq!(row_b.status, data::DeliveryStatus::Delivered);
 }
 
+#[cfg(feature = "delivery")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn export_message_not_store_without_match() {
@@ -2127,6 +2133,7 @@ async fn export_message_not_store_without_match() {
     );
 }
 
+#[cfg(feature = "delivery")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn export_message_not_store_with_empty_emit_id_and_not_match_option() {
@@ -2160,6 +2167,7 @@ async fn export_message_not_store_with_empty_emit_id_and_not_match_option() {
     );
 }
 
+#[cfg(feature = "delivery")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn export_message_clear_error_messages_by_none() {
@@ -2203,6 +2211,7 @@ async fn export_message_clear_error_messages_by_none() {
     );
 }
 
+#[cfg(feature = "delivery")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn export_message_clear_error_messages_by_pid() {
@@ -2258,6 +2267,7 @@ async fn export_message_clear_error_messages_by_pid() {
     assert_eq!(deliveries.rows.len(), 0);
 }
 
+#[cfg(feature = "delivery")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn export_message_resend_error_messages() {

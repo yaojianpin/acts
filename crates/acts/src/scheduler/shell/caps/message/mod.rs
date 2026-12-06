@@ -175,6 +175,7 @@ pub(crate) fn message_from_record(record: &OutboxRecord) -> Option<Message> {
 
     Some(Message {
         id,
+        #[cfg(feature = "delivery")]
         delivery_id: None,
         tid,
         name,
@@ -275,6 +276,7 @@ where
                     (self.emit)(&message);
                     DeliveryOutcome::Delivered { receipt }
                 }
+                #[cfg(feature = "delivery")]
                 Err(PublishError::Corrupt(reason)) => DeliveryOutcome::Quarantine { reason },
                 Err(PublishError::Store(error)) => DeliveryOutcome::RetryAt {
                     available_at_ms: crate::utils::time::time_millis()

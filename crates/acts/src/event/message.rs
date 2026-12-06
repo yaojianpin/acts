@@ -1,8 +1,6 @@
-use crate::{
-    Vars, data,
-    store::DbCollectionIden,
-    utils::{self, consts},
-};
+use crate::{Vars, utils::consts};
+#[cfg(feature = "delivery")]
+use crate::{data, store::DbCollectionIden, utils};
 use core::fmt;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
@@ -42,6 +40,8 @@ pub struct Message {
     /// delivery id — set when the message is stored for an ack channel;
     /// identifies this channel's delivery of the message. Ack/retry/clear/
     /// redo operate on it. `None` for broadcasts and non-ack channels.
+    /// Only exists with the `delivery` feature.
+    #[cfg(feature = "delivery")]
     #[serde(default)]
     pub delivery_id: Option<String>,
 
@@ -201,6 +201,7 @@ impl Message {
     /// The canonical stored record of the emitted message — the payload and
     /// workflow context are stored once per message id; delivery state is
     /// tracked separately in the `deliveries` collection.
+    #[cfg(feature = "delivery")]
     pub fn into_message(&self) -> data::Message {
         data::Message {
             id: self.id.clone(),
@@ -233,6 +234,7 @@ impl Message {
     /// (a retried outbox record, a reconnect, a pre-created row) converges on
     /// the same row instead of creating a second delivery responsibility. The
     /// message id is shared by every channel delivery.
+    #[cfg(feature = "delivery")]
     pub fn into_delivery(&self, chan_id: &str, pattern: &str) -> data::Delivery {
         data::Delivery {
             id: utils::stable_id("del_", &[&self.id, chan_id]),
@@ -298,6 +300,7 @@ impl From<MessageState> for String {
 
 /// Rebuild the emitted message from its canonical stored record. The event
 /// carries no delivery id — the redelivery paths tag it afterwards.
+#[cfg(feature = "delivery")]
 impl From<data::Message> for Message {
     fn from(v: data::Message) -> Self {
         Self {
@@ -413,6 +416,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "delivery")]
     #[test]
     fn a_stored_message_rebuilds_without_a_delivery_id() {
         let stored = data::Message {

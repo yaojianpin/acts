@@ -7,12 +7,14 @@
 //! serving path holds; the names a consumer outside the runtime may use are
 //! re-exported from `mod.rs`.
 
+#[cfg(feature = "delivery")]
+use crate::data;
 #[cfg(feature = "snap")]
 use crate::scheduler::shell::SnapRegistry;
 #[cfg(feature = "snap")]
 use crate::snap::{SnapProvider, SnapProviderSpec};
 use crate::{
-    ActError, Action, Config, Package, Result, Vars, Workflow, data,
+    ActError, Action, Config, Package, Result, Vars, Workflow,
     env::Environment,
     event::{Emitter, ProcessGate},
     scheduler::{
@@ -40,6 +42,7 @@ pub struct Runtime {
     emitter: Arc<Emitter>,
     /// The live ack channels the durable message publisher writes delivery
     /// rows for before confirming an outbox record (see `event::targets`).
+    #[cfg(feature = "delivery")]
     delivery_targets: Arc<crate::event::DeliveryTargets>,
     package: Arc<Package>,
     shutdown: CancellationToken,
@@ -118,6 +121,7 @@ impl Runtime {
     }
 
     /// The live ack-channel registry the durable message publisher consults.
+    #[cfg(feature = "delivery")]
     pub(crate) fn delivery_targets(&self) -> &Arc<crate::event::DeliveryTargets> {
         &self.delivery_targets
     }
@@ -204,6 +208,7 @@ impl Runtime {
     /// assignment's new revision is read back from the authoritative
     /// aggregate; a failure to project it is logged, never turned into a
     /// refusal of a transfer that already committed.
+    #[cfg(feature = "delivery")]
     async fn settle_transfer_deliveries(&self, pid: &str, tid: &str) {
         let rev = match self.workers.assignment_rev(pid, tid).await {
             Ok(Some(rev)) => rev,
@@ -220,6 +225,7 @@ impl Runtime {
 
     /// Store one message's canonical row and one delivery row through the
     /// write-behind queue (see [`writebehind::store_delivery`]).
+    #[cfg(feature = "delivery")]
     pub(crate) async fn store_delivery(
         &self,
         message: &crate::data::Message,
@@ -353,6 +359,7 @@ impl Runtime {
             "store flushed at shutdown"
         );
         self.emitter.close();
+        #[cfg(feature = "delivery")]
         self.delivery_targets.clear();
     }
 
@@ -568,6 +575,7 @@ impl Runtime {
         // `apply_action` re-plans against its authoritative snapshot.
         let result = Self::workers_action(&self.workers, action).await;
         if result.is_ok() && matches!(&action.event, crate::event::EventAction::Transfer) {
+            #[cfg(feature = "delivery")]
             self.settle_transfer_deliveries(&action.pid, &action.tid)
                 .await;
         }
@@ -727,6 +735,7 @@ impl Runtime {
     }
 
     /// Ack one delivery row (by its delivery id).
+    #[cfg(feature = "delivery")]
     pub async fn ack(&self, id: &str) -> Result<()> {
         self.store
             .set_delivery(id, data::DeliveryStatus::Acked)
@@ -757,6 +766,7 @@ impl Runtime {
         );
         let process_gate = ProcessGate::with_router(router.clone());
         let emitter = Arc::new(Emitter::with_process_gate(process_gate));
+        #[cfg(feature = "delivery")]
         let delivery_targets = Arc::new(crate::event::DeliveryTargets::new());
         let package = Arc::new(Package::new());
         let shutdown = CancellationToken::new();
@@ -790,6 +800,7 @@ impl Runtime {
         let runtime = Arc::new(Runtime {
             config: Arc::new(config.clone()),
             emitter,
+            #[cfg(feature = "delivery")]
             delivery_targets,
             env,
             store,
@@ -823,6 +834,7 @@ impl Runtime {
         #[cfg(feature = "ui")]
         host.attach_ui_registry(runtime.ui_registry());
         let emitter = runtime.emitter.clone();
+        #[cfg(feature = "delivery")]
         let publisher = Arc::new(
             crate::scheduler::shell::caps::message::DurableMessagePublisher::new(
                 runtime.store(),
@@ -830,6 +842,10 @@ impl Runtime {
                 runtime.delivery_targets.clone(),
                 emitter.clone(),
             ),
+        );
+        #[cfg(not(feature = "delivery"))]
+        let publisher = Arc::new(
+            crate::scheduler::shell::caps::message::DurableMessagePublisher::new(runtime.store()),
         );
         host.attach_outbox_transport(Arc::new(
             crate::scheduler::shell::MessageForwarder::durable(

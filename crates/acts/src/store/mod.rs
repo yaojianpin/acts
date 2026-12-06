@@ -1,5 +1,6 @@
 mod collection;
 pub mod data;
+#[cfg(feature = "delivery")]
 mod delivery_rows;
 mod lease;
 mod memory;

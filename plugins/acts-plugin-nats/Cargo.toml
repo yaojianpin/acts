@@ -10,7 +10,7 @@ repository.workspace = true
 edition.workspace = true
 
 [dependencies]
-acts = { workspace = true }
+acts = { workspace = true, features = ["delivery"] }
 async-nats = { workspace = true }
 # the inbound payload's type: the admitted task holds an owned `Bytes` clone
 # (a buffer share, not a copy) so the borrowed `data` extent survives the spawn
@@ -27,6 +27,6 @@ tracing = { workspace = true }
 [dev-dependencies]
 # The ACL case declares its own user and the snap case drives `snap:add`:
 # without the `acl`/`snap` features a bare engine refuses them.
-acts = { workspace = true, features = ["acl", "snap"] }
+acts = { workspace = true, features = ["acl", "delivery", "snap"] }
 # The broker-failure case builds a `[nats]` config table in memory.
 toml = { workspace = true }

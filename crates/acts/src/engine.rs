@@ -453,6 +453,7 @@ impl Engine {
         // channel's delivery rows, and the same channel key re-registering
         // (a reconnecting client, a restarted server) hands the backlog
         // over. Rows nobody resumed within the stale horizon are swept.
+        #[cfg(feature = "delivery")]
         crate::channel::load_channels(&self.runtime).await;
         // Snapshot variable registrations survive the process: the rows
         // replay into the in-memory registry, so a restart does not

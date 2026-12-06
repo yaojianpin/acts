@@ -363,6 +363,7 @@ fn model_info_workflow_invalid_data_is_a_convert_error() {
     assert!(matches!(err, crate::ActError::Convert(_)), "{err}");
 }
 
+#[cfg(feature = "delivery")]
 #[test]
 fn model_info_message_from_delivery() {
     let delivery = data::Delivery {

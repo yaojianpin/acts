@@ -426,14 +426,18 @@ pub(crate) async fn dump_state(engine: &Engine, pid: &str) -> String {
         out.push_str(&tasks.join(","));
     }
     out.push(']');
+    #[cfg(feature = "delivery")]
     let q = Query::new().filter(Filter::and().expr(Expr::eq("pid", pid.to_string())));
-    let deliveries = store
-        .deliveries()
-        .query(&q)
-        .await
-        .map(|r| r.rows.len())
-        .unwrap_or(0);
-    out.push_str(&format!(" deliveries={deliveries}"));
+    #[cfg(feature = "delivery")]
+    {
+        let deliveries = store
+            .deliveries()
+            .query(&q)
+            .await
+            .map(|r| r.rows.len())
+            .unwrap_or(0);
+        out.push_str(&format!(" deliveries={deliveries}"));
+    }
     // The raw proc row: `removable` is what the sweeper selects on, and a
     // lost projection write is visible here as a stale flag.
     match store.procs().find(pid).await {
@@ -554,16 +558,19 @@ pub(crate) async fn sweep_until_gone(engine: &Engine, pid: &str) {
         vars.is_empty(),
         "the finished run's vars rows must be removed, left: {vars:?}"
     );
-    let deliveries = store.deliveries().query(&q).await.unwrap().rows;
-    assert!(
-        deliveries.is_empty(),
-        "the finished run's delivery rows must be removed, left: {deliveries:?}"
-    );
-    let messages = store.messages().query(&q).await.unwrap().rows;
-    assert!(
-        messages.is_empty(),
-        "the finished run's message rows must be removed, left: {messages:?}"
-    );
+    #[cfg(feature = "delivery")]
+    {
+        let deliveries = store.deliveries().query(&q).await.unwrap().rows;
+        assert!(
+            deliveries.is_empty(),
+            "the finished run's delivery rows must be removed, left: {deliveries:?}"
+        );
+        let messages = store.messages().query(&q).await.unwrap().rows;
+        assert!(
+            messages.is_empty(),
+            "the finished run's message rows must be removed, left: {messages:?}"
+        );
+    }
 }
 
 /// Drain the write-behind queue: a test that reads projected rows must see

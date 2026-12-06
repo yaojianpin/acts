@@ -34,6 +34,7 @@ enum KeyEvent {
     /// mistake it for an act to complete.
     Req(Message),
     /// a stored delivery row is re-sent to the single channel it belongs to
+    #[cfg(feature = "delivery")]
     Delivery {
         chan_id: String,
         msg: Message,
@@ -191,6 +192,7 @@ async fn consume_pid_events(
                 dispatch_req_event(&messages, &req_gate, item).await;
                 drop(gate);
             }
+            #[cfg(feature = "delivery")]
             KeyEvent::Delivery { chan_id, msg } => {
                 let gate = gate.lock(&msg.pid).await;
                 dispatch_delivery(&messages, &chan_id, msg).await;
@@ -257,6 +259,7 @@ async fn run_handle(handle: ActWorkflowMessageHandle, event: Event<Message>) {
 /// Deliver a stored delivery row to the single channel handler it belongs to.
 /// When no handler is registered under the channel (it unsubscribed) the row
 /// is dropped — it stays in the store and will be retried later.
+#[cfg(feature = "delivery")]
 async fn dispatch_delivery(
     handlers: &ShareLock<HashMap<String, ActWorkflowMessageHandle>>,
     chan_id: &str,
@@ -477,6 +480,7 @@ impl Emitter {
             | KeyEvent::Message(m)
             | KeyEvent::Error(m)
             | KeyEvent::Req(m) => m.pid.clone(),
+            #[cfg(feature = "delivery")]
             KeyEvent::Delivery { msg, .. } => msg.pid.clone(),
         };
         {
@@ -595,6 +599,7 @@ impl Emitter {
 
     /// Re-send a stored delivery row only to the channel it belongs to
     /// (`chan_id`), not to every matching channel handler.
+    #[cfg(feature = "delivery")]
     #[instrument(skip(self, msg), fields(pid = %msg.pid, tid = %msg.tid, mid = %msg.mid))]
     pub fn emit_delivery(&self, chan_id: &str, msg: &Message) {
         debug!(chan = %chan_id, "delivery emitted");
@@ -646,6 +651,7 @@ impl Emitter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "delivery")]
     use crate::Vars;
 
     fn message(pid: &str) -> Message {
@@ -680,6 +686,7 @@ mod tests {
         assert_eq!(format!("{gate:?}"), format!("{gate:?}"));
     }
 
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn a_delivery_without_a_channel_handler_is_dropped() {
         let handlers: ShareLock<HashMap<String, ActWorkflowMessageHandle>> =
@@ -703,6 +710,7 @@ mod tests {
         assert!(emitter.messages.read().is_empty());
     }
 
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn a_delivery_written_in_both_maps_keeps_its_scope() {
         // A `Delivery` is routed by its message's pid, not by the channel.

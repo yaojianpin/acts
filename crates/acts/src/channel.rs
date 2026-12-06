@@ -1,12 +1,13 @@
-use crate::{
-    Event, Message, Result, Vars,
-    event::{ActWorkflowMessageHandle, DeliveryTarget},
-    scheduler::Runtime,
-    utils,
-};
+#[cfg(feature = "delivery")]
+use crate::Result;
+#[cfg(feature = "delivery")]
+use crate::event::DeliveryTarget;
+use crate::{Event, Message, Vars, event::ActWorkflowMessageHandle, scheduler::Runtime, utils};
 use std::pin::Pin;
 use std::sync::Arc;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, warn};
+#[cfg(feature = "delivery")]
+use tracing::{error, info};
 
 /// channel match filters: (type, state, uses, rn, options) globs
 type GlobSet = (
@@ -48,7 +49,10 @@ pub struct ChannelOptions {
     /// whose filters match it.
     pub id: String,
 
-    /// need ack the message
+    /// need ack the message — the channel's deliveries are stored and
+    /// re-sent until acked (the `delivery` feature; without it the field
+    /// does not exist and a channel is a transient dispatch only)
+    #[cfg(feature = "delivery")]
     pub ack: bool,
 
     /// use the glob pattern to match the message type
@@ -75,6 +79,7 @@ impl Default for ChannelOptions {
     fn default() -> Self {
         Self {
             id: utils::shortid(),
+            #[cfg(feature = "delivery")]
             ack: false,
             r#type: "*".to_string(),
             state: "*".to_string(),
@@ -100,11 +105,12 @@ impl ChannelOptions {
     }
     pub fn pattern(&self) -> String {
         let mut options = Vars::new()
-            .with("ack", self.ack)
             .with("type", self.r#type.clone())
             .with("state", self.state.clone())
             .with("uses", self.uses.clone())
             .with("rn", self.rn.clone());
+        #[cfg(feature = "delivery")]
+        options.set("ack", self.ack);
 
         for (key, value) in self.options.iter() {
             options.set(key, value);
@@ -117,12 +123,18 @@ impl ChannelOptions {
 ///
 pub struct Channel {
     runtime: Arc<Runtime>,
+    /// Whether the channel requires acks (`delivery` feature).
+    #[cfg(feature = "delivery")]
     ack: bool,
     chan_id: String,
+    /// The declared-filters pattern the channel's delivery rows carry
+    /// (`delivery` feature).
+    #[cfg(feature = "delivery")]
     pattern: String,
     glob: GlobSet,
     /// The declared filters the channel was built with — the persisted
     /// subscription row's content (the compiled `glob` is its match).
+    #[cfg(feature = "delivery")]
     options: ChannelOptions,
     /// The subscribing principal's subject, set by the transport that
     /// authenticated it ([`Self::subscription`]). `None` — an engine-side
@@ -142,8 +154,10 @@ impl Channel {
         debug!("channel created");
         Self {
             runtime: rt.clone(),
+            #[cfg(feature = "delivery")]
             ack: options.ack,
             chan_id: options.id.clone(),
+            #[cfg(feature = "delivery")]
             pattern: options.pattern(),
             glob: glob_set(
                 &options.r#type,
@@ -152,6 +166,7 @@ impl Channel {
                 &options.rn,
                 &options.options,
             ),
+            #[cfg(feature = "delivery")]
             options: options.clone(),
             subject: None,
         }
@@ -199,10 +214,13 @@ impl Channel {
         Fut: Future<Output = ()> + Send + 'static,
     {
         let glob = self.glob.clone();
+        #[cfg(feature = "delivery")]
         let target_glob = glob.clone();
         let runtime = self.runtime.clone();
+        #[cfg(feature = "delivery")]
         let ack = self.ack;
         let chan_id = self.chan_id.clone();
+        #[cfg(feature = "delivery")]
         let pattern = self.pattern.clone();
         let subject = self.subject.clone();
         let handle: ActWorkflowMessageHandle =
@@ -214,14 +232,17 @@ impl Channel {
             let runtime = runtime.clone();
             let handle = handle.clone();
             let chan_id = chan_id.clone();
+            #[cfg(feature = "delivery")]
             let pattern = pattern.clone();
             let subject = subject.clone();
             async move {
                 let ctx = DeliveryContext {
                     glob: &glob,
                     runtime: &runtime,
+                    #[cfg(feature = "delivery")]
                     ack,
                     chan_id: &chan_id,
+                    #[cfg(feature = "delivery")]
                     pattern: &pattern,
                     subject: subject.as_deref(),
                 };
@@ -233,6 +254,7 @@ impl Channel {
         // must exist" answerable without an online dispatch: an ack channel
         // that matches the message owns a row, whether or not its handler is
         // fast enough to run before a crash.
+        #[cfg(feature = "delivery")]
         self.runtime.delivery_targets().register(DeliveryTarget {
             chan_id: self.chan_id.clone(),
             pattern: self.pattern.clone(),
@@ -248,6 +270,7 @@ impl Channel {
         // re-registering hands the backlog over). The target registered
         // above IS that coverage — the registry does not care whether a
         // handler is attached. An engine-side channel is not persisted.
+        #[cfg(feature = "delivery")]
         if let Some(subject) = &self.subject {
             // The store write rides its own task: registration must not wait
             // on a disk round trip, and a store failure costs only the
@@ -290,8 +313,10 @@ impl Channel {
     {
         let glob = self.glob.clone();
         let runtime = self.runtime.clone();
+        #[cfg(feature = "delivery")]
         let ack = self.ack;
         let chan_id = self.chan_id.clone();
+        #[cfg(feature = "delivery")]
         let pattern = self.pattern.clone();
         let subject = self.subject.clone();
         let handle: ActWorkflowMessageHandle =
@@ -301,14 +326,17 @@ impl Channel {
             let runtime = runtime.clone();
             let handle = handle.clone();
             let chan_id = chan_id.clone();
+            #[cfg(feature = "delivery")]
             let pattern = pattern.clone();
             let subject = subject.clone();
             async move {
                 let ctx = DeliveryContext {
                     glob: &glob,
                     runtime: &runtime,
+                    #[cfg(feature = "delivery")]
                     ack,
                     chan_id: &chan_id,
+                    #[cfg(feature = "delivery")]
                     pattern: &pattern,
                     subject: subject.as_deref(),
                 };
@@ -324,8 +352,10 @@ impl Channel {
     {
         let glob = self.glob.clone();
         let runtime = self.runtime.clone();
+        #[cfg(feature = "delivery")]
         let ack = self.ack;
         let chan_id = self.chan_id.clone();
+        #[cfg(feature = "delivery")]
         let pattern = self.pattern.clone();
         let subject = self.subject.clone();
         let handle: ActWorkflowMessageHandle =
@@ -337,14 +367,17 @@ impl Channel {
             let runtime = runtime.clone();
             let handle = handle.clone();
             let chan_id = chan_id.clone();
+            #[cfg(feature = "delivery")]
             let pattern = pattern.clone();
             let subject = subject.clone();
             async move {
                 let ctx = DeliveryContext {
                     glob: &glob,
                     runtime: &runtime,
+                    #[cfg(feature = "delivery")]
                     ack,
                     chan_id: &chan_id,
+                    #[cfg(feature = "delivery")]
                     pattern: &pattern,
                     subject: subject.as_deref(),
                 };
@@ -360,8 +393,10 @@ impl Channel {
     {
         let glob = self.glob.clone();
         let runtime = self.runtime.clone();
+        #[cfg(feature = "delivery")]
         let ack = self.ack;
         let chan_id = self.chan_id.clone();
+        #[cfg(feature = "delivery")]
         let pattern = self.pattern.clone();
         let subject = self.subject.clone();
         let handle: ActWorkflowMessageHandle =
@@ -371,14 +406,17 @@ impl Channel {
             let runtime = runtime.clone();
             let handle = handle.clone();
             let chan_id = chan_id.clone();
+            #[cfg(feature = "delivery")]
             let pattern = pattern.clone();
             let subject = subject.clone();
             async move {
                 let ctx = DeliveryContext {
                     glob: &glob,
                     runtime: &runtime,
+                    #[cfg(feature = "delivery")]
                     ack,
                     chan_id: &chan_id,
+                    #[cfg(feature = "delivery")]
                     pattern: &pattern,
                     subject: subject.as_deref(),
                 };
@@ -398,6 +436,7 @@ impl Channel {
     /// it; an engine-side channel has no such coverage and is removed whole.
     pub fn close(&self) {
         self.runtime.emitter().remove(&self.chan_id);
+        #[cfg(feature = "delivery")]
         if self.subject.is_none() {
             self.runtime.delivery_targets().unregister(&self.chan_id);
         }
@@ -411,12 +450,49 @@ impl Channel {
 struct DeliveryContext<'a> {
     glob: &'a GlobSet,
     runtime: &'a Arc<Runtime>,
+    #[cfg(feature = "delivery")]
     ack: bool,
     chan_id: &'a str,
+    /// The declared-filters pattern the channel's delivery rows carry
+    /// (`delivery` feature).
+    #[cfg(feature = "delivery")]
     pattern: &'a str,
     /// The subscribing principal's subject (`None` — an engine-side
     /// channel): the message-delivery gate answers it per message.
     subject: Option<&'a str>,
+}
+
+/// May the channel of this event's subject see the message at all? The
+/// subscribing subject's resource grants decide before any delivery is
+/// stored or handed over: a channel whose subject does not own the
+/// message's resource never sees it, in the online dispatch and on a
+/// redelivery alike — so no retry ever re-sends one a subject must not
+/// read. `None` — an engine-side channel, no user registry — admits every
+/// matching channel.
+///
+/// A request is transient: it never enters the ack/redelivery store (the
+/// render stream would otherwise replay `createSurface` on every retry).
+/// Only a *secure-variable* request bypasses the resource gate — its fetch gate
+/// answered the scope question. A `ui` envelope is a read of the run.
+async fn admits(ctx: &DeliveryContext<'_>, e: &Event<Message>) -> bool {
+    #[cfg(not(feature = "ui"))]
+    let snapshot_request = e.is_req();
+    #[cfg(feature = "ui")]
+    let snapshot_request = e.is_req() && e.inner().r#type != crate::ui::MESSAGE_TYPE;
+    if snapshot_request {
+        return true;
+    }
+    let Some(subject) = ctx.subject else {
+        return true;
+    };
+    let Some(gate) = ctx.runtime.emitter().msg_gate() else {
+        return true;
+    };
+    if !gate(subject, e.inner()).await {
+        debug!(chan = %ctx.chan_id, "message withheld by the resource gate");
+        return false;
+    }
+    true
 }
 
 /// Deliver a message event to a channel handler. When the channel requires
@@ -425,32 +501,9 @@ struct DeliveryContext<'a> {
 /// tagged with the new delivery id so the client can ack this exact
 /// delivery. Redeliveries already carry their delivery id and pass through
 /// untouched. If a required store fails the message is not delivered.
+#[cfg(feature = "delivery")]
 async fn deliver(ctx: &DeliveryContext<'_>, f: &ActWorkflowMessageHandle, e: Event<Message>) {
-    if !is_match(ctx.glob, &e) {
-        return;
-    }
-    // The subscribing subject's resource grants decide before any delivery
-    // is stored or handed over: a channel whose subject does not own the
-    // message's resource never sees it, in the online dispatch and on a
-    // redelivery alike. A row is then only created for a channel that may
-    // see the message, so no retry ever re-sends one a subject must not
-    // read. `None` — an engine-side channel, no user registry — delivers to
-    // every matching channel.
-    //
-    // A request is transient: it never enters the ack/redelivery store (the
-    // render stream would otherwise replay `createSurface` on every retry).
-    // Only a *secure-variable* request bypasses the resource gate — its fetch gate
-    // answered the scope question. A `ui` envelope is a read of the run.
-    #[cfg(not(feature = "ui"))]
-    let snapshot_request = e.is_req();
-    #[cfg(feature = "ui")]
-    let snapshot_request = e.is_req() && e.inner().r#type != crate::ui::MESSAGE_TYPE;
-    if !snapshot_request
-        && let Some(subject) = ctx.subject
-        && let Some(gate) = ctx.runtime.emitter().msg_gate()
-        && !gate(subject, e.inner()).await
-    {
-        debug!(chan = %ctx.chan_id, "message withheld by the resource gate");
+    if !is_match(ctx.glob, &e) || !admits(ctx, &e).await {
         return;
     }
 
@@ -484,6 +537,16 @@ async fn deliver(ctx: &DeliveryContext<'_>, f: &ActWorkflowMessageHandle, e: Eve
     }
 }
 
+/// The transient arm (`no delivery` feature): a matching, admitted event is
+/// handed straight to the handler — nothing is stored, nothing is re-sent.
+#[cfg(not(feature = "delivery"))]
+async fn deliver(ctx: &DeliveryContext<'_>, f: &ActWorkflowMessageHandle, e: Event<Message>) {
+    if !is_match(ctx.glob, &e) || !admits(ctx, &e).await {
+        return;
+    }
+    f(e).await;
+}
+
 /// Store the message as a delivery row of one channel when the channel must
 /// ack it. The canonical message row is stored once per message id and every
 /// channel delivery of the same event gets its own delivery row. Returns
@@ -498,6 +561,7 @@ async fn deliver(ctx: &DeliveryContext<'_>, f: &ActWorkflowMessageHandle, e: Eve
 /// what settles the deliveries of that task. A row created off that order can
 /// land after the close — open on a task that is already over — and keep the
 /// process's rows alive forever.
+#[cfg(feature = "delivery")]
 async fn store_if(
     runtime: &Arc<Runtime>,
     ack: bool,
@@ -564,6 +628,7 @@ pub(crate) fn is_match(glob: &GlobSet, e: &Event<Message>) -> bool {
 /// not returned within [`crate::store::data::Channel::STALE_AFTER_MILLIS`]
 /// is swept instead — a client that never comes back must not accumulate
 /// delivery work forever.
+#[cfg(feature = "delivery")]
 pub(crate) async fn load_channels(runtime: &Arc<Runtime>) {
     let store = runtime.store();
     let channels = store.collection::<crate::store::data::Channel>();
@@ -634,6 +699,7 @@ mod tests {
     use super::*;
     #[cfg(feature = "ui")]
     use std::sync::atomic::AtomicUsize;
+    #[cfg(feature = "delivery")]
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
@@ -868,6 +934,7 @@ mod tests {
     /// registration is what a restarted engine loads back into the delivery
     /// registry — the absent subscriber keeps its coverage, with the subject
     /// the delivery gate answers it by.
+    #[cfg(feature = "delivery")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_subscription_is_persisted_and_restored_on_restart() {
         let kv: Arc<dyn crate::store::KvStore> = Arc::new(crate::store::MemoryStore::new());
@@ -930,6 +997,7 @@ mod tests {
         reloaded.close().await;
     }
 
+    #[cfg(feature = "delivery")]
     fn glob_all() -> GlobSet {
         (
             compile_glob("*", "type"),
@@ -942,6 +1010,7 @@ mod tests {
 
     /// A message whose process has no rows left needs no delivery row: there
     /// is nothing left to ack, and the channel is handed the message anyway.
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn an_ack_delivery_of_a_gone_process_stores_nothing() {
         let engine = crate::Engine::builder().start().await.unwrap();
@@ -958,6 +1027,7 @@ mod tests {
 
     /// A store failure drops the message instead of handing the handler an
     /// event that cannot be acked.
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn a_store_failure_drops_the_message_before_the_handler() {
         let engine = crate::Engine::builder().start().await.unwrap();
@@ -1099,6 +1169,7 @@ mod tests {
     /// A delivery is stored only for a non-empty channel id on a message that
     /// has no delivery row yet; a redelivery and an unnamed channel are
     /// handed over without storing.
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn store_if_skips_an_unnamed_channel_and_a_redelivery() {
         let engine = crate::Engine::builder().start().await.unwrap();
@@ -1130,6 +1201,7 @@ mod tests {
 
     /// Without an ack requirement nothing is stored and the handler receives
     /// the event unchanged.
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn a_broadcast_channel_hands_the_event_straight_over() {
         let engine = crate::Engine::builder().start().await.unwrap();
@@ -1164,6 +1236,7 @@ mod tests {
     /// The ui envelope stream rides the request path but is still a read
     /// of the act's resource: the denied subject is withheld.
     #[cfg(feature = "ui")]
+    #[cfg(feature = "delivery")]
     #[tokio::test]
     async fn requests_bypass_the_resource_gate_but_ui_envelopes_do_not() {
         let engine = crate::Engine::builder().start().await.unwrap();

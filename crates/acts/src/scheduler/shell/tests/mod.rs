@@ -2501,6 +2501,7 @@ async fn kernel_engine_scopes_effects_to_the_run_workdir() {
 /// collections, so `proc:get`/`task:get`/`Runtime::read_proc` answer from them,
 /// and once the run settled the sweeper reclaims its rows and its
 /// directory.
+#[cfg(feature = "delivery")]
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 async fn kernel_engine_projects_the_legacy_read_model() {
@@ -2802,14 +2803,17 @@ async fn assert_no_row_families(store: &crate::store::Store, pid: &str) {
         store.vars().query(&q).await.unwrap().rows.is_empty(),
         "vars"
     );
-    assert!(
-        store.messages().query(&q).await.unwrap().rows.is_empty(),
-        "messages"
-    );
-    assert!(
-        store.deliveries().query(&q).await.unwrap().rows.is_empty(),
-        "deliveries"
-    );
+    #[cfg(feature = "delivery")]
+    {
+        assert!(
+            store.messages().query(&q).await.unwrap().rows.is_empty(),
+            "messages"
+        );
+        assert!(
+            store.deliveries().query(&q).await.unwrap().rows.is_empty(),
+            "deliveries"
+        );
+    }
 }
 
 /// A crash after the authoritative deletion batch (aggregate + indexes) but
@@ -3043,6 +3047,7 @@ fn retained_proc_row(id: &str) -> crate::store::data::Proc {
 
 /// An open (unsettled) delivery keeps the whole run — aggregate, indexes, rows
 /// and workdir — alive; settling it lets the next pass reclaim everything.
+#[cfg(feature = "delivery")]
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 async fn kernel_engine_keeps_a_run_with_an_open_delivery() {
@@ -7839,6 +7844,7 @@ async fn effect_params_resolve_scope_variables() {
 /// confirmed `Delivered`, the canonical message must exist in the store and
 /// its typed receipt must verify against that row. This is the property the
 /// old synchronous forwarder could not provide.
+#[cfg(feature = "delivery")]
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 async fn durable_forwarder_stores_the_message_before_confirming() {

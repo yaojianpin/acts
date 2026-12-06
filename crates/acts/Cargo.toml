@@ -66,6 +66,15 @@ acl = ["dep:argon2"]
 # plane. Without it the `snap:*` actions answer one explicit refusal and
 # `Engine::register_snap` does not exist.
 snap = []
+# The message-delivery surface for ack channels (`ChannelOptions.ack`): the
+# durable delivery rows, the persisted subscriptions (`channels` rows), the
+# retry timer that re-sends unacked deliveries and the `msg:*` actions over
+# them. It is what the `grpc`/`web`/`nats` transports subscribe with; the
+# `acts-server` and those plugins enable it. Without it a channel is
+# transient — handlers fire online only, nothing is stored, `ack` does not
+# exist on `ChannelOptions`, and the `msg:*` actions answer one explicit
+# refusal.
+delivery = []
 test-utils = []
 ui = []
 

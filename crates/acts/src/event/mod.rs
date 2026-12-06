@@ -1,8 +1,10 @@
 mod action;
 mod emitter;
 mod message;
+#[cfg(feature = "delivery")]
 mod targets;
 
+#[cfg(feature = "delivery")]
 pub(crate) use targets::{DeliveryTarget, DeliveryTargets};
 
 use crate::{ActError, Result};
