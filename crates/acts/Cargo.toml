@@ -75,6 +75,17 @@ snap = []
 # exist on `ChannelOptions`, and the `msg:*` actions answer one explicit
 # refusal.
 delivery = []
+# The assignment surface for human acts: `act:transfer`/`act:delegate`/
+# `act:undelegate`/`act:remind`. It is opt-in like `ui`/`snap`/`delivery`;
+# with it off, every one of those actions answers one explicit refusal
+# ("needs the assign feature, which this engine was not built with") on
+# every client route (the wire table and the typed `ActExecutor` methods),
+# while the ACL catalog keeps classifying the names and the
+# workflow-internal assignment machinery (the 加签 push chains, the
+# delegation state, the kernel's task-level authorization) is untouched.
+# `acts-server` enables it on its engine; `acts-channel` enables it in its
+# test build, whose cases drive the actions against a real engine.
+assign = []
 test-utils = []
 ui = []
 

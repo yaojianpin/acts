@@ -59,8 +59,7 @@ Run the same per-crate suites CI runs (`.github/workflows/test.yml`) — every
 ```sh
 cargo test -p acts --lib
 cargo test -p acts --doc
-cargo test -p acts --features acl,snap,ui
-cargo test -p acts --features delivery
+cargo test -p acts --all-features
 cargo test -p acts-expr --lib --all-features
 cargo test -p acts-channel --lib
 cargo test -p acts-plugin-* --lib
@@ -74,14 +73,20 @@ cargo test -p acts-server --lib
   the secure-variable one: the user registry (`UserAcl`) lives behind `acts`'s
   `acl` feature and the snap registry behind its `snap` feature; their
   end-to-end cases are `crates/acts/tests/acl_users.rs` and
-  `crates/acts/tests/snap_fetch.rs`. The other commands run the
+  `crates/acts/tests/snap_fetch.rs`. The run carries `assign` too: the
+  assignment-surface cells (`act:transfer`/`act:delegate`/`act:undelegate`/
+  `act:remind` through the wire table and the typed executor) are
+  `assign`-gated and run with the feature on. The other commands run the
   default-feature builds.
-- `cargo test -p acts --features delivery` runs the ack-channel delivery
+- `cargo test -p acts --features delivery,assign` runs the ack-channel delivery
   surface (`ChannelOptions.ack`, the durable delivery rows, the persisted
-  subscriptions, the retry timer and the `msg:*` actions). The grpc/web/nats
-  plugins and `acts-server` enable the feature in their own manifests; a
+  subscriptions, the retry timer and the `msg:*` actions) plus the
+  assignment-restart cells, which need both features. The grpc/web/nats
+  plugins and `acts-server` enable the features in their own manifests; a
   default `acts` build has no delivery machinery at all — channels are
-  transient and the `msg:*` actions answer the feature refusal.
+  transient and the `msg:*` actions answer the feature refusal — and no
+  assignment actions either: `act:transfer`/`act:delegate`/`act:undelegate`/
+  `act:remind` answer the same one explicit refusal.
 - `acts-store`'s postgres suite (`tests/postgres.rs`) needs a Postgres 16 on
   `localhost:5433` (password `yao`, db `tests`); the broker-backed suites of
   `acts-channel`/`acts-plugin-nats`/`acts-server` need NATS with JetStream on

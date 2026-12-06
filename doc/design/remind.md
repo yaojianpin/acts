@@ -31,7 +31,8 @@ act:remind {pid, tid, message?}
 ```
 
 - wire 名 `act:remind`，`EventAction::Remind`。
-- ACL 组 `execute`（决策动作同组；owner 之外的人必须能发）。
+- ACL 组 `assign`（转办/代理同组；决策动作的 `execute` 组不再覆盖催办，
+  owner 之外的人必须能发）。
 - `ActsChannel::remind(pid, tid, data)` 是 channel 的拼写；
   CLI `act remind` 同名。
 

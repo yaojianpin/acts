@@ -1367,6 +1367,7 @@ async fn sch_act_approvers_refuses_malformed_requests() {
 // ---------------------------------------------------------------------------
 
 /// The remind record one urge wrote, once the wire is settled.
+#[cfg(feature = "assign")]
 async fn remind_record_of(fixture: &FlowFixture, node: &str) -> crate::Message {
     crate::testing::poll_until("the remind record", || async {
         fixture
@@ -1385,6 +1386,7 @@ async fn remind_record_of(fixture: &FlowFixture, node: &str) -> crate::Message {
 /// A non-owner's urge writes a `type=notice` record addressed to the current
 /// owner and persists it; the owner themselves, an unauthenticated caller and
 /// an unassigned act are all refused, and the act is untouched.
+#[cfg(feature = "assign")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_remind_records_the_owner_urged_by_a_non_owner() {
@@ -1462,6 +1464,7 @@ async fn sch_act_remind_records_the_owner_urged_by_a_non_owner() {
 }
 
 /// An act without an assignment has nobody to remind.
+#[cfg(feature = "assign")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_remind_refuses_an_unassigned_act() {
@@ -1487,6 +1490,7 @@ async fn sch_act_remind_refuses_an_unassigned_act() {
 /// A transferred task's remind also announces an `acts.core.msg` to the
 /// transfer target (the new owner) with the urge's facts; the remind record
 /// still names the current owner, and the task stays undecided.
+#[cfg(feature = "assign")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_remind_announces_a_msg_to_the_transfer_target() {
@@ -2336,6 +2340,7 @@ async fn sch_act_assign_without_acl_keeps_old_behavior() {
 // ---------------------------------------------------------------------------
 
 /// A caller holding only the `assign` capability (not `@execute`).
+#[cfg(feature = "assign")]
 fn assigner(name: &str) -> Principal {
     Principal::from_policy(&UserPolicy {
         name: name.to_string(),
@@ -2347,7 +2352,7 @@ fn assigner(name: &str) -> Principal {
 }
 
 /// Every delivery row of one execution instance.
-#[cfg(feature = "delivery")]
+#[cfg(all(feature = "delivery", feature = "assign"))]
 async fn deliveries_of(fixture: &FlowFixture, tid: &str) -> Vec<crate::data::Delivery> {
     let q = Query::new().filter(Filter::and().expr(Expr::eq("tid", tid.to_string())));
     fixture
@@ -2361,7 +2366,7 @@ async fn deliveries_of(fixture: &FlowFixture, tid: &str) -> Vec<crate::data::Del
         .rows
 }
 
-#[cfg(feature = "delivery")]
+#[cfg(all(feature = "delivery", feature = "assign"))]
 async fn wait_delivery_present(fixture: &FlowFixture, tid: &str, msg_id: &str) {
     poll_until("the act delivery row", || async {
         deliveries_of(fixture, tid)
@@ -2372,7 +2377,7 @@ async fn wait_delivery_present(fixture: &FlowFixture, tid: &str, msg_id: &str) {
     .await;
 }
 
-#[cfg(feature = "delivery")]
+#[cfg(all(feature = "delivery", feature = "assign"))]
 async fn wait_delivery_status(
     fixture: &FlowFixture,
     tid: &str,
@@ -2394,7 +2399,7 @@ async fn wait_delivery_status(
 }
 
 /// The announced `type=assignment` notification.
-#[cfg(feature = "delivery")]
+#[cfg(all(feature = "delivery", feature = "assign"))]
 async fn wait_assignment(fixture: &FlowFixture) -> crate::Message {
     poll_until("the assignment notification", || async {
         fixture
@@ -2414,7 +2419,7 @@ async fn wait_assignment(fixture: &FlowFixture) -> crate::Message {
 /// its id/state, the old delivery is superseded, the new owner receives the
 /// `type=assignment` message, the old owner is refused and the new one can
 /// decide. The durable action fact makes the transfer replayable.
-#[cfg(feature = "delivery")]
+#[cfg(all(feature = "delivery", feature = "assign"))]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_transfer_moves_the_owner_without_deciding_the_act() {
@@ -2545,6 +2550,7 @@ async fn sch_act_transfer_moves_the_owner_without_deciding_the_act() {
 
 /// A caller holding `@assign` may transfer an act it does not own; the
 /// capability is independent of `@execute`.
+#[cfg(feature = "assign")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_transfer_accepts_the_assign_capability() {
@@ -2578,6 +2584,7 @@ async fn sch_act_transfer_accepts_the_assign_capability() {
 /// The wire action (`actions::apply_as`) authorizes the task's owner even
 /// when the management policy grants it no `@execute` (or any other) command:
 /// a transfer is authorized on the task, not only by a global grant.
+#[cfg(feature = "assign")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_transfer_wire_action_authorizes_the_owner_without_execute() {
@@ -2614,6 +2621,7 @@ async fn sch_act_transfer_wire_action_authorizes_the_owner_without_execute() {
 /// Every refusal is caller-correctable and consumes nothing: a stale
 /// revision, a stranger, a missing target, a terminal act and an act with no
 /// assignment.
+#[cfg(feature = "assign")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_transfer_refuses_invalid_requests() {
@@ -2713,6 +2721,7 @@ async fn sch_act_transfer_refuses_invalid_requests() {
 
 /// A transfer and a decision racing on one act: the command lane serializes
 /// them, so exactly one wins and the loser gets its own refusal.
+#[cfg(feature = "assign")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_transfer_and_complete_have_one_winner() {
@@ -2772,7 +2781,7 @@ async fn sch_act_transfer_and_complete_have_one_winner() {
 
 /// Restart: `#assignment`, the superseded delivery and the assignment
 /// message are durable, and the new owner can decide the recovered act.
-#[cfg(feature = "delivery")]
+#[cfg(all(feature = "delivery", feature = "assign"))]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_transfer_survives_restart() {
@@ -2902,6 +2911,7 @@ async fn sch_act_transfer_survives_restart() {
 
 /// The persisted `#delegation` of the newest execution of `node`, if it is
 /// an active record (`null` reads as `None`).
+#[cfg(feature = "assign")]
 async fn delegation_of(fixture: &FlowFixture, node: &str) -> Option<serde_json::Value> {
     let snapshot = fixture.snapshot().await;
     let task = snapshot
@@ -2918,6 +2928,7 @@ async fn delegation_of(fixture: &FlowFixture, node: &str) -> Option<serde_json::
 }
 
 /// The announced `type=assignment` notification at `rev`.
+#[cfg(feature = "assign")]
 async fn wait_assignment_at(fixture: &FlowFixture, rev: u64) -> crate::Message {
     let what = format!("the assignment notification at rev {rev}");
     poll_until(&what, || async {
@@ -2934,12 +2945,14 @@ async fn wait_assignment_at(fixture: &FlowFixture, rev: u64) -> crate::Message {
         .unwrap_or_else(|| panic!("{what}"))
 }
 
+#[cfg(feature = "assign")]
 fn future_millis(offset: i64) -> i64 {
     crate::utils::time::time_millis() + offset
 }
 
 /// A delegation keeps the owner and the execution, records the delegation,
 /// announces the delegatee and admits both the owner and the delegatee.
+#[cfg(feature = "assign")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_delegate_admits_the_delegatee_and_projects_the_audit_fields() {
@@ -3052,6 +3065,7 @@ async fn sch_act_delegate_admits_the_delegatee_and_projects_the_audit_fields() {
 }
 
 /// The owner may always decide; their decision records no delegation.
+#[cfg(feature = "assign")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_delegate_keeps_the_owner_as_a_decider() {
@@ -3091,6 +3105,7 @@ async fn sch_act_delegate_keeps_the_owner_as_a_decider() {
 
 /// An expired delegation refuses the delegatee with the expiry fact; the
 /// owner still decides. Expiry is checked at decision time, not by a sweep.
+#[cfg(feature = "assign")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_delegate_refuses_the_delegatee_after_expiry() {
@@ -3145,6 +3160,7 @@ async fn sch_act_delegate_refuses_the_delegatee_after_expiry() {
 
 /// Undelegating restores the owner as the assignee and refuses the old
 /// delegatee immediately.
+#[cfg(feature = "assign")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_undelegate_revokes_the_delegatee() {
@@ -3223,6 +3239,7 @@ async fn sch_act_undelegate_revokes_the_delegatee() {
 
 /// A transfer clears the old owner's delegation: the former delegatee cannot
 /// act for the new owner, and the new owner can decide.
+#[cfg(feature = "assign")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_transfer_clears_the_delegation() {
@@ -3299,6 +3316,7 @@ async fn sch_act_transfer_clears_the_delegation() {
 /// Every delegation refusal is caller-correctable and consumes nothing: a
 /// missing delegatee, a stranger, a stale revision, an unassigned act and an
 /// act with no delegation to revoke.
+#[cfg(feature = "assign")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_delegate_refuses_invalid_requests() {
@@ -3395,6 +3413,7 @@ async fn sch_act_delegate_refuses_invalid_requests() {
 
 /// A delegation and a decision racing on one act: the command lane and the
 /// revision guard leave exactly one winner.
+#[cfg(feature = "assign")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_delegate_and_complete_have_one_winner() {
@@ -3451,6 +3470,7 @@ async fn sch_act_delegate_and_complete_have_one_winner() {
 }
 
 /// A transfer and a delegation racing on one act: exactly one wins.
+#[cfg(feature = "assign")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_transfer_and_delegate_have_one_winner() {
@@ -3519,7 +3539,7 @@ async fn sch_act_transfer_and_delegate_have_one_winner() {
 
 /// Restart: the delegation, the assignment and the wire action survive, and
 /// the recovered delegatee decides with the audit fields intact.
-#[cfg(feature = "delivery")]
+#[cfg(all(feature = "delivery", feature = "assign"))]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_delegate_survives_restart() {
@@ -3637,6 +3657,7 @@ async fn sch_act_delegate_survives_restart() {
 
 /// The wire route (`act:delegate`/`act:undelegate`) reaches the same executor
 /// and kernel authorization as the typed executor.
+#[cfg(feature = "assign")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_act_delegate_wire_actions() {

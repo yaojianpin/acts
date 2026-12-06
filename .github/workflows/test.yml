@@ -61,17 +61,8 @@ jobs:
         # transient dispatches and the `msg:*` actions answer the feature
         # refusal
         run: cargo test -p acts --verbose
-      - name: Run tests acts (acl, snap, ui features)
-        # the former acts-acl crate: the user registry (UserAcl) and the
-        # secure-variable registry (snap) are acts features now; their
-        # end-to-end suites (tests/acl_users.rs, tests/snap_fetch.rs) and the
-        # feature-gated cells run with both features on
-        run: cargo test -p acts --features acl,snap,ui --verbose
-      - name: Run tests acts (delivery feature)
-        # the ack-channel delivery surface: durable delivery rows, the
-        # persisted subscriptions, the retry timer and the `msg:*` actions —
-        # what the grpc/web/nats transports subscribe with
-        run: cargo test -p acts --features delivery --verbose
+      - name: Run tests acts (acl, snap, ui, assign, delivery features)
+        run: cargo test -p acts --all-features --verbose
       - name: Run tests expr
         run: cargo test -p acts-expr --verbose --all-features
       - name: Run tests channel
