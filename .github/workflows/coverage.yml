@@ -103,7 +103,7 @@ jobs:
       # single profile set instead of reporting on its own, and the report over
       # all of them is built once, after the last suite.
       - name: Run tests acts
-        run: cargo llvm-cov --no-report --locked -p acts --verbose
+        run: cargo llvm-cov --no-report --locked -p acts --verbose --all-features
       - name: Run tests expr
         run: cargo llvm-cov --no-report --locked -p acts-expr --verbose --all-features
       - name: Run tests channel
