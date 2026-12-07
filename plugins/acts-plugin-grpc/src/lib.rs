@@ -804,7 +804,6 @@ impl GrpcPlugin {
             return Ok(None);
         };
         use rustls::pki_types::pem::PemObject;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
         let certs: Vec<_> = rustls::pki_types::CertificateDer::pem_file_iter(&tls.cert)
             .map_err(|e| {
                 acts::ActError::Config(format!("cannot open the gRPC TLS cert {}: {e}", tls.cert))
@@ -844,30 +843,21 @@ impl GrpcPlugin {
                             ))
                         })?;
                 }
-                let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-                    Arc::new(roots),
-                    provider.clone(),
-                )
-                .build()
-                .map_err(|e| {
-                    acts::ActError::Config(format!("cannot build the gRPC client verifier: {e}"))
-                })?;
-                rustls::ServerConfig::builder_with_provider(provider)
-                    .with_safe_default_protocol_versions()
+                let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                    .build()
                     .map_err(|e| {
-                        acts::ActError::Config(format!("cannot build the gRPC TLS config: {e}"))
-                    })?
+                        acts::ActError::Config(format!(
+                            "cannot build the gRPC client verifier: {e}"
+                        ))
+                    })?;
+                rustls::ServerConfig::builder()
                     .with_client_cert_verifier(verifier)
                     .with_single_cert(certs, key)
                     .map_err(|e| {
                         acts::ActError::Config(format!("the gRPC TLS cert/key do not match: {e}"))
                     })?
             }
-            None => rustls::ServerConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| {
-                    acts::ActError::Config(format!("cannot build the gRPC TLS config: {e}"))
-                })?
+            None => rustls::ServerConfig::builder()
                 .with_no_client_auth()
                 .with_single_cert(certs, key)
                 .map_err(|e| {

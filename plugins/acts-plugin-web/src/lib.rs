@@ -159,10 +159,11 @@ impl WebPlugin {
 
     /// Load the listener's rustls configuration from `[web].tls`.
     pub fn load_tls_server_config(tls: &TlsConfig) -> acts::Result<rustls::ServerConfig> {
-        // The ring provider backs the handshake (no C toolchain in the build
-        // graph); install it once per process — a second install only means
-        // another transport got here first, which is fine.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // The handshake is backed by the provider selected by the enabled
+        // rustls features (ring — no C toolchain in the build graph); the
+        // first TLS config a transport builds installs it for the process
+        // (`ring::default_provider` is deprecated since rustls 0.23.48, so
+        // the install is left to rustls itself).
 
         let certs =
             pem_certs(&tls.cert).map_err(|e| ActError::Config(format!("web.tls.cert: {e}")))?;
