@@ -49,8 +49,7 @@ use crate::{
     AccessControl, AclError, ActError, DbCollectionIden, LoginTokens, Principal, Result, Store,
     UserPolicy, UserSpec,
 };
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
@@ -187,9 +186,9 @@ static ARGON2: LazyLock<Argon2<'static>> = LazyLock::new(|| {
 /// `password` as an Argon2id PHC string with a fresh random salt.
 fn phc_encode(password: &str) -> Result<String> {
     // 32 hex chars = a 128-bit salt, from the same OS source as the tokens
-    let salt = SaltString::encode_b64(random_id(32).as_bytes()).expect("salt fits b64");
+    let salt = random_id(32);
     ARGON2
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password_with_salt(password.as_bytes(), salt.as_bytes())
         .map(|hash| hash.to_string())
         .map_err(|err| ActError::Store(format!("password hashing failed: {err}")))
 }
@@ -197,12 +196,10 @@ fn phc_encode(password: &str) -> Result<String> {
 /// Whether `password` verifies a stored PHC string. Entries in any other
 /// format (rows written by an older binary) verify nothing.
 fn phc_verify(entry: &str, password: &str) -> bool {
-    let Ok(hash) = PasswordHash::new(entry) else {
-        return false;
-    };
-    // the verifier reads the parameters from the PHC string itself
+    // the verifier reads the parameters from the PHC string itself and
+    // rejects anything it cannot parse as one
     Argon2::default()
-        .verify_password(password.as_bytes(), &hash)
+        .verify_password(password.as_bytes(), entry)
         .is_ok()
 }
 
@@ -218,9 +215,8 @@ const DUMMY_PASSWORD: &str = "acts:bootstrap:dummy:Wv3Rc8ThQm";
 
 static DUMMY_PHC: LazyLock<String> = LazyLock::new(|| {
     // a fixed salt keeps the dummy deterministic; its entropy is irrelevant
-    let salt = SaltString::encode_b64(b"acts-dummy-salt!!").expect("static dummy salt");
     ARGON2
-        .hash_password(DUMMY_PASSWORD.as_bytes(), &salt)
+        .hash_password_with_salt(DUMMY_PASSWORD.as_bytes(), b"acts-dummy-salt!!")
         .expect("static dummy hash")
         .to_string()
 });
