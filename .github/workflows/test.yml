@@ -79,7 +79,11 @@ jobs:
       - name: Run tests packages
         run: cargo test -p acts-package-* --verbose
       - name: Run tests store
-        run: cargo test -p acts-store --verbose --features sled,sqlite,postgres,rocksdb
+        # the sled/sqlite/postgres/rocksdb integration test binaries link
+        # heavyweight dependency trees; at full runner parallelism their rustc
+        # workers die without diagnostics (resource exhaustion), so cap the
+        # build jobs for this step
+        run: cargo test -p acts-store --verbose --features sled,sqlite,postgres,rocksdb -j 2
       - name: Run tests cli
         run: cargo test -p acts-cli --verbose
       - name: Run tests server

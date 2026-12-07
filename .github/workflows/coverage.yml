@@ -117,7 +117,9 @@ jobs:
       - name: Run tests packages
         run: cargo llvm-cov --no-report --locked -p acts-package-* --verbose
       - name: Run tests store
-        run: cargo llvm-cov --no-report --locked -p acts-store --verbose --features sled,sqlite,postgres
+        # same resource cap as test.yml's store step: the integration test
+        # binaries exhaust the runner when built at full parallelism
+        run: cargo llvm-cov --no-report --locked -p acts-store --verbose --features sled,sqlite,postgres -j 2
       - name: Run tests cli
         run: cargo llvm-cov --no-report --locked -p acts-cli --verbose
       - name: Run tests server
