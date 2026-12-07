@@ -622,6 +622,7 @@ async fn sch_graph_keeps_the_hierarchy_through_terminal_actions() {
 
 /// `transfer`/`delegate` only move the assignment (owner/assignee); the act's
 /// execution and the graph's parent edges are untouched.
+#[cfg(feature = "assign")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_graph_keeps_the_hierarchy_through_assignment_actions() {
@@ -664,6 +665,7 @@ async fn sch_graph_keeps_the_hierarchy_through_assignment_actions() {
 /// `Push` creates a dynamic act under the act that created it, `Remove`
 /// decides that instance `removed`, and `Remind` is a record on the owner's
 /// act: none of them reparents the container's act or its children.
+#[cfg(feature = "assign")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_graph_keeps_the_hierarchy_through_push_remove_and_remind() {
@@ -980,6 +982,7 @@ async fn sch_graph_shows_a_pushed_act_and_its_removal() {
 /// their own created/completed records by instance, the parked target reads
 /// its absorbed answer, the remind record and the transferred task's
 /// `acts.core.msg` announcement are on the node too.
+#[cfg(feature = "assign")]
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn sch_graph_folds_the_message_records_onto_their_nodes() {

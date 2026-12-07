@@ -41,6 +41,6 @@ tracing-subscriber = { workspace = true }
 # The ACL cases declare their own users; the snap cases drive the
 # `snap:*` actions. Without the `acl`/`snap` features a bare engine refuses
 # them with the explicit feature refusals.
-acts = { workspace = true, features = ["acl", "delivery", "snap"] }
+acts = { workspace = true, features = ["acl", "delivery", "snap", "assign"] }
 serde_json = { workspace = true }
 toml = { workspace = true }

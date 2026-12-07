@@ -433,9 +433,11 @@ impl ScopePolicy {
 ///   `proc:start_from_model`, `evt:start`, the decision `act:*` actions, and
 ///   `msg:ack`
 /// - `assign` — managing who decides a human act: `act:transfer`,
-///   `act:delegate`, `act:undelegate`. It is deliberately separate from
-///   `@execute`: running a flow must not imply moving someone else's approval,
-///   and a task's owner may manage its assignment without either grant.
+///   `act:delegate`, `act:undelegate`, and `act:remind` (urging someone
+///   else's approval is assignment management, not running the flow). It is
+///   deliberately separate from `@execute`: running a flow must not imply
+///   moving someone else's approval, and a task's owner may manage its
+///   assignment without either grant.
 /// - `write` — changing or destroying stored state: every `*:rm`,
 ///   `msg:redo`/`msg:redo_all`/`msg:clear`, the provider's data-plane answer
 ///   `snap:reply`, and the user management —
@@ -476,24 +478,28 @@ pub fn action_catalog(action: &str) -> &'static str {
         | "act:back"
         | "act:skip"
         | "act:error"
-        | "act:remind"
         | "msg:ack" => "execute",
         // Reassigning an act is not running it: the capability is separate
         // from `@execute` so a user who may drive a flow cannot move someone
-        // else's approval to themselves. Delegating and revoking a delegation
-        // are the same management surface.
-        "act:transfer" | "act:delegate" | "act:undelegate" => "assign",
+        // else's approval to themselves, and an urge (`act:remind`) rides the
+        // same group — the kernel authorizes it on the task, not the policy.
+        // Delegating and revoking a delegation are the same management
+        // surface.
+        "act:transfer" | "act:delegate" | "act:undelegate" | "act:remind" => "assign",
         _ => "write",
     }
 }
 
 /// The request gate for one action.
 ///
-/// Every action is decided by [`Principal::check`], except a per-task action
-/// (`act:transfer`, the `assign` group): its authority is the task's owner or
-/// the caller's `assign` capability, so an authenticated caller passes this
-/// global gate and the kernel decides on the task state. An unauthenticated
-/// caller has no identity the kernel could authorize and is refused here.
+/// Every action is decided by [`Principal::check`], except the per-task
+/// actions of the `assign` group (`act:transfer`, `act:delegate`,
+/// `act:undelegate`, `act:remind`): their authority is decided by the kernel
+/// on the task's state — the owner or an `assign` capability for a
+/// re-assignment, any authenticated non-owner for a remind — so an
+/// authenticated caller passes this global gate and the kernel decides. An
+/// unauthenticated caller has no identity the kernel could authorize and is
+/// refused here.
 pub fn check_action(principal: &Principal, action: &str) -> std::result::Result<(), AclError> {
     if action_catalog(action) != "assign" || !principal.is_authenticated() {
         principal.check(action)?;
@@ -1182,6 +1188,7 @@ mod tests {
         assert_eq!(action_catalog("act:transfer"), "assign");
         assert_eq!(action_catalog("act:delegate"), "assign");
         assert_eq!(action_catalog("act:undelegate"), "assign");
+        assert_eq!(action_catalog("act:remind"), "assign");
         assert_eq!(action_catalog("msg:ack"), "execute");
         assert_eq!(action_catalog("msg:redo"), "write");
         assert_eq!(action_catalog("msg:redo_all"), "write");

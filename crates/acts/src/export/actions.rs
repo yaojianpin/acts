@@ -232,12 +232,21 @@ pub async fn apply_as(
         // Every other `ui:*` action (`ui:publish`/`ui:get`/`ui:rm`) is a
         // plain control-plane action the global check covers. With the `ui`
         // feature compiled out, the whole `ui:` namespace answers the same
-        // explicit refusal below — never a bare denial.
+        // explicit refusal below — never a bare denial. The assignment
+        // actions do the same when the `assign` feature is compiled out:
+        // the refusal below names the missing build, not a policy verdict.
         #[cfg(feature = "ui")]
         let self_gated = name == crate::acl::ACTION_UI_FETCH || name == crate::acl::ACTION_UI_DATA;
         #[cfg(not(feature = "ui"))]
         let self_gated = name.starts_with("ui:");
-        if !self_gated {
+        #[cfg(not(feature = "assign"))]
+        let assign_gated = matches!(
+            name,
+            "act:transfer" | "act:delegate" | "act:undelegate" | "act:remind"
+        );
+        #[cfg(feature = "assign")]
+        let assign_gated = false;
+        if !self_gated && !assign_gated {
             crate::acl::check_action(principal, name).map_err(deny)?;
         }
     }
@@ -321,6 +330,12 @@ pub async fn apply_as(
             let tid = pop(&mut options, "tid")?;
             value(executor.act().fail(&pid, &tid, options).await)
         }
+        // The assignment actions live behind the `assign` feature, like the
+        // `ui:*`/`snap:*` namespaces: with it compiled out, each answers the
+        // same explicit refusal — a caller (the CLI, a channel client) must
+        // be told the engine carries no assignment surface at all, not that
+        // it was denied.
+        #[cfg(feature = "assign")]
         "act:transfer" => {
             let pid = pop(&mut options, "pid")?;
             let tid = pop(&mut options, "tid")?;
@@ -328,6 +343,7 @@ pub async fn apply_as(
             options.set("to", to);
             value(executor.act().transfer(&pid, &tid, options).await)
         }
+        #[cfg(feature = "assign")]
         "act:delegate" => {
             let pid = pop(&mut options, "pid")?;
             let tid = pop(&mut options, "tid")?;
@@ -335,15 +351,28 @@ pub async fn apply_as(
             options.set("delegatee", delegatee);
             value(executor.act().delegate(&pid, &tid, options).await)
         }
+        #[cfg(feature = "assign")]
         "act:undelegate" => {
             let pid = pop(&mut options, "pid")?;
             let tid = pop(&mut options, "tid")?;
             value(executor.act().undelegate(&pid, &tid, options).await)
         }
+        #[cfg(feature = "assign")]
         "act:remind" => {
             let pid = pop(&mut options, "pid")?;
             let tid = pop(&mut options, "tid")?;
             value(executor.act().remind(&pid, &tid, options).await)
+        }
+        #[cfg(not(feature = "assign"))]
+        name if matches!(
+            name,
+            "act:transfer" | "act:delegate" | "act:undelegate" | "act:remind"
+        ) =>
+        {
+            Err(Error::Invalid(format!(
+                "the action '{name}' needs the assign feature, which this engine was not \
+                 built with (rebuild with the 'assign' feature of the acts crate)"
+            )))
         }
         // model
         "model:ls" => {

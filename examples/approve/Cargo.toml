@@ -12,7 +12,7 @@ dialoguer.workspace = true
 # command line
 clap.workspace = true
 tokio = { features = ["full"], workspace = true }
-acts = { workspace = true }
+acts = { workspace = true, features = ["assign"] }
 anyhow = { workspace = true, features = ["backtrace"] }
 serde.workspace = true
 serde_json.workspace = true

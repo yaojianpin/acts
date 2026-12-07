@@ -139,6 +139,23 @@ impl ActExecutor {
         mut options: Vars,
     ) -> Result<()> {
         let name = name_of(&action);
+        // The `assign` feature gates the assignment surface like the wire
+        // table does: with it compiled out no route reaches the kernel's
+        // assignment actions, whatever the policy grants — the answer is the
+        // one explicit feature refusal, before any ACL or task question.
+        #[cfg(not(feature = "assign"))]
+        if matches!(
+            action,
+            EventAction::Transfer
+                | EventAction::Delegate
+                | EventAction::Undelegate
+                | EventAction::Remind
+        ) {
+            return Err(crate::ActError::Action(format!(
+                "the action '{name}' needs the assign feature, which this engine was not \
+                 built with (rebuild with the 'assign' feature of the acts crate)"
+            )));
+        }
         let moves_assignment = matches!(
             action,
             EventAction::Transfer | EventAction::Delegate | EventAction::Undelegate

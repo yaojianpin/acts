@@ -1,0 +1,6 @@
+# The static pages are build artifacts of `node website/build.mjs`
+# (.github/workflows/docs.yml regenerates them); only sources are tracked.
+/index.html
+/examples.html
+/download.html
+/docs/
