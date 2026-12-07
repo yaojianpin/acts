@@ -402,7 +402,7 @@ owner-only。
 | `act:transfer` | 当前 `owner`；`assign` 能力 |
 | `act:delegate` / `act:undelegate` | 当前 `owner`；`assign` 能力 |
 | `act:push` / `act:remove` | 目标（或沿 parent 链最近祖先）assignment 的 `owner`（见 §7.5）；无 assignment 的活动保持 `@execute` |
-| `act:remind` | 除当前 owner 外的认证调用者（`@execute` 组） |
+| `act:remind` | 除当前 owner 外的认证调用者（`assign` 组；kernel 在任务上判定） |
 | `msg:sub` / `msg:ack` | 现有 grant；可选 `mine` 过滤 |
 | 未声明 `assign` 的任务 | 保持旧行为：`@execute` |
 

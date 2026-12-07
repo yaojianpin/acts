@@ -10,7 +10,13 @@ repository.workspace = true
 edition.workspace = true
 
 [dependencies]
-acts = { workspace = true, features = ["delivery", "ui"] }
+acts = { workspace = true, features = [
+    "delivery",
+    "ui",
+    "assign",
+    "acl",
+    "snap",
+] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

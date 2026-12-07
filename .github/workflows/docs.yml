@@ -16,7 +16,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Build job
+  # Build job: the acts website (landing, examples, download and the docs
+  # section rendered from doc/src + doc/src-en) at the Pages root, the classic
+  # mdBook guides under /guide/.
   build:
     runs-on: ubuntu-latest
     steps:
@@ -24,6 +26,7 @@ jobs:
         uses: actions/checkout@v4
       - name: Setup Pages
         uses: actions/configure-pages@v5
+
       - name: Setup mdBook
         uses: peaceiris/actions-mdbook@v2
         with:
@@ -42,10 +45,21 @@ jobs:
           MDBOOK_BUILD__BUILD_DIR="book/en" \
           mdbook build
 
-      - name: Create language selector
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build website
+        run: node website/build.mjs
+
+      - name: Assemble site
         run: |
-          mkdir -p doc/book
-          cat > doc/book/index.html << 'HTMLEOF'
+          mkdir -p site/guide
+          cp -r website/. site/
+          cp -r doc/book/zh site/guide/zh
+          cp -r doc/book/en site/guide/en
+          cat > site/guide/index.html << 'HTMLEOF'
           <!DOCTYPE html>
           <html lang="en">
           <head>
@@ -116,13 +130,10 @@ jobs:
           </html>
           HTMLEOF
 
-      - name: Setup Pages
-        uses: actions/configure-pages@v4
-
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: "doc/book"
+          path: "site"
 
   # Deployment job
   deploy:

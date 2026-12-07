@@ -12,10 +12,18 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-# the shipped user registry (`acts::acl::user`) and the secure-variable
-# registry (`acts::snap`): `[acl]` config, the login/session face and the
-# `snap:*` actions run on them
-acts = { workspace = true, features = ["acl", "delivery", "snap"] }
+# the shipped user registry (`acts::acl::user`), the secure-variable
+# registry (`acts::snap`) and the assignment surface (`assign`): `[acl]`
+# config, the login/session face, the `snap:*` actions and the
+# `act:transfer`/`act:delegate`/`act:undelegate`/`act:remind` actions run on
+# them
+acts = { workspace = true, features = [
+    "acl",
+    "delivery",
+    "snap",
+    "assign",
+    "ui",
+] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 time = { version = "0.3.36", features = ["macros"] }
