@@ -27,6 +27,6 @@ tracing = { workspace = true }
 [dev-dependencies]
 # The ACL case declares its own user and the snap case drives `snap:add`:
 # without the `acl`/`snap` features a bare engine refuses them.
-acts = { workspace = true, features = ["acl", "delivery", "snap"] }
+acts = { workspace = true, features = ["acl", "delivery", "snap", "assign"] }
 # The broker-failure case builds a `[nats]` config table in memory.
 toml = { workspace = true }
