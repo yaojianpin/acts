@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acts"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "acts-expr",
  "argon2",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "acts-channel"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "acts",
  "acts-plugin-grpc",
@@ -58,7 +58,7 @@ dependencies = [
 
 [[package]]
 name = "acts-cli"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "acts",
  "acts-channel",
@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "acts-expr"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "regex",
  "serde_json",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "acts-package-http"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "acts",
  "async-trait",
@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "acts-package-javascript"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "acts",
  "async-trait",
@@ -247,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "acts-package-nats"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "acts",
  "async-nats",
@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "acts-package-shell"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "acts",
  "async-trait",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "acts-package-state"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "acts",
  "async-trait",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "acts-plugin-grpc"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "acts",
  "acts-proto",
@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "acts-plugin-nats"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "acts",
  "async-nats",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "acts-plugin-ui"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "acts",
  "acts-expr",
@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "acts-plugin-web"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "acts",
  "async-stream",
@@ -361,7 +361,7 @@ dependencies = [
 
 [[package]]
 name = "acts-proto"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "nanoid",
  "parking_lot 0.12.5",
@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "acts-server"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "acts",
  "acts-package-http",
@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "acts-store"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "acts",
  "async-trait",
