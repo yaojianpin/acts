@@ -1,20 +1,20 @@
 # Acts million-run stress report
 
-- Generated at (Unix seconds): 1798062903
+- Generated at (Unix seconds): 1798469742
 - Result: **PASS**
 - Measured attempts: 100000
 - Measured completed: 100000
 - Measured errored: 0
 - Measured terminated: 0
 - Measured error rate: 0.0000%
-- Measured elapsed: 2342.43s
-- Measured throughput: 42.69 workflows/s
-- Peak RSS: 0.69 GiB
-- Min system available memory: 13.98 GiB
-- Process CPU: peak 345.2% / sample mean 312.2%
-- System CPU: peak 87.3% / sample mean 79.7%
-- Max storage used: 0.71 GiB
-- Peak process rows: 708 (active 16)
+- Measured elapsed: 2448.18s
+- Measured throughput: 40.85 workflows/s
+- Peak RSS: 0.71 GiB
+- Min system available memory: 13.94 GiB
+- Process CPU: peak 352.0% / sample mean 313.1%
+- System CPU: peak 85.7% / sample mean 79.6%
+- Max storage used: 0.60 GiB
+- Peak process rows: 656 (active 16)
 - Process rows at the end (after the cleanup wait, when configured): 0
 - Residual aggregate documents: 0
 - Residual index documents: 0
@@ -48,20 +48,20 @@ Backend selected by --store; connection URLs are not copied into this report; cl
 
 | Phase | Concurrency | Attempted | Completed | Errored | Terminated | Throughput/s | Error rate | Elapsed/s |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| warmup | 16 | 100 | 100 | 0 | 0 | 47.01 | 0.0000% | 2.13 |
+| warmup | 16 | 100 | 100 | 0 | 0 | 41.64 | 0.0000% | 2.40 |
 
-**warmup start API latency (ms)**: p50 8.090 / p90 25.023 / p95 26.518 / p99 29.697 / p99.9 30.920 / max 30.920 / mean 10.717 / stddev 6.923
-**warmup end-to-end latency (ms)**: p50 260.749 / p90 603.535 / p95 665.562 / p99 776.798 / p99.9 852.353 / max 852.353 / mean 318.490 / stddev 190.250
+**warmup start API latency (ms)**: p50 9.710 / p90 23.537 / p95 26.124 / p99 28.306 / p99.9 29.008 / max 29.008 / mean 12.104 / stddev 5.886
+**warmup end-to-end latency (ms)**: p50 336.929 / p90 641.980 / p95 697.837 / p99 766.660 / p99.9 887.085 / max 887.085 / mean 358.739 / stddev 206.286
 
-| load-1/1-c16 | 16 | 100000 | 100000 | 0 | 0 | 42.69 | 0.0000% | 2342.43 |
+| load-1/1-c16 | 16 | 100000 | 100000 | 0 | 0 | 40.85 | 0.0000% | 2448.18 |
 
-**load-1/1-c16 start API latency (ms)**: p50 8.172 / p90 11.043 / p95 11.959 / p99 13.891 / p99.9 16.784 / max 390.689 / mean 8.369 / stddev 2.438
-**load-1/1-c16 end-to-end latency (ms)**: p50 310.236 / p90 757.111 / p95 900.802 / p99 1135.634 / p99.9 1362.860 / max 1541.516 / mean 374.752 / stddev 262.447
+**load-1/1-c16 start API latency (ms)**: p50 9.767 / p90 13.092 / p95 14.166 / p99 16.368 / p99.9 19.644 / max 199.806 / mean 10.014 / stddev 2.476
+**load-1/1-c16 end-to-end latency (ms)**: p50 327.910 / p90 785.365 / p95 928.449 / p99 1166.005 / p99.9 1402.531 / max 1586.164 / mean 391.676 / stddev 270.752
 
-| post-stress-smoke | 16 | 100 | 100 | 0 | 0 | 41.42 | 0.0000% | 2.41 |
+| post-stress-smoke | 16 | 100 | 100 | 0 | 0 | 41.95 | 0.0000% | 2.38 |
 
-**post-stress-smoke start API latency (ms)**: p50 9.849 / p90 19.862 / p95 21.146 / p99 26.558 / p99.9 27.448 / max 27.448 / mean 11.287 / stddev 4.919
-**post-stress-smoke end-to-end latency (ms)**: p50 333.450 / p90 583.078 / p95 664.898 / p99 860.555 / p99.9 916.257 / max 916.257 / mean 362.166 / stddev 177.402
+**post-stress-smoke start API latency (ms)**: p50 10.108 / p90 22.121 / p95 25.050 / p99 26.936 / p99.9 29.530 / max 29.530 / mean 11.892 / stddev 5.322
+**post-stress-smoke end-to-end latency (ms)**: p50 258.956 / p90 716.553 / p95 866.896 / p99 1085.632 / p99.9 1145.749 / max 1145.749 / mean 349.983 / stddev 256.249
 
 ## Metric definitions and limitations
 
