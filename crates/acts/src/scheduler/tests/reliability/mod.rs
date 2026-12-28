@@ -68,8 +68,8 @@ use std::{
 use parking_lot::Mutex;
 
 use crate::{
-    ActError, Action, Config, Engine, KvStore, MemoryStore, MessageState, Result, ScanOptions,
-    Signal, StoreBatchOp, StoreGuard, TaskState, Vars, Workflow,
+    Action, Config, Engine, KvMemoryStore, KvStore, MessageState, Result, ScanOptions, Signal,
+    StoreBatchOp, StoreGuard, TaskState, Vars, Workflow,
     event::EventAction,
     query::{Expr, Filter, Query},
     scheduler::{ProcRead, TaskRow},
@@ -785,7 +785,7 @@ impl FaultArm {
 /// [`Self::failed_key`] let a cell prove it landed on the write it meant to
 /// break instead of passing vacuously.
 pub(crate) struct FaultKv {
-    inner: MemoryStore,
+    inner: KvMemoryStore,
     armed: AtomicBool,
     fired: AtomicUsize,
     /// Which write the arm means to break; set together with `armed`.
@@ -797,7 +797,7 @@ pub(crate) struct FaultKv {
 impl FaultKv {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            inner: MemoryStore::new(),
+            inner: KvMemoryStore::new(),
             armed: AtomicBool::new(false),
             fired: AtomicUsize::new(0),
             target: Mutex::new(None),
@@ -867,35 +867,42 @@ impl FaultKv {
     }
 }
 
-fn injected(what: &str) -> ActError {
-    ActError::Store(format!("injected: {what}"))
+fn injected(what: &str) -> crate::StoreError {
+    crate::StoreError::Store(format!("injected: {what}"))
 }
 
 #[async_trait::async_trait]
 impl KvStore for FaultKv {
-    async fn one(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, crate::StoreError> {
         self.inner.one(key).await
     }
 
-    async fn many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+    async fn many(
+        &self,
+        keys: &[String],
+    ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
         self.inner.many(keys).await
     }
 
-    async fn put(&self, key: &str, value: Vec<u8>) -> Result<()> {
+    async fn put(&self, key: &str, value: Vec<u8>) -> std::result::Result<(), crate::StoreError> {
         if self.hit(std::iter::once(key.to_string())).is_some() {
             return Err(injected("put failed"));
         }
         self.inner.put(key, value).await
     }
 
-    async fn delete(&self, key: &str) -> Result<()> {
+    async fn delete(&self, key: &str) -> std::result::Result<(), crate::StoreError> {
         if self.hit(std::iter::once(key.to_string())).is_some() {
             return Err(injected("delete failed"));
         }
         self.inner.delete(key).await
     }
 
-    async fn batch(&self, ops: &[StoreBatchOp], guards: &[StoreGuard]) -> Result<bool> {
+    async fn batch(
+        &self,
+        ops: &[StoreBatchOp],
+        guards: &[StoreGuard],
+    ) -> std::result::Result<bool, crate::StoreError> {
         let keys = ops.iter().map(|op| match op {
             StoreBatchOp::Put { key, .. } | StoreBatchOp::Delete { key } => key.clone(),
         });
@@ -905,7 +912,11 @@ impl KvStore for FaultKv {
         self.inner.batch(ops, guards).await
     }
 
-    async fn scan_prefix(&self, key: &str, options: ScanOptions) -> Result<Vec<(String, Vec<u8>)>> {
+    async fn scan_prefix(
+        &self,
+        key: &str,
+        options: ScanOptions,
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
         self.inner.scan_prefix(key, options).await
     }
 }
@@ -915,7 +926,7 @@ impl KvStore for FaultKv {
 /// cell can prove the degraded path really attempted the store (and that the
 /// engine came back to it once healed) instead of passing vacuously.
 pub(crate) struct OutageKv {
-    inner: MemoryStore,
+    inner: KvMemoryStore,
     down: AtomicBool,
     reads: AtomicUsize,
     writes: AtomicUsize,
@@ -924,7 +935,7 @@ pub(crate) struct OutageKv {
 impl OutageKv {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            inner: MemoryStore::new(),
+            inner: KvMemoryStore::new(),
             down: AtomicBool::new(false),
             reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
@@ -957,7 +968,7 @@ impl OutageKv {
         self.writes.load(Ordering::SeqCst)
     }
 
-    fn refused(&self, read: bool) -> Option<ActError> {
+    fn refused(&self, read: bool) -> Option<crate::StoreError> {
         if !self.down.load(Ordering::SeqCst) {
             return None;
         }
@@ -972,42 +983,53 @@ impl OutageKv {
 
 #[async_trait::async_trait]
 impl KvStore for OutageKv {
-    async fn one(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, crate::StoreError> {
         match self.refused(true) {
             Some(err) => Err(err),
             None => self.inner.one(key).await,
         }
     }
 
-    async fn many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+    async fn many(
+        &self,
+        keys: &[String],
+    ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
         match self.refused(true) {
             Some(err) => Err(err),
             None => self.inner.many(keys).await,
         }
     }
 
-    async fn put(&self, key: &str, value: Vec<u8>) -> Result<()> {
+    async fn put(&self, key: &str, value: Vec<u8>) -> std::result::Result<(), crate::StoreError> {
         match self.refused(false) {
             Some(err) => Err(err),
             None => self.inner.put(key, value).await,
         }
     }
 
-    async fn delete(&self, key: &str) -> Result<()> {
+    async fn delete(&self, key: &str) -> std::result::Result<(), crate::StoreError> {
         match self.refused(false) {
             Some(err) => Err(err),
             None => self.inner.delete(key).await,
         }
     }
 
-    async fn batch(&self, ops: &[StoreBatchOp], guards: &[StoreGuard]) -> Result<bool> {
+    async fn batch(
+        &self,
+        ops: &[StoreBatchOp],
+        guards: &[StoreGuard],
+    ) -> std::result::Result<bool, crate::StoreError> {
         match self.refused(false) {
             Some(err) => Err(err),
             None => self.inner.batch(ops, guards).await,
         }
     }
 
-    async fn scan_prefix(&self, key: &str, options: ScanOptions) -> Result<Vec<(String, Vec<u8>)>> {
+    async fn scan_prefix(
+        &self,
+        key: &str,
+        options: ScanOptions,
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
         match self.refused(true) {
             Some(err) => Err(err),
             None => self.inner.scan_prefix(key, options).await,
@@ -1025,7 +1047,7 @@ const GATE_WAIT: Duration = Duration::from_secs(30);
 /// writer, not of the backend), and `writes` counts every write attempt so a
 /// cell can find the boundaries it means to cut at.
 pub(crate) struct CutKv {
-    inner: MemoryStore,
+    inner: KvMemoryStore,
     /// The 1-based index of the first refused write; `usize::MAX` while open.
     cut: AtomicUsize,
     writes: AtomicUsize,
@@ -1035,7 +1057,7 @@ pub(crate) struct CutKv {
 impl CutKv {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            inner: MemoryStore::new(),
+            inner: KvMemoryStore::new(),
             cut: AtomicUsize::new(usize::MAX),
             writes: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
@@ -1078,36 +1100,47 @@ impl CutKv {
 
 #[async_trait::async_trait]
 impl KvStore for CutKv {
-    async fn one(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, crate::StoreError> {
         self.inner.one(key).await
     }
 
-    async fn many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+    async fn many(
+        &self,
+        keys: &[String],
+    ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
         self.inner.many(keys).await
     }
 
-    async fn put(&self, key: &str, value: Vec<u8>) -> Result<()> {
+    async fn put(&self, key: &str, value: Vec<u8>) -> std::result::Result<(), crate::StoreError> {
         if self.blocked() {
             return Err(injected("write cut"));
         }
         self.inner.put(key, value).await
     }
 
-    async fn delete(&self, key: &str) -> Result<()> {
+    async fn delete(&self, key: &str) -> std::result::Result<(), crate::StoreError> {
         if self.blocked() {
             return Err(injected("write cut"));
         }
         self.inner.delete(key).await
     }
 
-    async fn batch(&self, ops: &[StoreBatchOp], guards: &[StoreGuard]) -> Result<bool> {
+    async fn batch(
+        &self,
+        ops: &[StoreBatchOp],
+        guards: &[StoreGuard],
+    ) -> std::result::Result<bool, crate::StoreError> {
         if self.blocked() {
             return Err(injected("write cut"));
         }
         self.inner.batch(ops, guards).await
     }
 
-    async fn scan_prefix(&self, key: &str, options: ScanOptions) -> Result<Vec<(String, Vec<u8>)>> {
+    async fn scan_prefix(
+        &self,
+        key: &str,
+        options: ScanOptions,
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
         self.inner.scan_prefix(key, options).await
     }
 }
@@ -1117,7 +1150,7 @@ impl KvStore for CutKv {
 /// another decides. `parks` counts the reads that had to wait, so a cell can
 /// prove the gate was actually taken.
 pub(crate) struct GateKv {
-    inner: MemoryStore,
+    inner: KvMemoryStore,
     gate: Mutex<Option<&'static str>>,
     parks: AtomicUsize,
     open: tokio::sync::Notify,
@@ -1126,7 +1159,7 @@ pub(crate) struct GateKv {
 impl GateKv {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            inner: MemoryStore::new(),
+            inner: KvMemoryStore::new(),
             gate: Mutex::new(None),
             parks: AtomicUsize::new(0),
             open: tokio::sync::Notify::new(),
@@ -1171,31 +1204,42 @@ impl GateKv {
 
 #[async_trait::async_trait]
 impl KvStore for GateKv {
-    async fn one(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, crate::StoreError> {
         self.pass(key).await;
         self.inner.one(key).await
     }
 
-    async fn many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+    async fn many(
+        &self,
+        keys: &[String],
+    ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
         for key in keys {
             self.pass(key).await;
         }
         self.inner.many(keys).await
     }
 
-    async fn put(&self, key: &str, value: Vec<u8>) -> Result<()> {
+    async fn put(&self, key: &str, value: Vec<u8>) -> std::result::Result<(), crate::StoreError> {
         self.inner.put(key, value).await
     }
 
-    async fn delete(&self, key: &str) -> Result<()> {
+    async fn delete(&self, key: &str) -> std::result::Result<(), crate::StoreError> {
         self.inner.delete(key).await
     }
 
-    async fn batch(&self, ops: &[StoreBatchOp], guards: &[StoreGuard]) -> Result<bool> {
+    async fn batch(
+        &self,
+        ops: &[StoreBatchOp],
+        guards: &[StoreGuard],
+    ) -> std::result::Result<bool, crate::StoreError> {
         self.inner.batch(ops, guards).await
     }
 
-    async fn scan_prefix(&self, key: &str, options: ScanOptions) -> Result<Vec<(String, Vec<u8>)>> {
+    async fn scan_prefix(
+        &self,
+        key: &str,
+        options: ScanOptions,
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
         self.pass(key).await;
         self.inner.scan_prefix(key, options).await
     }

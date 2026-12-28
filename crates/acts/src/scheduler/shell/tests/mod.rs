@@ -12,7 +12,7 @@ use crate::{
     },
     scheduler::shell::caps::delivery::DeliveryOutcome,
     scheduler::shell::caps::lifecycle::ProcessEvent,
-    store::MemoryStore,
+    store::{KvMemoryStore as MemoryStore, KvStore},
 };
 use std::time::Duration;
 
@@ -411,19 +411,22 @@ impl ConflictKv {
 
 #[async_trait::async_trait]
 impl KvStore for ConflictKv {
-    async fn one(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, crate::StoreError> {
         self.inner.one(key).await
     }
 
-    async fn many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+    async fn many(
+        &self,
+        keys: &[String],
+    ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
         self.inner.many(keys).await
     }
 
-    async fn put(&self, key: &str, value: Vec<u8>) -> Result<()> {
+    async fn put(&self, key: &str, value: Vec<u8>) -> std::result::Result<(), crate::StoreError> {
         self.inner.put(key, value).await
     }
 
-    async fn delete(&self, key: &str) -> Result<()> {
+    async fn delete(&self, key: &str) -> std::result::Result<(), crate::StoreError> {
         self.inner.delete(key).await
     }
 
@@ -431,7 +434,7 @@ impl KvStore for ConflictKv {
         &self,
         ops: &[crate::StoreBatchOp],
         guards: &[crate::StoreGuard],
-    ) -> Result<bool> {
+    ) -> std::result::Result<bool, crate::StoreError> {
         if self.armed.load(Ordering::SeqCst) && self.is_plan_commit(ops).await {
             self.hold().await;
         }
@@ -442,7 +445,7 @@ impl KvStore for ConflictKv {
         &self,
         key: &str,
         options: crate::ScanOptions,
-    ) -> Result<Vec<(String, Vec<u8>)>> {
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
         self.inner.scan_prefix(key, options).await
     }
 }
@@ -474,19 +477,22 @@ impl GuardCountingKv {
 
 #[async_trait::async_trait]
 impl KvStore for GuardCountingKv {
-    async fn one(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, crate::StoreError> {
         self.inner.one(key).await
     }
 
-    async fn many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+    async fn many(
+        &self,
+        keys: &[String],
+    ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
         self.inner.many(keys).await
     }
 
-    async fn put(&self, key: &str, value: Vec<u8>) -> Result<()> {
+    async fn put(&self, key: &str, value: Vec<u8>) -> std::result::Result<(), crate::StoreError> {
         self.inner.put(key, value).await
     }
 
-    async fn delete(&self, key: &str) -> Result<()> {
+    async fn delete(&self, key: &str) -> std::result::Result<(), crate::StoreError> {
         self.inner.delete(key).await
     }
 
@@ -494,7 +500,7 @@ impl KvStore for GuardCountingKv {
         &self,
         ops: &[crate::StoreBatchOp],
         guards: &[crate::StoreGuard],
-    ) -> Result<bool> {
+    ) -> std::result::Result<bool, crate::StoreError> {
         let applied = self.inner.batch(ops, guards).await?;
         if !applied && guards.iter().any(|guard| guard.key == self.process_key) {
             self.guard_misses.fetch_add(1, Ordering::SeqCst);
@@ -506,7 +512,7 @@ impl KvStore for GuardCountingKv {
         &self,
         key: &str,
         options: crate::ScanOptions,
-    ) -> Result<Vec<(String, Vec<u8>)>> {
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
         self.inner.scan_prefix(key, options).await
     }
 }
@@ -2644,15 +2650,22 @@ async fn kernel_engine_projects_the_legacy_read_model() {
         host.snapshot(&pid).await.unwrap().is_none(),
         "aggregate gone"
     );
-    let kv = runtime.store().kv();
+    let docs = runtime.store().documents();
     for key in [
         crate::scheduler::durable::document_store::process_key(&pid).unwrap(),
         crate::scheduler::durable::document_store::recovery_index_key(&pid).unwrap(),
         crate::scheduler::durable::document_store::outbox_index_key(&pid).unwrap(),
         crate::scheduler::durable::document_store::ready_index_key(&pid).unwrap(),
     ] {
+        let stored = docs
+            .read_many(std::slice::from_ref(&key))
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .flatten();
         assert!(
-            kv.one(&key).await.unwrap().is_none(),
+            stored.is_none(),
             "{key:?} must be reclaimed with the aggregate"
         );
     }
@@ -2923,7 +2936,7 @@ async fn a_reclaimed_run_leaves_no_decoded_aggregate_or_document() {
         0,
         "a reclaimed run must be forgotten by the decode cache"
     );
-    let kv = runtime.store().kv();
+    let docs = runtime.store().documents();
     for prefix in [
         "kernel/aggregates/",
         "kernel/indexes/recovery/",
@@ -2931,17 +2944,7 @@ async fn a_reclaimed_run_leaves_no_decoded_aggregate_or_document() {
         "kernel/indexes/ready/",
         "kernel/indexes/recovery-entries/",
     ] {
-        let entries = kv
-            .scan_prefix(
-                prefix,
-                crate::store::ScanOptions::new(
-                    crate::store::ScanOperation::Eq,
-                    prefix.to_string(),
-                    false,
-                ),
-            )
-            .await
-            .unwrap();
+        let entries = docs.scan_prefix(prefix).await.unwrap();
         assert!(
             entries.is_empty(),
             "{prefix} still holds {} documents: {entries:?}",
@@ -8481,20 +8484,23 @@ impl InstrumentedKv {
 
 #[async_trait::async_trait]
 impl KvStore for InstrumentedKv {
-    async fn one(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, crate::StoreError> {
         self.inner.one(key).await
     }
 
-    async fn many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+    async fn many(
+        &self,
+        keys: &[String],
+    ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
         self.inner.many(keys).await
     }
 
-    async fn put(&self, key: &str, value: Vec<u8>) -> Result<()> {
+    async fn put(&self, key: &str, value: Vec<u8>) -> std::result::Result<(), crate::StoreError> {
         self.writes.lock().push(key.to_string());
         self.inner.put(key, value).await
     }
 
-    async fn delete(&self, key: &str) -> Result<()> {
+    async fn delete(&self, key: &str) -> std::result::Result<(), crate::StoreError> {
         self.writes.lock().push(key.to_string());
         self.inner.delete(key).await
     }
@@ -8503,7 +8509,7 @@ impl KvStore for InstrumentedKv {
         &self,
         ops: &[crate::StoreBatchOp],
         guards: &[crate::StoreGuard],
-    ) -> Result<bool> {
+    ) -> std::result::Result<bool, crate::StoreError> {
         let writes_process = ops.iter().any(
             |op| matches!(op, crate::StoreBatchOp::Put { key, .. } if key == &self.process_key),
         );
@@ -8538,7 +8544,7 @@ impl KvStore for InstrumentedKv {
                 });
             if plan_commit && self.fail_plan_commit.swap(false, Ordering::SeqCst) {
                 self.plan_commit_failures.fetch_add(1, Ordering::SeqCst);
-                return Err(crate::ActError::Store(
+                return Err(crate::StoreError::Store(
                     "injected plan commit failure".into(),
                 ));
             }
@@ -8580,7 +8586,7 @@ impl KvStore for InstrumentedKv {
         &self,
         key: &str,
         options: crate::ScanOptions,
-    ) -> Result<Vec<(String, Vec<u8>)>> {
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
         self.inner.scan_prefix(key, options).await
     }
 }
@@ -9033,19 +9039,22 @@ impl GatedKv {
 
 #[async_trait::async_trait]
 impl KvStore for GatedKv {
-    async fn one(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, crate::StoreError> {
         self.inner.one(key).await
     }
 
-    async fn many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+    async fn many(
+        &self,
+        keys: &[String],
+    ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
         self.inner.many(keys).await
     }
 
-    async fn put(&self, key: &str, value: Vec<u8>) -> Result<()> {
+    async fn put(&self, key: &str, value: Vec<u8>) -> std::result::Result<(), crate::StoreError> {
         self.inner.put(key, value).await
     }
 
-    async fn delete(&self, key: &str) -> Result<()> {
+    async fn delete(&self, key: &str) -> std::result::Result<(), crate::StoreError> {
         self.inner.delete(key).await
     }
 
@@ -9053,7 +9062,7 @@ impl KvStore for GatedKv {
         &self,
         ops: &[crate::StoreBatchOp],
         guards: &[crate::StoreGuard],
-    ) -> Result<bool> {
+    ) -> std::result::Result<bool, crate::StoreError> {
         let inject = {
             let mut gate = self.gate.lock();
             match gate.as_ref() {
@@ -9079,7 +9088,7 @@ impl KvStore for GatedKv {
         &self,
         key: &str,
         options: crate::store::ScanOptions,
-    ) -> Result<Vec<(String, Vec<u8>)>> {
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
         self.inner.scan_prefix(key, options).await
     }
 }
@@ -9116,19 +9125,22 @@ fn is_row_key(key: &str) -> bool {
 
 #[async_trait::async_trait]
 impl KvStore for FailingRowsKv {
-    async fn one(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, crate::StoreError> {
         self.inner.one(key).await
     }
 
-    async fn many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+    async fn many(
+        &self,
+        keys: &[String],
+    ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
         self.inner.many(keys).await
     }
 
-    async fn put(&self, key: &str, value: Vec<u8>) -> Result<()> {
+    async fn put(&self, key: &str, value: Vec<u8>) -> std::result::Result<(), crate::StoreError> {
         self.inner.put(key, value).await
     }
 
-    async fn delete(&self, key: &str) -> Result<()> {
+    async fn delete(&self, key: &str) -> std::result::Result<(), crate::StoreError> {
         self.inner.delete(key).await
     }
 
@@ -9136,7 +9148,7 @@ impl KvStore for FailingRowsKv {
         &self,
         ops: &[crate::StoreBatchOp],
         guards: &[crate::StoreGuard],
-    ) -> Result<bool> {
+    ) -> std::result::Result<bool, crate::StoreError> {
         if self.armed.load(Ordering::SeqCst)
             && ops.iter().any(|op| match op {
                 crate::StoreBatchOp::Put { key, .. } | crate::StoreBatchOp::Delete { key } => {
@@ -9144,7 +9156,7 @@ impl KvStore for FailingRowsKv {
                 }
             })
         {
-            return Err(crate::ActError::Store(
+            return Err(crate::StoreError::Store(
                 "injected projection row failure".into(),
             ));
         }
@@ -9155,7 +9167,7 @@ impl KvStore for FailingRowsKv {
         &self,
         key: &str,
         options: crate::store::ScanOptions,
-    ) -> Result<Vec<(String, Vec<u8>)>> {
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
         self.inner.scan_prefix(key, options).await
     }
 }
@@ -10365,19 +10377,22 @@ impl SlotReleasingKv {
 
 #[async_trait::async_trait]
 impl KvStore for SlotReleasingKv {
-    async fn one(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, crate::StoreError> {
         self.inner.one(key).await
     }
 
-    async fn many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+    async fn many(
+        &self,
+        keys: &[String],
+    ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
         self.inner.many(keys).await
     }
 
-    async fn put(&self, key: &str, value: Vec<u8>) -> Result<()> {
+    async fn put(&self, key: &str, value: Vec<u8>) -> std::result::Result<(), crate::StoreError> {
         self.inner.put(key, value).await
     }
 
-    async fn delete(&self, key: &str) -> Result<()> {
+    async fn delete(&self, key: &str) -> std::result::Result<(), crate::StoreError> {
         self.inner.delete(key).await
     }
 
@@ -10385,7 +10400,7 @@ impl KvStore for SlotReleasingKv {
         &self,
         ops: &[crate::StoreBatchOp],
         guards: &[crate::StoreGuard],
-    ) -> Result<bool> {
+    ) -> std::result::Result<bool, crate::StoreError> {
         if self.armed.swap(false, Ordering::SeqCst) && !ops.is_empty() {
             self.released.notify_one();
             self.done.notified().await;
@@ -10397,7 +10412,7 @@ impl KvStore for SlotReleasingKv {
         &self,
         key: &str,
         options: crate::store::ScanOptions,
-    ) -> Result<Vec<(String, Vec<u8>)>> {
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
         self.inner.scan_prefix(key, options).await
     }
 }
@@ -10708,7 +10723,12 @@ async fn poisoned_outbox_pids_are_recorded_cleared_and_retryable() {
         OutboxIndexDiagnosis, OutboxPageFailure,
     };
 
-    let (host, _wake) = Workers::new(Arc::new(MemoryStore::new()), 1, MAX_NODE_RUN_TIMES, 800);
+    let (host, _wake) = Workers::new(
+        Arc::new(crate::store::MemoryStore::new()),
+        1,
+        MAX_NODE_RUN_TIMES,
+        800,
+    );
     let failure = OutboxPageFailure {
         process_id: "bad".into(),
         error: "outbox index references missing record".into(),
@@ -10805,19 +10825,22 @@ impl ConflictOnceKv {
 
 #[async_trait::async_trait]
 impl KvStore for ConflictOnceKv {
-    async fn one(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, crate::StoreError> {
         self.inner.one(key).await
     }
 
-    async fn many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+    async fn many(
+        &self,
+        keys: &[String],
+    ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
         self.inner.many(keys).await
     }
 
-    async fn put(&self, key: &str, value: Vec<u8>) -> Result<()> {
+    async fn put(&self, key: &str, value: Vec<u8>) -> std::result::Result<(), crate::StoreError> {
         self.inner.put(key, value).await
     }
 
-    async fn delete(&self, key: &str) -> Result<()> {
+    async fn delete(&self, key: &str) -> std::result::Result<(), crate::StoreError> {
         self.inner.delete(key).await
     }
 
@@ -10825,7 +10848,7 @@ impl KvStore for ConflictOnceKv {
         &self,
         ops: &[crate::StoreBatchOp],
         guards: &[crate::StoreGuard],
-    ) -> Result<bool> {
+    ) -> std::result::Result<bool, crate::StoreError> {
         if !ops.is_empty() && self.armed.swap(false, Ordering::SeqCst) {
             return Ok(false);
         }
@@ -10836,7 +10859,7 @@ impl KvStore for ConflictOnceKv {
         &self,
         key: &str,
         options: crate::store::ScanOptions,
-    ) -> Result<Vec<(String, Vec<u8>)>> {
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
         self.inner.scan_prefix(key, options).await
     }
 }
@@ -11011,19 +11034,22 @@ impl FailingScanKv {
 
 #[async_trait::async_trait]
 impl KvStore for FailingScanKv {
-    async fn one(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, crate::StoreError> {
         self.inner.one(key).await
     }
 
-    async fn many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+    async fn many(
+        &self,
+        keys: &[String],
+    ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
         self.inner.many(keys).await
     }
 
-    async fn put(&self, key: &str, value: Vec<u8>) -> Result<()> {
+    async fn put(&self, key: &str, value: Vec<u8>) -> std::result::Result<(), crate::StoreError> {
         self.inner.put(key, value).await
     }
 
-    async fn delete(&self, key: &str) -> Result<()> {
+    async fn delete(&self, key: &str) -> std::result::Result<(), crate::StoreError> {
         self.inner.delete(key).await
     }
 
@@ -11031,7 +11057,7 @@ impl KvStore for FailingScanKv {
         &self,
         ops: &[crate::StoreBatchOp],
         guards: &[crate::StoreGuard],
-    ) -> Result<bool> {
+    ) -> std::result::Result<bool, crate::StoreError> {
         self.inner.batch(ops, guards).await
     }
 
@@ -11039,9 +11065,9 @@ impl KvStore for FailingScanKv {
         &self,
         key: &str,
         options: crate::store::ScanOptions,
-    ) -> Result<Vec<(String, Vec<u8>)>> {
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
         if self.armed.load(Ordering::SeqCst) {
-            return Err(crate::ActError::Store("injected scan outage".into()));
+            return Err(crate::StoreError::Store("injected scan outage".into()));
         }
         self.inner.scan_prefix(key, options).await
     }

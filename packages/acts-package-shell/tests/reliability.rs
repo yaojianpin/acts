@@ -13,7 +13,7 @@
 mod support;
 
 use acts::{
-    ActError, KvStore, MemoryStore, Principal, ScanOptions, StoreBatchOp, StoreGuard,
+    KvMemoryStore, KvStore, Principal, ScanOptions, StoreBatchOp, StoreGuard,
     query::{Expr, Filter, Query},
 };
 use std::sync::Arc;
@@ -38,7 +38,7 @@ fn held_writer() -> String {
 /// construction (`swap`), so the very next batch goes through whether the
 /// test disarmed in between or not.
 struct FlakyTaskWriteKv {
-    inner: MemoryStore,
+    inner: KvMemoryStore,
     armed: AtomicBool,
     fired: AtomicBool,
 }
@@ -46,7 +46,7 @@ struct FlakyTaskWriteKv {
 impl FlakyTaskWriteKv {
     fn new() -> Self {
         Self {
-            inner: MemoryStore::new(),
+            inner: KvMemoryStore::new(),
             armed: AtomicBool::new(false),
             fired: AtomicBool::new(false),
         }
@@ -68,19 +68,23 @@ impl FlakyTaskWriteKv {
 
 #[async_trait::async_trait]
 impl KvStore for FlakyTaskWriteKv {
-    async fn one(&self, key: &str) -> acts::Result<Option<Vec<u8>>> {
+    async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, acts::StoreError> {
         self.inner.one(key).await
     }
 
-    async fn put(&self, key: &str, value: Vec<u8>) -> acts::Result<()> {
+    async fn put(&self, key: &str, value: Vec<u8>) -> std::result::Result<(), acts::StoreError> {
         self.inner.put(key, value).await
     }
 
-    async fn delete(&self, key: &str) -> acts::Result<()> {
+    async fn delete(&self, key: &str) -> std::result::Result<(), acts::StoreError> {
         self.inner.delete(key).await
     }
 
-    async fn batch(&self, ops: &[StoreBatchOp], guards: &[StoreGuard]) -> acts::Result<bool> {
+    async fn batch(
+        &self,
+        ops: &[StoreBatchOp],
+        guards: &[StoreGuard],
+    ) -> std::result::Result<bool, acts::StoreError> {
         // Only a `Put` of a task row is faulted: the completion write of a
         // finished act. Removals (`Delete`) of task rows are the process
         // sweep's cleanup — faulting those would strand a finished process
@@ -90,7 +94,9 @@ impl KvStore for FlakyTaskWriteKv {
             .any(|op| matches!(op, StoreBatchOp::Put { key, .. } if key.starts_with("tasks-id-")));
         if task_row && self.armed.swap(false, Ordering::SeqCst) {
             self.fired.store(true, Ordering::SeqCst);
-            return Err(ActError::Store("injected: task-state write failed".into()));
+            return Err(acts::StoreError::Store(
+                "injected: task-state write failed".into(),
+            ));
         }
         self.inner.batch(ops, guards).await
     }
@@ -99,7 +105,7 @@ impl KvStore for FlakyTaskWriteKv {
         &self,
         key: &str,
         options: ScanOptions,
-    ) -> acts::Result<Vec<(String, Vec<u8>)>> {
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, acts::StoreError> {
         self.inner.scan_prefix(key, options).await
     }
 }
@@ -117,7 +123,7 @@ impl KvStore for FlakyTaskWriteKv {
 #[tokio::test]
 async fn a_waiting_script_does_not_hold_the_shutdown() {
     let dir = scratch("shutdown");
-    let store: Arc<dyn KvStore> = Arc::new(MemoryStore::new());
+    let store: Arc<dyn KvStore> = Arc::new(KvMemoryStore::new());
     let (engine, principal) = engine_on(&dir, "", store).await;
 
     // `started.txt` is written before the wait, so the test sees the script

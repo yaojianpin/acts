@@ -22,7 +22,7 @@ use parking_lot::Mutex;
 use serial_test::serial;
 
 use crate::{
-    Engine, EventInfo, MemoryStore, Message, Principal, Trigger, Vars, Workflow,
+    Engine, EventInfo, KvMemoryStore, Message, Principal, Trigger, Vars, Workflow,
     query::{Expr, Filter, Query},
     scheduler::core::health::{DEGRADE_AFTER, HealthState},
     scheduler::runtime::TEST_TICK_MS,
@@ -54,7 +54,7 @@ impl ScheduleFixture {
     /// Deploy `workflow` (which must declare one `schedule` trigger) on a fresh
     /// in-memory store.
     pub(crate) async fn deploy(workflow: &Workflow) -> Self {
-        Self::deploy_on(Arc::new(MemoryStore::new()), workflow).await
+        Self::deploy_on(Arc::new(KvMemoryStore::new()), workflow).await
     }
 
     /// Deploy `workflow` on a caller-owned store: the cell can then arm faults

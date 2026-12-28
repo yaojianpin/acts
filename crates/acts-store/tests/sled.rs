@@ -1,16 +1,16 @@
 #![cfg(feature = "sled")]
 
 use acts::{KvStore, ScanOperation, ScanOptions, Store};
-use acts_store::SledStore;
+use acts_store::{KvStorage, SledStore};
 use std::sync::Arc;
 
 #[macro_use]
 mod common;
 
 gen_store_tests!(async {
-    Some(Arc::new(Store::new(Arc::new(
+    Some(Arc::new(Store::new(Arc::new(KvStorage::new(Arc::new(
         SledStore::open_in_memory().unwrap(),
-    ))))
+    ))))))
 });
 
 gen_guarded_batch_tests!({

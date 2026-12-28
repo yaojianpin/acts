@@ -4634,6 +4634,7 @@ macro_rules! gen_store_tests {
 /// exclusive database lease is built on exactly this primitive, so a backend
 /// whose `batch` accepts guards has to pass this.
 ///
+#[allow(unused_macros)] // shared by several integration-test crates; each uses a subset
 macro_rules! gen_guarded_batch_tests {
     ($two_handles:expr) => {
         #[tokio::test(flavor = "multi_thread")]

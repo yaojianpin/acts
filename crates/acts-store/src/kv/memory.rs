@@ -1,10 +1,8 @@
-use crate::Result;
+use crate::error::Result;
+use crate::kv::{KvStore, ScanOperation, ScanOptions, StoreBatchOp, StoreGuard};
+use crate::storage::{StorageUsage, StoreView};
 use parking_lot::RwLock;
 use std::collections::BTreeMap;
-
-use crate::store::{
-    KvStore, ScanOperation, ScanOptions, StorageUsage, StoreBatchOp, StoreGuard, StoreView,
-};
 
 /// Apply every op of a batch to `data`.
 fn apply_ops(data: &mut BTreeMap<String, Vec<u8>>, ops: &[StoreBatchOp]) {
@@ -21,11 +19,11 @@ fn apply_ops(data: &mut BTreeMap<String, Vec<u8>>, ops: &[StoreBatchOp]) {
 }
 
 #[derive(Debug)]
-pub struct MemoryStore {
+pub struct KvMemoryStore {
     data: RwLock<BTreeMap<String, Vec<u8>>>,
 }
 
-impl MemoryStore {
+impl KvMemoryStore {
     pub fn new() -> Self {
         Self {
             data: RwLock::new(BTreeMap::new()),
@@ -33,7 +31,7 @@ impl MemoryStore {
     }
 }
 
-impl Default for MemoryStore {
+impl Default for KvMemoryStore {
     fn default() -> Self {
         Self::new()
     }
@@ -65,7 +63,7 @@ fn key_matches(k: &str, key: &str, prefix: &str, op: &ScanOperation) -> bool {
 }
 
 #[async_trait::async_trait]
-impl KvStore for MemoryStore {
+impl KvStore for KvMemoryStore {
     async fn one(&self, key: &str) -> Result<Option<Vec<u8>>> {
         Ok(self.data.read().get(key).cloned())
     }
@@ -189,7 +187,12 @@ impl KvStore for MemoryStore {
 mod tests {
     use super::*;
 
-    async fn scan(store: &MemoryStore, key: &str, op: ScanOperation, prefix: &str) -> Vec<String> {
+    async fn scan(
+        store: &KvMemoryStore,
+        key: &str,
+        op: ScanOperation,
+        prefix: &str,
+    ) -> Vec<String> {
         store
             .scan_prefix(key, ScanOptions::new(op, prefix.to_string(), false))
             .await
@@ -201,7 +204,7 @@ mod tests {
 
     #[tokio::test]
     async fn eq_scans_only_the_value_group() {
-        let store = MemoryStore::new();
+        let store = KvMemoryStore::new();
         for id in ["1", "2", "3"] {
             store
                 .put(&format!("tasks-pid-a-{id}"), vec![])
@@ -218,7 +221,7 @@ mod tests {
     /// kind `memory` — the number the status action reports.
     #[tokio::test]
     async fn usage_reports_the_held_bytes() {
-        let store = MemoryStore::new();
+        let store = KvMemoryStore::new();
         let usage = store.usage().await.unwrap().unwrap();
         assert_eq!(usage.kind, "memory");
         assert_eq!(usage.used_bytes, Some(0));
@@ -277,9 +280,9 @@ mod tests {
 
     #[tokio::test]
     async fn default_store_is_empty_and_batches_apply_atomically() {
-        use crate::store::StoreGuard;
+        use crate::kv::StoreGuard;
 
-        let store = MemoryStore::default();
+        let store = KvMemoryStore::default();
         assert!(store.one("missing").await.unwrap().is_none());
 
         // An empty batch is a no-op success.
@@ -323,7 +326,7 @@ mod tests {
 
     #[tokio::test]
     async fn range_starts_at_lower_and_stops_at_upper() {
-        let store = MemoryStore::new();
+        let store = KvMemoryStore::new();
         for id in ["1", "2", "3", "4"] {
             store.put(&format!("tasks-n-{id}"), vec![]).await.unwrap();
         }

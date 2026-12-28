@@ -61,7 +61,7 @@ impl TimerGuider {
                             // the next pass retry the read.
                             error!(delivery_id = %d.id, msg_id = %d.msg_id, error = %err,
                                 "delivery message read failed; keeping the delivery for the next retry pass");
-                            failure.get_or_insert(err);
+                            failure.get_or_insert(err.into());
                         }
                     }
                 }

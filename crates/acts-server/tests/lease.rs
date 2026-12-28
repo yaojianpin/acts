@@ -4,7 +4,7 @@
 //! through the same `open_store`/`engine_builder`/`keep_lease` path
 //! `acts-server` runs.
 
-use acts::{ActError, KvStore, Principal, Vars, Workflow};
+use acts::{ActError, DocumentMutation, Principal, Storage, Vars, Workflow};
 use acts_server::{DbConfig, DbType, ServerPlugins, engine_builder, open_store};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -82,7 +82,17 @@ async fn taking_the_lease_over_stops_the_stale_engine() {
         expires_at: i64::MAX,
     })
     .unwrap();
-    thief.put(acts::LEASE_KEY, taken.clone()).await.unwrap();
+    thief
+        .documents()
+        .atomic_batch(
+            &[],
+            &[DocumentMutation::Put {
+                key: acts::LEASE_KEY.to_string(),
+                value: taken.clone(),
+            }],
+        )
+        .await
+        .unwrap();
 
     // The keeper's next renewal finds the row is not ours: the lease is lost
     // and the engine is asked to stop.
@@ -121,7 +131,14 @@ async fn taking_the_lease_over_stops_the_stale_engine() {
     // away: its release is guarded by its own row.
     keeper.stop().await;
     assert_eq!(
-        thief.one(acts::LEASE_KEY).await.unwrap(),
+        thief
+            .documents()
+            .read_many(&[acts::LEASE_KEY.to_string()])
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .flatten(),
         Some(taken),
         "the stale instance's release left the new holder's lease alone"
     );

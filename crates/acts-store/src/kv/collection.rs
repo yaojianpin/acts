@@ -1,174 +1,75 @@
-use super::map_db_err;
-use crate::store::{
-    ConditionalWrite, DbCollection, DbCollectionIden, Expr, ExprOp, Filter, FilterExpr, KvStore,
-    OrderBy, PageData, ProjectionHint, Query, ScanOperation, ScanOptions, Sort, StoreBatchOp,
-    StoreGuard, query::FilterType,
+//! Schema-to-KV conversion for collection documents.
+//!
+//! A collection is a schema (prefix, indexed fields, ordered fields) converted
+//! to KV keys: one data row `{prefix}-id-{id}` holding the JSON document, and
+//! one index row per indexed field `{prefix}-{field}-{value}-{id}`. The KV
+//! backends (`sled`, `rocksdb`, sharded) only implement the low-level
+//! `KvStore` contract; this module is the conversion from the storage schema
+//! to that key space.
+
+use crate::error::{Result, StoreError};
+use crate::kv::{
+    KEY_SEP, KEY_SEP_SUCC, KvStore, ScanOperation, ScanOptions, StoreBatchOp, StoreGuard,
 };
-use crate::utils::consts::{KEY_SEP, KEY_SEP_SUCC};
-use crate::{ActError, Result};
-use parking_lot::Mutex;
+use crate::query::{
+    Expr, ExprOp, Filter, FilterExpr, FilterType, OrderBy, Query, Sort, cmp_order_docs,
+};
+#[cfg(test)]
+use crate::query::{cmp_json_val, cmp_order_numbers};
+use crate::storage::{
+    CollectionSchema, DbCollection, DbCollectionIden, PageData, lock_docs, map_db_err,
+};
+#[cfg(test)]
+use crate::storage::{ConditionalWrite, ProjectionHint};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value as JsonValue;
-use std::sync::LazyLock;
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, HashMap, HashSet},
-    fmt::Debug,
-    marker::PhantomData,
-    sync::Arc,
-};
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Debug;
+use std::marker::PhantomData;
+use std::sync::Arc;
 
 pub struct KvCollection<T> {
     prefix: String,
+    indexed_fields: &'static [&'static str],
+    ordered_index_fields: &'static [&'static str],
     kv: Arc<dyn KvStore>,
     _t: PhantomData<T>,
 }
 
-/// Process-wide registry of the per-document mutation locks.
-///
-/// A document's data row and its index rows stay consistent only if no other
-/// mutation reads the stored row in between: `update`/`delete` read the
-/// document to compute which index rows to drop, then commit the data row and
-/// the new index rows as one [`KvStore::batch`]. Two mutations of the same id
-/// that both read the same old document each compute their drops from that
-/// version, so whichever batch lands second leaves index rows of a value the
-/// data row no longer holds (a query returns a phantom id) or drops index rows
-/// of the value it does hold (a query misses it).
-///
-/// [`lock_docs`] serializes every read-modify-write of a document from its
-/// read until its batch has been applied. That serialization is per document
-/// *and per process*; the cross-process half of the same invariant is the
-/// exclusive database lease:
-///
-/// - The registry is a process-wide `static`, so every engine and every store
-///   handle in this process share one table. Keys are full document keys, so
-///   two collections with the same prefix and id (a second engine, a second
-///   handle over the same keys) serialize on them even when the databases
-///   behind them are unrelated. That costs contention and never correctness —
-///   a shared table can wrongly exclude, not wrongly admit — and it is what
-///   makes two engines over one database in a single process safe without any
-///   further coordination.
-/// - There is no cross-process mutex here, so two processes writing one
-///   database (a multi-instance deployment over a remote postgres/redis/nats
-///   backend, or a second server on the same sqlite/sled file) each hold a
-///   private registry. What keeps them apart is [`crate::DbLease`]: one
-///   instance holds the database's lease, the engine runs on the
-///   [`crate::FencedStore`] view of the store, and every write it commits
-///   carries the holder's fence as a guard inside the same atomic unit — so a
-///   second instance's read-modify-write cannot interleave with the holder's,
-///   it is refused as [`crate::ActError::LeaseLost`] instead. A deployment
-///   without the lease (an embedder that sets its own store, or `[db].lease =
-///   false`) is back to one writer per database: [`KvStore::batch`] makes one
-///   write atomic, not a read against another process's write.
-static DOC_LOCKS: LazyLock<DocLockRegistry> = LazyLock::new(DocLockRegistry::default);
+/// A marker type used when only the runtime schema is known.
+pub(crate) struct SchemaMarker;
 
-#[derive(Default)]
-struct DocLockRegistry {
-    /// Keyed by the full document key. Two collections over the same key (or
-    /// two stores with equal keys) share one lock — conservative where the
-    /// stores are unrelated, and required when two handles address the same
-    /// database. An entry is dropped once the last holder released it, so a
-    /// long-running engine does not accumulate one lock per document id it has
-    /// ever touched: the map holds only the documents being mutated right now.
-    entries: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-}
-
-/// The document locks held by one read-modify-write, released on drop.
-///
-/// The locks MUST be held until the batch computed from the locked documents
-/// has been applied.
-pub(crate) struct DocLocks {
-    locks: Vec<DocLock>,
-}
-
-struct DocLock {
-    registry: &'static DocLockRegistry,
-    key: String,
-    /// `None` only inside `Drop`, which drops the reference before deciding
-    /// whether the registry entry is unreferenced.
-    entry: Option<Arc<AsyncMutex<()>>>,
-    guard: Option<OwnedMutexGuard<()>>,
-}
-
-/// Lock every document in `keys` (full document keys) for a read-modify-write.
-///
-/// The keys are acquired in ascending order and deduplicated, so two mutations
-/// touching the same documents in a different discovery order cannot deadlock
-/// against each other.
-pub(crate) async fn lock_docs(keys: impl IntoIterator<Item = String>) -> DocLocks {
-    let mut keys: Vec<String> = keys.into_iter().collect();
-    keys.sort_unstable();
-    keys.dedup();
-
-    let registry: &'static DocLockRegistry = &DOC_LOCKS;
-    let mut locks = Vec::with_capacity(keys.len());
-    for key in keys {
-        locks.push(DocLock::acquire(registry, key).await);
-    }
-    DocLocks { locks }
-}
-
-impl DocLocks {
-    /// Lock the documents a mutation extends to while it already holds the
-    /// lock of the document that owns them.
-    ///
-    /// Only a model row and its own trigger rows use this: the model is locked
-    /// first, the trigger rows it declares (and the stale ones it drops)
-    /// after, and no code path takes a trigger lock before a model lock, so
-    /// this nesting cannot form a wait cycle. Independent documents must go to
-    /// one [`lock_docs`] call instead.
-    pub(crate) async fn lock_more(&mut self, keys: impl IntoIterator<Item = String>) {
-        self.locks.extend(lock_docs(keys).await.locks);
-    }
-}
-
-impl DocLock {
-    async fn acquire(registry: &'static DocLockRegistry, key: String) -> Self {
-        let entry = {
-            let mut entries = registry.entries.lock();
-            entries.entry(key.clone()).or_default().clone()
-        };
-        let guard = entry.clone().lock_owned().await;
-        Self {
-            registry,
-            key,
-            entry: Some(entry),
-            guard: Some(guard),
-        }
-    }
-}
-
-impl Drop for DocLock {
-    fn drop(&mut self) {
-        // Release the mutex before the registry entry can go away: a mutation
-        // looking the entry up between these steps must still observe it
-        // locked.
-        drop(self.guard.take());
-        drop(self.entry.take());
-        let mut entries = self.registry.entries.lock();
-        // The registry's own reference is the last one exactly when no task
-        // holds or awaits this lock any more; a waiter that cloned the entry
-        // before this point keeps it alive and drops it after its own release.
-        if entries
-            .get(&self.key)
-            .is_some_and(|e| Arc::strong_count(e) == 1)
-        {
-            entries.remove(&self.key);
-        }
+impl DbCollectionIden for SchemaMarker {
+    fn iden() -> String {
+        String::new()
     }
 }
 
 impl<T> KvCollection<T> {
-    pub fn new(prefix: &str, kv: Arc<dyn KvStore>) -> Self {
+    pub fn new(prefix: &str, kv: Arc<dyn KvStore>) -> Self
+    where
+        T: DbCollectionIden,
+    {
         Self {
             prefix: prefix.to_string(),
+            indexed_fields: T::indexed_fields(),
+            ordered_index_fields: T::ordered_index_fields(),
             kv,
             _t: PhantomData,
         }
     }
 
-    pub(crate) fn data_key(&self, id: &str) -> String {
+    pub(crate) fn from_schema(schema: CollectionSchema, kv: Arc<dyn KvStore>) -> Self {
+        Self {
+            prefix: schema.prefix,
+            indexed_fields: schema.indexed_fields,
+            ordered_index_fields: schema.ordered_index_fields,
+            kv,
+            _t: PhantomData,
+        }
+    }
+
+    pub fn data_key(&self, id: &str) -> String {
         format!("{}{}id{}{}", self.prefix, KEY_SEP, KEY_SEP, id)
     }
 
@@ -180,7 +81,7 @@ impl<T> KvCollection<T> {
     where
         T: DbCollectionIden,
     {
-        let fields = T::indexed_fields();
+        let fields = self.indexed_fields;
         if fields.is_empty() {
             return Vec::new();
         }
@@ -236,7 +137,7 @@ impl<T> KvCollection<T> {
         T: DbCollectionIden,
     {
         match filter {
-            Some(filter) => self.filter_ids(filter, T::indexed_fields(), order_by).await,
+            Some(filter) => self.filter_ids(filter, self.indexed_fields, order_by).await,
             None => {
                 // No filter — scan all data entries to collect all IDs
                 let scan_key = self.data_prefix();
@@ -261,7 +162,7 @@ impl<T> KvCollection<T> {
     /// caller MUST hold the lock of every document it writes (see
     /// [`lock_docs`]) until that batch is applied, so the absence it relies on
     /// cannot change underneath it.
-    pub(crate) fn create_ops(&self, data: &T) -> Result<Vec<StoreBatchOp>>
+    pub fn create_ops(&self, data: &T) -> Result<Vec<StoreBatchOp>>
     where
         T: DbCollectionIden + Serialize,
     {
@@ -276,7 +177,7 @@ impl<T> KvCollection<T> {
         let id = extract_id(json)?;
         let bytes = serde_json::to_vec(json).map_err(map_db_err)?;
 
-        let mut ops = Vec::with_capacity(1 + T::indexed_fields().len());
+        let mut ops = Vec::with_capacity(1 + self.indexed_fields.len());
         ops.push(StoreBatchOp::Put {
             key: self.data_key(&id),
             value: bytes,
@@ -299,7 +200,7 @@ impl<T> KvCollection<T> {
     /// The caller MUST hold the lock of every document it writes (see
     /// [`lock_docs`]) until that batch is applied: the dropped keys are the
     /// ones the stored document holds at this moment.
-    pub(crate) async fn update_ops(&self, data: &T) -> Result<Vec<StoreBatchOp>>
+    pub async fn update_ops(&self, data: &T) -> Result<Vec<StoreBatchOp>>
     where
         T: DbCollectionIden + Serialize,
     {
@@ -377,7 +278,7 @@ impl<T> KvCollection<T> {
     /// The caller MUST hold the lock of the document (see [`lock_docs`]) until
     /// that batch is applied: the index rows are the ones the stored document
     /// holds at this moment.
-    pub(crate) async fn delete_ops(&self, id: &str) -> Result<Vec<StoreBatchOp>>
+    pub async fn delete_ops(&self, id: &str) -> Result<Vec<StoreBatchOp>>
     where
         T: DbCollectionIden,
     {
@@ -480,7 +381,7 @@ impl<T> KvCollection<T> {
                     let empty = vec![];
                     let arr = expr.value.as_array().unwrap_or(&empty);
                     if arr.is_empty() || arr.len() < 2 {
-                        return Err(ActError::Store(
+                        return Err(StoreError::Store(
                             "Between operator requires an array of two values".to_string(),
                         ));
                     }
@@ -499,7 +400,7 @@ impl<T> KvCollection<T> {
                     let empty = vec![];
                     let arr = expr.value.as_array().unwrap_or(&empty);
                     if arr.is_empty() {
-                        return Err(ActError::Store(
+                        return Err(StoreError::Store(
                             "In operator requires a non-empty array".to_string(),
                         ));
                     }
@@ -760,13 +661,13 @@ impl<T> KvCollection<T> {
             ExprOp::Between => {
                 let arr = expr.value.as_array().map(Vec::as_slice).unwrap_or(&[]);
                 if arr.len() < 2 {
-                    return Err(ActError::Store(
+                    return Err(StoreError::Store(
                         "Between operator requires an array of two values".to_string(),
                     ));
                 }
             }
             ExprOp::In if expr.value.as_array().is_none_or(|a| a.is_empty()) => {
-                return Err(ActError::Store(
+                return Err(StoreError::Store(
                     "In operator requires a non-empty array".to_string(),
                 ));
             }
@@ -787,7 +688,7 @@ impl<T> KvCollection<T> {
         T: DbCollectionIden,
     {
         // Drop the whole per-field index region, then recreate from data.
-        for field in T::indexed_fields() {
+        for field in self.indexed_fields {
             let field_prefix = format!("{}{}{}{}", self.prefix, KEY_SEP, field, KEY_SEP);
             let options = ScanOptions::new(ScanOperation::Eq, field_prefix.clone(), false);
             let stale = self.kv.scan_prefix(&field_prefix, options).await?;
@@ -818,87 +719,6 @@ impl<T> KvCollection<T> {
     }
 }
 
-/// Convert a JSON value to a string suitable for use as an index-key segment.
-///
-/// Integers (i64, u64) are zero-padded to 20 digits so that lexicographic
-/// ordering matches numeric ordering (otherwise "10" < "5").
-/// Compare two JsonValues for ordering.
-///
-/// Numbers use the exact numeric order shared with `order_by`; everything
-/// else is compared as a string.
-fn cmp_json_val(a: &JsonValue, b: &JsonValue) -> Ordering {
-    if let (JsonValue::Number(na), JsonValue::Number(nb)) = (a, b) {
-        cmp_order_numbers(na, nb)
-    } else {
-        a.to_string().cmp(&b.to_string())
-    }
-}
-
-/// Compare two documents by the query's `order_by` keys, in listed priority.
-///
-/// A field that is missing or JSON `null` counts as "no value": under `Asc`
-/// it sorts before every value, so under `Desc` it lands last. Numbers
-/// compare numerically (exact when both sides are integers); every other
-/// pair compares by canonical JSON text, which keeps the order total and
-/// deterministic. Rows that compare equal on every key keep their input
-/// order (stable sort), which is id-ascending by construction in `query`.
-fn cmp_order_docs(a: &JsonValue, b: &JsonValue, order_by: &[OrderBy]) -> Ordering {
-    let mut ret = Ordering::Equal;
-    for ob in order_by {
-        let av = a.get(&ob.field).filter(|v| !v.is_null());
-        let bv = b.get(&ob.field).filter(|v| !v.is_null());
-        let mut cmp = match (av, bv) {
-            (Some(av), Some(bv)) => cmp_order_values(av, bv),
-            (Some(_), None) => Ordering::Greater,
-            (None, Some(_)) => Ordering::Less,
-            (None, None) => Ordering::Equal,
-        };
-        if ob.order == Sort::Desc {
-            cmp = cmp.reverse();
-        }
-        ret = ret.then(cmp);
-    }
-    ret
-}
-
-/// Total order over two present JSON values for `order_by` comparison.
-fn cmp_order_values(a: &JsonValue, b: &JsonValue) -> Ordering {
-    match (a, b) {
-        (JsonValue::Number(na), JsonValue::Number(nb)) => cmp_order_numbers(na, nb),
-        _ => a.to_string().cmp(&b.to_string()),
-    }
-}
-
-/// Exact numeric order for JSON numbers.
-fn cmp_order_numbers(a: &serde_json::Number, b: &serde_json::Number) -> Ordering {
-    if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
-        return x.cmp(&y);
-    }
-    if let (Some(x), Some(y)) = (a.as_u64(), b.as_u64()) {
-        return x.cmp(&y);
-    }
-    // Mixed signedness has no shared integer view: the sign decides first,
-    // then the magnitudes compare exactly as u64.
-    if let (Some(x), Some(y)) = (a.as_i64(), b.as_u64()) {
-        return if x < 0 {
-            Ordering::Less
-        } else {
-            (x as u64).cmp(&y)
-        };
-    }
-    if let (Some(x), Some(y)) = (a.as_u64(), b.as_i64()) {
-        return if y < 0 {
-            Ordering::Greater
-        } else {
-            x.cmp(&(y as u64))
-        };
-    }
-    // At least one side is a float.
-    let fa = a.as_f64().unwrap_or_default();
-    let fb = b.as_f64().unwrap_or_default();
-    fa.partial_cmp(&fb).unwrap_or(Ordering::Equal)
-}
-
 /// Characters in `[a-zA-Z0-9]` pass through unchanged. Every other character
 /// — including `%`, `_`, `\`, `|`, `=`, `.` and `-` — is encoded as `=XX`
 /// (2-digit uppercase hex for code points 0–255, 6-digit for code points
@@ -910,7 +730,7 @@ fn cmp_order_numbers(a: &serde_json::Number, b: &serde_json::Number) -> Ordering
 /// value and id segments of an index key. Keeping it out of the value charset
 /// guarantees every value group is a contiguous, monotonically ordered key
 /// range that closed range bounds can address exactly (see `KEY_SEP_SUCC`).
-fn encode_key_str(s: &str) -> String {
+pub(crate) fn encode_key_str(s: &str) -> String {
     let mut result = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -929,7 +749,7 @@ fn encode_key_str(s: &str) -> String {
     result
 }
 
-fn json_value_to_key_str(v: &JsonValue) -> String {
+pub(crate) fn json_value_to_key_str(v: &JsonValue) -> String {
     match v {
         JsonValue::String(s) => encode_key_str(s),
         JsonValue::Number(n) => {
@@ -944,7 +764,6 @@ fn json_value_to_key_str(v: &JsonValue) -> String {
         other => other.to_string(),
     }
 }
-
 #[async_trait::async_trait]
 impl<T> DbCollection for KvCollection<T>
 where
@@ -964,11 +783,11 @@ where
     async fn query(&self, q: &Query) -> crate::Result<PageData<Self::Item>> {
         // Step 0: Validate query parameters
         if q.limit == 0 {
-            return Err(ActError::Store(
+            return Err(StoreError::Store(
                 "query limit must be greater than 0".to_string(),
             ));
         }
-        let indexed = T::indexed_fields();
+        let indexed = self.indexed_fields;
 
         // Step 1 & 2: Compute matching ID set from filter and combine with AND/OR
         let id_set = self
@@ -1001,7 +820,7 @@ where
         let index_ordered = match order_by.as_slice() {
             [only]
                 if indexed.contains(&only.field.as_str())
-                    && T::ordered_index_fields().contains(&only.field.as_str()) =>
+                    && self.ordered_index_fields.contains(&only.field.as_str()) =>
             {
                 Some(only.order == Sort::Desc)
             }
@@ -1184,6 +1003,7 @@ where
 /// row between the read and the guarded batch. A few losses are a normal race
 /// (two instances over one database); a run of them is damage, and the caller
 /// must see an error rather than spin.
+#[cfg(test)]
 const CONDITIONAL_WRITE_ATTEMPTS: usize = 8;
 
 impl<T> KvCollection<T>
@@ -1222,6 +1042,7 @@ where
     /// still move it, and then the guard fails and the next attempt re-reads
     /// from the store. `None` reads the row first (the plain conditional
     /// write).
+    #[cfg(test)]
     pub(crate) async fn write_if_newer_with<R, F>(
         &self,
         row: &T,
@@ -1293,7 +1114,7 @@ where
             // A writer outside this process moved the row between our read
             // and the batch. Re-read under the lock and decide again.
         }
-        Err(ActError::Store(format!(
+        Err(StoreError::Store(format!(
             "projection write for {key:?} kept losing its guard"
         )))
     }
@@ -1316,79 +1137,145 @@ where
         Ok(true)
     }
 }
-
 fn extract_id(json: &JsonValue) -> crate::Result<String> {
     json.get("id")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
-        .ok_or_else(|| ActError::Store("missing id field".to_string()))
+        .ok_or_else(|| StoreError::Store("missing id field".to_string()))
 }
 
-impl Expr {
-    pub fn op(&self, l: &serde_json::Value, r: &serde_json::Value) -> bool {
-        match &self.op {
-            ExprOp::EQ => l == r,
-            ExprOp::NE => l != r,
-            ExprOp::LT => {
-                if let (serde_json::Value::Number(v1), serde_json::Value::Number(v2)) = (l, r) {
-                    return cmp_order_numbers(v1, v2) == Ordering::Less;
+impl<T> KvCollection<T>
+where
+    T: DbCollectionIden,
+{
+    pub(crate) async fn fetch_json(&self, id: &str) -> Result<Option<(JsonValue, Vec<u8>)>> {
+        let key = self.data_key(id);
+        let Some(bytes) = self.kv.one(&key).await? else {
+            return Ok(None);
+        };
+        let json: JsonValue = serde_json::from_slice(&bytes).map_err(map_db_err)?;
+        Ok(Some((json, bytes)))
+    }
+
+    pub(crate) async fn query_json(&self, q: &Query) -> Result<PageData<JsonValue>> {
+        if q.limit == 0 {
+            return Err(StoreError::Store(
+                "query limit must be greater than 0".to_string(),
+            ));
+        }
+        let id_set = self
+            .filter_id_set(q.filter.as_ref(), q.get_order_by())
+            .await?;
+        let count = id_set.len();
+        if count == 0 {
+            return Ok(PageData {
+                count: 0,
+                page_size: q.limit,
+                page_num: q.offset.checked_div(q.limit).map_or(1, |n| n + 1),
+                page_count: 0,
+                rows: Vec::new(),
+            });
+        }
+        let order_by = q.get_order_by();
+        let index_ordered = match order_by.as_slice() {
+            [only]
+                if self.indexed_fields.contains(&only.field.as_str())
+                    && self.ordered_index_fields.contains(&only.field.as_str()) =>
+            {
+                Some(only.order == Sort::Desc)
+            }
+            _ => None,
+        };
+        let rows: Vec<JsonValue> = if let Some(desc) = index_ordered {
+            let ordered_ids = self
+                .ordered_index_ids(&id_set, &order_by[0].field, desc)
+                .await?;
+            let page_ids = ordered_ids
+                .into_iter()
+                .skip(q.offset)
+                .take(q.limit)
+                .collect::<Vec<_>>();
+            self.read_json_many(&page_ids).await?
+        } else if order_by.is_empty() {
+            let mut ids: Vec<String> = id_set.into_iter().collect();
+            ids.sort();
+            let page_ids = ids
+                .into_iter()
+                .skip(q.offset)
+                .take(q.limit)
+                .collect::<Vec<_>>();
+            self.read_json_many(&page_ids).await?
+        } else {
+            let mut ids: Vec<String> = id_set.into_iter().collect();
+            ids.sort();
+            let mut docs = self.read_json_many(&ids).await?;
+            docs.sort_by(|a, b| cmp_order_docs(a, b, order_by));
+            docs.into_iter().skip(q.offset).take(q.limit).collect()
+        };
+        Ok(PageData {
+            count,
+            page_size: q.limit,
+            page_num: q.offset.checked_div(q.limit).map_or(1, |n| n + 1),
+            page_count: count.div_ceil(q.limit),
+            rows,
+        })
+    }
+
+    pub(crate) async fn query_all_json(&self, q: &Query) -> Result<Vec<JsonValue>> {
+        let ids = self.matching_ids_json(q.filter.as_ref()).await?;
+        let mut docs = Vec::with_capacity(ids.len());
+        for page in ids.chunks(q.limit.max(1)) {
+            docs.extend(self.read_json_many(page).await?);
+        }
+        if !q.order_by.is_empty() {
+            docs.sort_by(|a, b| cmp_order_docs(a, b, &q.order_by));
+        }
+        Ok(docs)
+    }
+
+    pub(crate) async fn matching_ids_json(&self, filter: Option<&Filter>) -> Result<Vec<String>> {
+        let mut ids: Vec<String> = self.filter_id_set(filter, &[]).await?.into_iter().collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    pub(crate) async fn find_matching_json(
+        &self,
+        q: &Query,
+        pred: &(dyn for<'a> Fn(&'a JsonValue) -> Result<bool> + Sync),
+    ) -> Result<Option<JsonValue>> {
+        let ids = self.matching_ids_json(q.filter.as_ref()).await?;
+        for page in ids.chunks(q.limit.max(1)) {
+            for json in self.read_json_many(page).await? {
+                if pred(&json)? {
+                    return Ok(Some(json));
                 }
-                false
-            }
-            ExprOp::LE => {
-                if let (serde_json::Value::Number(v1), serde_json::Value::Number(v2)) = (l, r) {
-                    return cmp_order_numbers(v1, v2) != Ordering::Greater;
-                }
-                false
-            }
-            ExprOp::GT => {
-                if let (serde_json::Value::Number(v1), serde_json::Value::Number(v2)) = (l, r) {
-                    return cmp_order_numbers(v1, v2) == Ordering::Greater;
-                }
-                false
-            }
-            ExprOp::GE => {
-                if let (serde_json::Value::Number(v1), serde_json::Value::Number(v2)) = (l, r) {
-                    return cmp_order_numbers(v1, v2) != Ordering::Less;
-                }
-                false
-            }
-            ExprOp::Match => {
-                // Extract raw strings for comparison (not JSON-encoded to_string,
-                // which would escape \ as \\ and cause false negatives)
-                let l_str: String = match l {
-                    JsonValue::String(v) => v.clone(),
-                    other => other.to_string(),
-                };
-                let r_str: String = match r {
-                    JsonValue::String(v) => v.clone(),
-                    other => other.to_string(),
-                };
-                l_str.contains(&r_str)
-            }
-            ExprOp::Between => {
-                let arr = match r.as_array() {
-                    Some(a) if a.len() >= 2 => a,
-                    _ => return false,
-                };
-                cmp_json_val(l, &arr[0]) != Ordering::Less
-                    && cmp_json_val(l, &arr[1]) != Ordering::Greater
-            }
-            ExprOp::In => {
-                let arr = match r.as_array() {
-                    Some(a) => a,
-                    None => return false,
-                };
-                arr.iter().any(|v| cmp_json_val(l, v) == Ordering::Equal)
             }
         }
+        Ok(None)
+    }
+
+    pub(crate) async fn write_ops(
+        &self,
+        id: &str,
+        value: Option<&JsonValue>,
+    ) -> Result<Vec<StoreBatchOp>> {
+        match value {
+            Some(json) => self.update_ops_json(json).await,
+            None => self.delete_ops(id).await,
+        }
+    }
+
+    pub(crate) fn data_key_for(&self, id: &str) -> String {
+        self.data_key(id)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{JsonValue, encode_key_str, json_value_to_key_str};
-    use crate::store::{DbCollectionIden, Expr};
+    use crate::query::Expr;
+    use crate::store::DbCollectionIden;
     use serde_json::json;
 
     #[derive(Debug, serde::Deserialize, serde::Serialize)]
@@ -2930,7 +2817,7 @@ mod tests {
         let col = Arc::new(KvCollection::<Doc>::new("doclockregdocs", kv.clone()));
         let ids: Vec<String> = (0..256).map(|i| format!("d{i}")).collect();
         let key = |id: &str| col.data_key(id);
-        let held = |key: &str| super::DOC_LOCKS.entries.lock().contains_key(key);
+        let held = |key: &str| crate::storage::doc_lock_registered(key);
 
         for id in &ids {
             col.create(&doc(id, "idle", 1)).await.unwrap();

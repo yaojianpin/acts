@@ -9,13 +9,12 @@
 //! fast workflow cannot finish before a listener subscribes.
 
 use acts::{
-    CancellationToken, CpuStatus, Engine, HealthStatus, KvStore, MemoryStatus, MemoryStore,
-    Principal, ProcessCounts, RunHandle, RunOutcome, ScanOperation, ScanOptions, StorageStatus,
-    SystemStatus, Vars, Workflow,
+    CancellationToken, CpuStatus, Engine, HealthStatus, MemoryStatus, MemoryStore, Principal,
+    ProcessCounts, RunHandle, RunOutcome, Storage, StorageStatus, SystemStatus, Vars, Workflow,
 };
 use acts_store::{
-    DEFAULT_FLUSH_EVERY_MS, PostgresStore, RocksdbOptions, RocksdbStore, Shard, ShardConfig,
-    ShardedStore, SledStore, SqliteStore,
+    DEFAULT_FLUSH_EVERY_MS, KvStorage, KvStore, PostgresStore, RocksdbOptions, RocksdbStore, Shard,
+    ShardConfig, ShardedStore, SledStore, SqliteStore,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
@@ -780,7 +779,7 @@ impl MetricsSampler {
 /// per-operation recovery entries. A drained terminal cleanup leaves both
 /// counts at zero; this probe is what makes that observable in the report
 /// instead of only in the read model's row counts.
-async fn store_residue(store: &dyn KvStore) -> (usize, usize) {
+async fn store_residue(store: &dyn Storage) -> (usize, usize) {
     let prefixes = [
         ("kernel/aggregates/", true),
         ("kernel/indexes/recovery/", false),
@@ -792,10 +791,8 @@ async fn store_residue(store: &dyn KvStore) -> (usize, usize) {
     let mut indexes = 0usize;
     for (prefix, is_aggregate) in prefixes {
         let entries = store
-            .scan_prefix(
-                prefix,
-                ScanOptions::new(ScanOperation::Eq, prefix.to_string(), false),
-            )
+            .documents()
+            .scan_prefix(prefix)
             .await
             .unwrap_or_default();
         if is_aggregate {
@@ -1020,7 +1017,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The backend is chosen before the banner: a bad connection or SQLite
     // path should fail before a run reports that it started. Connection URLs
     // are never copied into the report (a Postgres URL may carry a password).
-    let (store, store_label): (Arc<dyn KvStore>, String) = match options.store.as_str() {
+    let (store, store_label): (Arc<dyn Storage>, String) = match options.store.as_str() {
         "memory" => (Arc::new(MemoryStore::new()), "memory".to_string()),
         "sled" => {
             let base = options
@@ -1037,7 +1034,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let store = ShardedStore::with_config(shards, shard_config(&options))?;
                 (
-                    Arc::new(store),
+                    Arc::new(KvStorage::new(Arc::new(store))),
                     format!(
                         "sled ({base}, {} shards, {DEFAULT_FLUSH_EVERY_MS}ms flush)",
                         options.store_shards
@@ -1045,7 +1042,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
             } else {
                 (
-                    Arc::new(SledStore::open(&base)?),
+                    Arc::new(KvStorage::new(Arc::new(SledStore::open(&base)?))),
                     format!("sled ({base}, {DEFAULT_FLUSH_EVERY_MS}ms flush)"),
                 )
             }
@@ -1070,12 +1067,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let store = ShardedStore::with_config(shards, shard_config(&options))?;
                 (
-                    Arc::new(store),
+                    Arc::new(KvStorage::new(Arc::new(store))),
                     format!("rocksdb ({base}, {} shards)", options.store_shards),
                 )
             } else {
                 (
-                    Arc::new(RocksdbStore::open_with(&base, rocksdb_options())?),
+                    Arc::new(KvStorage::new(Arc::new(RocksdbStore::open_with(
+                        &base,
+                        rocksdb_options(),
+                    )?))),
                     format!("rocksdb ({base})"),
                 )
             }

@@ -2,101 +2,50 @@ use crate::scheduler::{
     core::commit::aggregate::ProcessSnapshot,
     durable::{
         envelope::{EnvelopeError, ProcessEnvelope},
-        snapshot_codec::{
-            HeadPayload, LogChanges, LogPayload, SnapshotCodecError, SnapshotCodecV2,
-            SnapshotCodecV3, SnapshotCodecV4,
-        },
+        snapshot_codec::{HeadPayload, LogChanges, LogPayload, SnapshotCodec, SnapshotCodecError},
     },
 };
 
 use std::fmt;
 
-/// The legacy (pre-L8) whole-snapshot codec. It is the only reader of the
-/// V2/V3 documents an earlier kernel wrote; production writes the L8 family
-/// through [`ProcessLogCodec`] instead.
-pub(crate) struct ProcessDocumentCodec;
-
-impl ProcessDocumentCodec {
-    /// The legacy writer, kept as the migration fixture builder. Production
-    /// never writes a whole aggregate document any more.
-    #[cfg(test)]
-    pub(crate) fn encode(snapshot: &ProcessSnapshot) -> Result<Vec<u8>, ProcessDocumentError> {
-        snapshot
-            .validate()
-            .map_err(SnapshotCodecError::InvalidProcess)?;
-        let payload = SnapshotCodecV3::encode(snapshot)?;
-        let sealed = ProcessEnvelope::seal(payload)?;
-        Ok(sealed)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn decode(bytes: &[u8]) -> Result<ProcessSnapshot, ProcessDocumentError> {
-        let envelope = ProcessEnvelope::decode(bytes)?;
-        if envelope.schema_version
-            != crate::scheduler::durable::envelope::LEGACY_AGGREGATE_SCHEMA_VERSION
-        {
-            return Err(EnvelopeError::UnsupportedSchema(envelope.schema_version).into());
-        }
-        Self::decode_payload(&envelope.payload)
-    }
-
-    /// Decode a legacy payload (envelope already verified).
-    pub(crate) fn decode_payload(payload: &[u8]) -> Result<ProcessSnapshot, ProcessDocumentError> {
-        let snapshot = match SnapshotCodecV3::decode(payload) {
-            Err(SnapshotCodecError::InvalidMagic) => SnapshotCodecV2::decode(payload)?,
-            other => other?,
-        };
-        snapshot
-            .validate()
-            .map_err(SnapshotCodecError::InvalidProcess)?;
-        Ok(snapshot)
-    }
-}
-
-/// The L8 document family: one small head plus a base snapshot and an
+/// The aggregate document family: one small head plus a base snapshot and an
 /// append-only log of per-commit records.
 ///
 /// A normal commit encodes only the records it changed (one log entry) and a
 /// fresh head; it never rewrites the whole aggregate. The base snapshot is
 /// rewritten only when the log reaches its threshold, and the whole family is
-/// written in the same atomic guarded batch as the derived indexes. Reads
-/// accept the legacy whole-snapshot documents too (see
-/// [`ProcessDocumentCodec`]).
+/// written in the same atomic guarded batch as the derived indexes.
 pub(crate) struct ProcessLogCodec;
 
 impl ProcessLogCodec {
     pub(crate) fn encode_head(head: &HeadPayload) -> Result<Vec<u8>, ProcessDocumentError> {
-        let payload = SnapshotCodecV4::encode_head(head)?;
-        ProcessEnvelope::seal_v2(payload).map_err(Into::into)
+        let payload = SnapshotCodec::encode_head(head)?;
+        ProcessEnvelope::seal(payload).map_err(Into::into)
     }
 
     #[cfg(test)]
     pub(crate) fn decode_head(bytes: &[u8]) -> Result<HeadPayload, ProcessDocumentError> {
         let envelope = ProcessEnvelope::decode(bytes)?;
-        if envelope.schema_version != crate::scheduler::durable::envelope::AGGREGATE_SCHEMA_VERSION
-        {
-            return Err(EnvelopeError::UnsupportedSchema(envelope.schema_version).into());
-        }
         Self::decode_head_payload(&envelope.payload)
     }
 
     pub(crate) fn decode_head_payload(payload: &[u8]) -> Result<HeadPayload, ProcessDocumentError> {
-        SnapshotCodecV4::decode_head(payload).map_err(Into::into)
+        SnapshotCodec::decode_head(payload).map_err(Into::into)
     }
 
     pub(crate) fn encode_base(
         snapshot: &ProcessSnapshot,
         base_seq: u64,
     ) -> Result<Vec<u8>, ProcessDocumentError> {
-        let payload = SnapshotCodecV4::encode_base(snapshot, base_seq)?;
-        ProcessEnvelope::seal_v2(payload).map_err(Into::into)
+        let payload = SnapshotCodec::encode_base(snapshot, base_seq)?;
+        ProcessEnvelope::seal(payload).map_err(Into::into)
     }
 
     /// Decode a base payload and the log sequence it covers.
     pub(crate) fn decode_base_payload(
         payload: &[u8],
     ) -> Result<(u64, ProcessSnapshot), ProcessDocumentError> {
-        SnapshotCodecV4::decode_base(payload).map_err(Into::into)
+        SnapshotCodec::decode_base(payload).map_err(Into::into)
     }
 
     pub(crate) fn encode_log(
@@ -105,22 +54,18 @@ impl ProcessLogCodec {
         changes: &LogChanges,
     ) -> Result<Vec<u8>, ProcessDocumentError> {
         let entry = LogPayload::collect(snapshot, sequence, changes)?;
-        let payload = SnapshotCodecV4::encode_log(&entry)?;
-        ProcessEnvelope::seal_v2(payload).map_err(Into::into)
+        let payload = SnapshotCodec::encode_log(&entry)?;
+        ProcessEnvelope::seal(payload).map_err(Into::into)
     }
 
     #[cfg(test)]
     pub(crate) fn decode_log(bytes: &[u8]) -> Result<LogPayload, ProcessDocumentError> {
         let envelope = ProcessEnvelope::decode(bytes)?;
-        if envelope.schema_version != crate::scheduler::durable::envelope::AGGREGATE_SCHEMA_VERSION
-        {
-            return Err(EnvelopeError::UnsupportedSchema(envelope.schema_version).into());
-        }
         Self::decode_log_payload(&envelope.payload)
     }
 
     pub(crate) fn decode_log_payload(payload: &[u8]) -> Result<LogPayload, ProcessDocumentError> {
-        SnapshotCodecV4::decode_log(payload).map_err(Into::into)
+        SnapshotCodec::decode_log(payload).map_err(Into::into)
     }
 
     /// Rebuild the aggregate from the base snapshot and the ordered log
@@ -238,10 +183,13 @@ mod tests {
     }
 
     #[test]
-    fn document_round_trip_crosses_every_validation_layer() {
+    fn base_document_round_trip_crosses_every_validation_layer() {
         let source = snapshot();
-        let bytes = ProcessDocumentCodec::encode(&source).unwrap();
-        assert_eq!(ProcessDocumentCodec::decode(&bytes).unwrap(), source);
+        let bytes = ProcessLogCodec::encode_base(&source, 3).unwrap();
+        let envelope = ProcessEnvelope::decode(&bytes).unwrap();
+        let (base_seq, decoded) = ProcessLogCodec::decode_base_payload(&envelope.payload).unwrap();
+        assert_eq!(base_seq, 3);
+        assert_eq!(decoded, source);
     }
 
     /// The single hash on the write path is deterministic: the same snapshot
@@ -252,21 +200,29 @@ mod tests {
         use crate::scheduler::core::commit::aggregate::sha256_hex;
 
         let source = snapshot();
-        let first = ProcessDocumentCodec::encode(&source).unwrap();
-        let second = ProcessDocumentCodec::encode(&source).unwrap();
+        let first = ProcessLogCodec::encode_base(&source, 0).unwrap();
+        let second = ProcessLogCodec::encode_base(&source, 0).unwrap();
         assert_eq!(first, second);
 
         let envelope = ProcessEnvelope::decode(&first).unwrap();
         assert_eq!(envelope.payload_digest, sha256_hex(&envelope.payload));
-        assert_eq!(ProcessDocumentCodec::decode(&first).unwrap(), source);
+        let (_, decoded) = ProcessLogCodec::decode_base_payload(&envelope.payload).unwrap();
+        assert_eq!(decoded, source);
     }
 
     #[test]
     fn corrupted_envelope_is_not_misreported_as_snapshot_failure() {
-        let mut bytes = ProcessDocumentCodec::encode(&snapshot()).unwrap();
+        let mut bytes = ProcessLogCodec::encode_head(&HeadPayload {
+            process_id: "process".into(),
+            version: snapshot().version,
+            epoch: 1,
+            base_seq: 0,
+            next_seq: 0,
+        })
+        .unwrap();
         *bytes.last_mut().unwrap() ^= 1;
         assert!(matches!(
-            ProcessDocumentCodec::decode(&bytes),
+            ProcessLogCodec::decode_head(&bytes),
             Err(ProcessDocumentError::Envelope(
                 EnvelopeError::DigestMismatch { .. }
             ))
@@ -277,23 +233,11 @@ mod tests {
     fn valid_envelope_with_invalid_payload_is_reported_as_snapshot_failure() {
         let bytes = ProcessEnvelope::seal(b"not a snapshot".to_vec()).unwrap();
         assert_eq!(
-            ProcessDocumentCodec::decode(&bytes),
+            ProcessLogCodec::decode_head(&bytes),
             Err(ProcessDocumentError::Snapshot(
                 SnapshotCodecError::InvalidMagic
             )),
         );
-    }
-
-    /// The C5 upcast, at the boundary production loads through: a document an
-    /// earlier kernel wrote (V2 payload — node string + generation, no wire)
-    /// still decodes, and its instances derive the identical wire, so the
-    /// loaded aggregate is value-equal to what a V3 write would produce.
-    #[test]
-    fn v2_documents_upcast_to_the_loaded_snapshot() {
-        use crate::scheduler::durable::snapshot_codec::SnapshotCodecV2;
-        let source = snapshot();
-        let v2 = ProcessEnvelope::seal(SnapshotCodecV2::encode(&source).unwrap()).unwrap();
-        assert_eq!(ProcessDocumentCodec::decode(&v2).unwrap(), source);
     }
 
     fn all_changes(snapshot: &ProcessSnapshot) -> LogChanges {
@@ -305,9 +249,9 @@ mod tests {
         }
     }
 
-    /// The L8 family rebuilds exactly the aggregate the legacy document held:
-    /// head + base + the records one commit changed assemble to a value-equal
-    /// snapshot, and the log entry decodes through the envelope boundary.
+    /// The document family rebuilds exactly the aggregate: head + base + the
+    /// records one commit changed assemble to a value-equal snapshot, and the
+    /// log entry decodes through the envelope boundary.
     #[test]
     fn family_round_trip_rebuilds_the_aggregate() {
         let source = snapshot();
@@ -334,30 +278,19 @@ mod tests {
         assert_eq!(assembled, source);
     }
 
-    /// Each reader only accepts its own schema; a document sealed for the
-    /// other family is an unsupported version, not a payload failure.
+    /// A document sealed under any other schema version is an unsupported
+    /// version, not a payload failure.
     #[test]
-    fn readers_reject_the_other_schema_family() {
-        let l8 = ProcessEnvelope::seal_v2(b"anything".to_vec()).unwrap();
+    fn readers_reject_unsupported_schema() {
+        let mut old_schema = ProcessEnvelope::seal(b"anything".to_vec()).unwrap();
+        old_schema[8..10].copy_from_slice(&1u16.to_be_bytes());
+        let expected = EnvelopeError::UnsupportedSchema(1);
         assert_eq!(
-            ProcessDocumentCodec::decode(&l8),
-            Err(ProcessDocumentError::Envelope(
-                EnvelopeError::UnsupportedSchema(
-                    crate::scheduler::durable::envelope::AGGREGATE_SCHEMA_VERSION
-                )
-            ))
-        );
-
-        let legacy = ProcessEnvelope::seal(b"anything".to_vec()).unwrap();
-        let expected = EnvelopeError::UnsupportedSchema(
-            crate::scheduler::durable::envelope::LEGACY_AGGREGATE_SCHEMA_VERSION,
-        );
-        assert_eq!(
-            ProcessLogCodec::decode_head(&legacy),
+            ProcessLogCodec::decode_head(&old_schema),
             Err(ProcessDocumentError::Envelope(expected.clone()))
         );
         assert_eq!(
-            ProcessLogCodec::decode_log(&legacy),
+            ProcessLogCodec::decode_log(&old_schema),
             Err(ProcessDocumentError::Envelope(expected))
         );
     }
@@ -402,12 +335,10 @@ mod tests {
         );
     }
 
-    /// The L8 golden. The V3 *payload* golden above did not move: the base and
-    /// every log record keep the V3 record layout. What L8 changed is the
-    /// document family — a head payload, a base snapshot and a per-commit log
-    /// entry — so those three framings are frozen here. Freezing them is
-    /// deliberate: a format change must update this test and the CHANGELOG
-    /// together, not drift silently.
+    /// The document-family golden: a head payload, a base snapshot and a
+    /// per-commit log entry use the shared snapshot record layout. Freezing
+    /// these three framings is deliberate: a format change must update this
+    /// test and the CHANGELOG together, not drift silently.
     #[test]
     fn family_wire_format_matches_golden_fingerprint() {
         use crate::scheduler::core::commit::aggregate::sha256_hex;

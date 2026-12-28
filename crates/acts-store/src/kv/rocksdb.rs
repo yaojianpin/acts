@@ -3,7 +3,7 @@
 //! Writes go through a rocksdb [`TransactionDB`](rocksdb::TransactionDB):
 //! guard reads and the ops decided on them are one pessimistic transaction, so
 //! a guarded batch is the same atomic unit the engine's collection layer and
-//! [`DbLease`](acts::DbLease) rely on. A snapshot (`rocksdb::Snapshot`) serves
+//! [`DbLease`](crate::DbLease) rely on. A snapshot (`rocksdb::Snapshot`) serves
 //! [`KvStore::read_stable`] and [`KvStore::read_view`], so a document family is
 //! read at one committed version.
 //!
@@ -19,11 +19,10 @@
 //! letting the RocksDB memtable/WAL stall propagate backwards as an
 //! unbounded queue.
 
-use crate::pressure::WriteGate;
-use acts::{
-    ActError, KvStore, Result, ScanOperation, ScanOptions, StorageUsage, StoreBatchOp, StoreGuard,
-    StoreView,
-};
+use crate::error::{Result, StoreError};
+use crate::kv::pressure::WriteGate;
+use crate::kv::{KvStore, ScanOperation, ScanOptions, StoreBatchOp, StoreGuard};
+use crate::storage::{StorageUsage, StoreView};
 use rocksdb::{
     DBCompressionType, Env, InfoLogger, LogLevel, Options, ReadOptions, SingleThreaded,
     TransactionDB, TransactionDBOptions, WriteBatchWithTransaction,
@@ -112,7 +111,7 @@ impl RocksdbStore {
     #[allow(dead_code)]
     pub fn open_in_memory() -> Result<Self> {
         static NEXT_PATH: AtomicUsize = AtomicUsize::new(0);
-        let env = Env::mem_env().map_err(|e| ActError::Store(e.to_string()))?;
+        let env = Env::mem_env().map_err(|e| StoreError::Store(e.to_string()))?;
         let scratch = std::env::temp_dir().join(format!(
             "acts-rocksdb-memory-{}-{}",
             std::process::id(),
@@ -166,7 +165,7 @@ impl RocksdbStore {
         txn_opts.set_default_lock_timeout(5_000);
 
         let db = TransactionDB::open(&opts, &txn_opts, path)
-            .map_err(|e| ActError::Store(e.to_string()))?;
+            .map_err(|e| StoreError::Store(e.to_string()))?;
         Ok(Self {
             db: Arc::new(db),
             path: usage_path,
@@ -175,12 +174,12 @@ impl RocksdbStore {
         })
     }
 
-    fn map_err(error: rocksdb::Error) -> ActError {
-        ActError::Store(error.to_string())
+    fn map_err(error: rocksdb::Error) -> StoreError {
+        StoreError::Store(error.to_string())
     }
 
-    fn map_join(error: tokio::task::JoinError) -> ActError {
-        ActError::Store(error.to_string())
+    fn map_join(error: tokio::task::JoinError) -> StoreError {
+        StoreError::Store(error.to_string())
     }
 }
 
@@ -391,8 +390,8 @@ impl KvStore for RocksdbStore {
                 if !key.starts_with(prefix.as_bytes()) {
                     break;
                 }
-                let key =
-                    String::from_utf8(key.to_vec()).map_err(|e| ActError::Store(e.to_string()))?;
+                let key = String::from_utf8(key.to_vec())
+                    .map_err(|e| StoreError::Store(e.to_string()))?;
                 entries.push((key, value.to_vec()));
                 iterator.next();
             }
@@ -513,7 +512,7 @@ impl KvStore for RocksdbStore {
                     break;
                 };
                 let Ok(stored_key) = std::str::from_utf8(stored_key) else {
-                    return Err(ActError::Store("store key is not UTF-8".to_string()));
+                    return Err(StoreError::Store("store key is not UTF-8".to_string()));
                 };
                 if !stored_key.starts_with(prefix.as_str()) {
                     break;

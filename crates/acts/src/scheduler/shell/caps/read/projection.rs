@@ -1280,7 +1280,7 @@ mod coverage_tests {
     /// returns the error (after counting partial work) and leaves the run
     /// repairable.
     struct FailingRowsKv {
-        inner: MemoryStore,
+        inner: crate::store::KvMemoryStore,
         prefix: &'static str,
         armed: AtomicBool,
     }
@@ -1288,7 +1288,7 @@ mod coverage_tests {
     impl FailingRowsKv {
         fn new(prefix: &'static str) -> Arc<Self> {
             Arc::new(Self {
-                inner: MemoryStore::new(),
+                inner: crate::store::KvMemoryStore::new(),
                 prefix,
                 armed: AtomicBool::new(true),
             })
@@ -1297,19 +1297,30 @@ mod coverage_tests {
 
     #[async_trait::async_trait]
     impl KvStore for FailingRowsKv {
-        async fn one(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, crate::StoreError> {
             self.inner.one(key).await
         }
-        async fn many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        async fn many(
+            &self,
+            keys: &[String],
+        ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
             self.inner.many(keys).await
         }
-        async fn put(&self, key: &str, value: Vec<u8>) -> Result<()> {
+        async fn put(
+            &self,
+            key: &str,
+            value: Vec<u8>,
+        ) -> std::result::Result<(), crate::StoreError> {
             self.inner.put(key, value).await
         }
-        async fn delete(&self, key: &str) -> Result<()> {
+        async fn delete(&self, key: &str) -> std::result::Result<(), crate::StoreError> {
             self.inner.delete(key).await
         }
-        async fn batch(&self, ops: &[StoreBatchOp], guards: &[StoreGuard]) -> Result<bool> {
+        async fn batch(
+            &self,
+            ops: &[StoreBatchOp],
+            guards: &[StoreGuard],
+        ) -> std::result::Result<bool, crate::StoreError> {
             if self.armed.load(Ordering::SeqCst)
                 && ops.iter().any(|op| match op {
                     StoreBatchOp::Put { key, .. } | StoreBatchOp::Delete { key } => {
@@ -1317,7 +1328,7 @@ mod coverage_tests {
                     }
                 })
             {
-                return Err(ActError::Store(format!(
+                return Err(crate::StoreError::Store(format!(
                     "injected {} write failure",
                     self.prefix
                 )));
@@ -1328,13 +1339,13 @@ mod coverage_tests {
             &self,
             key: &str,
             options: crate::store::ScanOptions,
-        ) -> Result<Vec<(String, Vec<u8>)>> {
+        ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
             self.inner.scan_prefix(key, options).await
         }
     }
 
     fn failing_projector(prefix: &'static str) -> (Arc<Store>, RowProjector, RowProjector) {
-        let kv = FailingRowsKv::new(prefix);
+        let kv: Arc<dyn KvStore> = FailingRowsKv::new(prefix);
         let store = Arc::new(Store::new(kv));
         let writer = StoreWriter::spawn(store.clone(), 1, 64, crate::utils::shared(1));
         let failing = RowProjector::new(store.clone(), writer.clone(), None);

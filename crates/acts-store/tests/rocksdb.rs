@@ -1,7 +1,7 @@
 #![cfg(feature = "rocksdb")]
 
 use acts::{KvStore, ScanOperation, ScanOptions, Store, StoreBatchOp, StoreGuard};
-use acts_store::RocksdbStore;
+use acts_store::{KvStorage, RocksdbStore};
 use std::sync::Arc;
 
 #[macro_use]
@@ -11,7 +11,7 @@ fn in_memory() -> Arc<RocksdbStore> {
     Arc::new(RocksdbStore::open_in_memory().expect("in-memory rocksdb"))
 }
 
-gen_store_tests!(async { Some(Arc::new(Store::new(in_memory()))) });
+gen_store_tests!(async { Some(Arc::new(Store::new(Arc::new(KvStorage::new(in_memory()))))) });
 
 gen_guarded_batch_tests!({
     // RocksDB takes an exclusive lock on one database directory. The two

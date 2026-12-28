@@ -686,21 +686,25 @@ fn key_matches(k: &str, key: &str, prefix: &str, op: &ScanOperation) -> bool {
 
 #[async_trait::async_trait]
 impl KvStore for CustomStore {
-    async fn one(&self, key: &str) -> crate::Result<Option<Vec<u8>>> {
+    async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, crate::StoreError> {
         Ok(self.data.lock().get(key).cloned())
     }
 
-    async fn put(&self, key: &str, value: Vec<u8>) -> crate::Result<()> {
+    async fn put(&self, key: &str, value: Vec<u8>) -> std::result::Result<(), crate::StoreError> {
         self.data.lock().insert(key.to_string(), value);
         Ok(())
     }
 
-    async fn delete(&self, key: &str) -> crate::Result<()> {
+    async fn delete(&self, key: &str) -> std::result::Result<(), crate::StoreError> {
         self.data.lock().remove(key);
         Ok(())
     }
 
-    async fn batch(&self, ops: &[StoreBatchOp], guards: &[StoreGuard]) -> crate::Result<bool> {
+    async fn batch(
+        &self,
+        ops: &[StoreBatchOp],
+        guards: &[StoreGuard],
+    ) -> std::result::Result<bool, crate::StoreError> {
         for guard in guards {
             let stored = self.one(&guard.key).await?;
             if !guard.matches(stored.as_deref()) {
@@ -720,7 +724,7 @@ impl KvStore for CustomStore {
         &self,
         key: &str,
         options: ScanOptions,
-    ) -> crate::Result<Vec<(String, Vec<u8>)>> {
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
         let ScanOptions {
             is_rev,
             op,
@@ -744,8 +748,9 @@ impl KvStore for CustomStore {
 #[tokio::test(flavor = "multi_thread")]
 async fn engine_set_store_custom() {
     let custom = Arc::new(CustomStore::new());
+    let custom_store: Arc<dyn KvStore> = custom.clone();
     let engine = Engine::builder()
-        .set_store(custom.clone())
+        .set_store(custom_store)
         .start()
         .await
         .unwrap();

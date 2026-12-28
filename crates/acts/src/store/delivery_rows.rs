@@ -156,7 +156,7 @@ impl Store {
             return Ok(false);
         };
         if delivery.status == DeliveryStatus::Error {
-            collection.delete(delivery_id).await
+            collection.delete(delivery_id).await.map_err(Into::into)
         } else {
             Ok(false)
         }

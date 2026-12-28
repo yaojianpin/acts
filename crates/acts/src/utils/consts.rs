@@ -87,17 +87,8 @@ pub const ENV_WORK_DIR: &str = "WORK_DIR";
 /// are alphanumeric, so every key char after the value segment is either the
 /// `-` separator or a byte > `-`. That keeps each value group a contiguous,
 /// monotonic key range addressable by sentinel bounds built from
-/// [`KEY_SEP_SUCC`].
+/// the next byte above `-`.
 pub const KEY_SEP: &str = "-";
-
-/// The byte immediately after [`KEY_SEP`] (`-` = 0x2D -> `.` = 0x2E), used as
-/// an exclusive upper bound that covers a whole value group: all keys of
-/// value `v` are `..<v>-<id>` < `..<v>.<suffix>`, while the first char of any
-/// larger value (`0`..`9`, `A`..`Z`, `a`..`z`, `=`) is strictly greater, so
-/// nothing outside the group falls inside the bound.
-///
-/// `.` never occurs inside an encoded value (`.` maps to `=2E`) or an id.
-pub const KEY_SEP_SUCC: &str = ".";
 
 /// check if the key is private
 /// these keys can only be as local data

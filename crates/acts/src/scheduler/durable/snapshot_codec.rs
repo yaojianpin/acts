@@ -14,205 +14,43 @@ use crate::scheduler::core::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
-const PAYLOAD_MAGIC: &[u8; 8] = b"ACTSPV2\0";
-const PAYLOAD_MAGIC_V3: &[u8; 8] = b"ACTSPV3\0";
-/// L8 head payload: identity, aggregate version and the log window.
-pub(crate) const PAYLOAD_MAGIC_V4_HEAD: &[u8; 8] = b"ACTSPH4\0";
-/// L8 base payload: the log sequence the base snapshot covers, then a V3
-/// snapshot. Binding the two lets a reader reject a base paired with a head
-/// from another version.
-pub(crate) const PAYLOAD_MAGIC_V4_BASE: &[u8; 8] = b"ACTSPB4\0";
-/// L8 log payload: the records one commit changed.
-pub(crate) const PAYLOAD_MAGIC_V4_LOG: &[u8; 8] = b"ACTSPL4\0";
-const MIN_EXECUTION_BYTES: usize = 4 + 8 + 4 + 1 + 4 + 1 + 8;
-const MIN_EXECUTION_ID_BYTES: usize = 4 + 8;
-const MIN_VARIABLE_BYTES: usize = MIN_EXECUTION_ID_BYTES + 4 + 4;
-const MIN_OPERATION_BYTES: usize = 4 + 4 + 8 + 8 + 1 + 1 + 8;
+/// Snapshot payload magic: the record layout embedded in a base payload.
+/// A future record layout writes a new magic; the current reader refuses an
+/// unknown magic instead of misdecoding it.
+const PAYLOAD_MAGIC_SNAPSHOT: &[u8; 8] = b"ACTSPV3\0";
+/// Head payload magic: identity, aggregate version and the log window.
+pub(crate) const PAYLOAD_MAGIC_HEAD: &[u8; 8] = b"ACTSPH4\0";
+/// Base payload magic: the log sequence the base snapshot covers, then a
+/// snapshot payload. Binding the two lets a reader reject a base paired with
+/// a head from another version.
+pub(crate) const PAYLOAD_MAGIC_BASE: &[u8; 8] = b"ACTSPB4\0";
+/// Log payload magic: the records one commit changed.
+pub(crate) const PAYLOAD_MAGIC_LOG: &[u8; 8] = b"ACTSPL4\0";
+/// Every identity carries its wire — the rendered instance id
+/// `sha256(pid, node, gen)[..32]` — next to the node string and the
+/// generation, so a document states the external id its instances were
+/// written under instead of leaving it to a derivation.
+const MIN_WIRE_TASK_ID_BYTES: usize = 4 + 4 + 8;
+const MIN_EXECUTION_BYTES: usize = MIN_WIRE_TASK_ID_BYTES + 4 + 1 + 4 + 1 + 8;
+const MIN_VARIABLE_BYTES: usize = MIN_WIRE_TASK_ID_BYTES + 4 + 4;
+const MIN_OPERATION_BYTES: usize = 4 + 4 + 4 + 8 + 8 + 1 + 8 + 1;
 const MIN_OUTBOX_FIELD_BYTES: usize = 4;
 
-// V3 (C5, design §3.1): every identity carries its wire — the rendered
-// instance id `sha256(pid, node, gen)[..32]` — next to the node string and
-// the generation, so a document states the external id its instances were
-// written under instead of leaving it to a derivation. One extra length
-// prefix per id-bearing minimum.
-const MIN_EXECUTION_BYTES_V3: usize = MIN_EXECUTION_BYTES + 4;
-const MIN_EXECUTION_ID_BYTES_V3: usize = 4 + 4 + 8;
-const MIN_VARIABLE_BYTES_V3: usize = MIN_EXECUTION_ID_BYTES_V3 + 4 + 4;
-const MIN_OPERATION_BYTES_V3: usize = MIN_OPERATION_BYTES + 4;
+/// The current snapshot payload codec: the record layout shared by the base
+/// snapshot and every log entry. The stored wire on every `TaskId` and
+/// `OperationId.task` is the instance id as rendered at write time; the
+/// `TaskId` itself still rebuilds from the node string and the generation, and
+/// the derivation is pure, so the two agree by construction — decode never
+/// recomputes the digest (the read path stays one string parse per id).
+pub(crate) struct SnapshotCodec;
 
-pub(crate) struct SnapshotCodecV2;
-
-impl SnapshotCodecV2 {
-    /// The V2 writer. Production writes V3 (the versioned identity); this
-    /// writer survives only as the test fixture builder for the upcast — V2
-    /// documents an earlier kernel wrote must keep loading through
-    /// [`SnapshotCodecV2::decode`].
-    #[cfg(test)]
+impl SnapshotCodec {
     pub(crate) fn encode(snapshot: &ProcessSnapshot) -> Result<Vec<u8>, SnapshotCodecError> {
         snapshot
             .validate()
             .map_err(SnapshotCodecError::InvalidProcess)?;
         let mut writer = Writer::default();
-        writer.raw(PAYLOAD_MAGIC);
-        writer.string(&snapshot.process_id)?;
-        writer.u64(snapshot.version.graph);
-        writer.u64(snapshot.version.process);
-        writer.u64(snapshot.version.operations);
-
-        let mut tasks = snapshot.tasks.iter().collect::<Vec<_>>();
-        tasks.sort_by_key(|(id, _)| *id);
-        writer.count(tasks.len())?;
-        for (id, value) in tasks {
-            writer.task_id(id)?;
-            writer.string(value.model_node.as_str())?;
-            writer.optional_task(value.parent.as_ref())?;
-            let mut predecessors = value.predecessors.clone();
-            predecessors.sort();
-            writer.count(predecessors.len())?;
-            for predecessor in &predecessors {
-                writer.task_id(predecessor)?;
-            }
-            writer.u8(task_state_tag(value.state));
-            writer.u64(value.revision);
-        }
-
-        writer.count(snapshot.variables.len())?;
-        for ((scope, name), value) in &snapshot.variables {
-            writer.task_id(scope)?;
-            writer.string(name)?;
-            writer.string(value)?;
-        }
-
-        let mut operations = snapshot.operations.values().collect::<Vec<_>>();
-        operations.sort_by(|left, right| operation_id_order(&left.id, &right.id));
-        writer.count(operations.len())?;
-        for operation in operations {
-            writer.operation(operation)?;
-        }
-
-        let mut outbox = snapshot.outbox.values().collect::<Vec<_>>();
-        outbox.sort_by(|left, right| left.id.cmp(&right.id));
-        writer.count(outbox.len())?;
-        for record in outbox {
-            let bytes = crate::scheduler::core::outbox::outbox_codec::OutboxCodec::encode(record)
-                .map_err(|error| SnapshotCodecError::InvalidOutbox(error.to_string()))?;
-            writer.bytes(&bytes)?;
-        }
-        Ok(writer.bytes)
-    }
-
-    pub(crate) fn decode(bytes: &[u8]) -> Result<ProcessSnapshot, SnapshotCodecError> {
-        let mut reader = Reader::new(bytes);
-        if reader.raw(PAYLOAD_MAGIC.len())? != PAYLOAD_MAGIC {
-            return Err(SnapshotCodecError::InvalidMagic);
-        }
-        let process_id = reader.string()?;
-        let version = ProcessVersion {
-            graph: reader.u64()?,
-            process: reader.u64()?,
-            operations: reader.u64()?,
-        };
-
-        let task_count = reader.count_bounded(MIN_EXECUTION_BYTES)?;
-        let mut tasks = HashMap::with_capacity(task_count);
-        for _ in 0..task_count {
-            let id = reader.task_id()?;
-            let model_node =
-                NodeId::parse(reader.string()?).map_err(|_| SnapshotCodecError::InvalidNodeId)?;
-            let parent = reader.optional_task()?;
-            let predecessor_count = reader.count_bounded(MIN_EXECUTION_ID_BYTES)?;
-            let mut predecessors = Vec::with_capacity(predecessor_count);
-            for _ in 0..predecessor_count {
-                predecessors.push(reader.task_id()?);
-            }
-            let state = decode_task_state(reader.u8()?)?;
-            let revision = reader.u64()?;
-            if tasks
-                .insert(
-                    id.clone(),
-                    TaskSnapshot {
-                        model_node,
-                        parent,
-                        predecessors,
-                        state,
-                        revision,
-                    },
-                )
-                .is_some()
-            {
-                return Err(SnapshotCodecError::DuplicateTask(id));
-            }
-        }
-
-        let variable_count = reader.count_bounded(MIN_VARIABLE_BYTES)?;
-        let mut variables = BTreeMap::new();
-        for _ in 0..variable_count {
-            let scope = reader.task_id()?;
-            let name = reader.string()?;
-            let value = reader.string()?;
-            if variables
-                .insert((scope.clone(), name.clone()), value)
-                .is_some()
-            {
-                return Err(SnapshotCodecError::DuplicateVariable(scope, name));
-            }
-        }
-
-        let operation_count = reader.count_bounded(MIN_OPERATION_BYTES)?;
-        let mut operations = HashMap::with_capacity(operation_count);
-        for _ in 0..operation_count {
-            let operation = reader.operation()?;
-            if operations
-                .insert(operation.id.clone(), operation.clone())
-                .is_some()
-            {
-                return Err(SnapshotCodecError::DuplicateOperation(operation.id));
-            }
-        }
-
-        let outbox_count = reader.count_bounded(MIN_OUTBOX_FIELD_BYTES)?;
-        let mut outbox = HashMap::with_capacity(outbox_count);
-        for _ in 0..outbox_count {
-            let record =
-                crate::scheduler::core::outbox::outbox_codec::OutboxCodec::decode(reader.bytes()?)
-                    .map_err(|error| SnapshotCodecError::InvalidOutbox(error.to_string()))?;
-            if outbox.insert(record.id.clone(), record.clone()).is_some() {
-                return Err(SnapshotCodecError::DuplicateOutboxKey(record.id.key));
-            }
-        }
-        if !reader.is_finished() {
-            return Err(SnapshotCodecError::TrailingBytes);
-        }
-        let snapshot = ProcessSnapshot {
-            process_id,
-            version,
-            tasks,
-            variables,
-            operations,
-            outbox,
-        };
-        snapshot
-            .validate()
-            .map_err(SnapshotCodecError::InvalidProcess)?;
-        Ok(snapshot)
-    }
-}
-
-/// The C5 document format: V2's layout plus the identity's wire on every
-/// `TaskId` and `OperationId.task` (design §3.1). The stored wire is the
-/// instance id as rendered at write time; the `TaskId` itself still rebuilds
-/// from the node string and the generation, and the derivation is pure, so
-/// the two agree by construction — decode never recomputes the digest (the
-/// read path stays one string parse per id).
-pub(crate) struct SnapshotCodecV3;
-
-impl SnapshotCodecV3 {
-    pub(crate) fn encode(snapshot: &ProcessSnapshot) -> Result<Vec<u8>, SnapshotCodecError> {
-        snapshot
-            .validate()
-            .map_err(SnapshotCodecError::InvalidProcess)?;
-        let mut writer = Writer::default();
-        writer.raw(PAYLOAD_MAGIC_V3);
+        writer.raw(PAYLOAD_MAGIC_SNAPSHOT);
         writer.string(&snapshot.process_id)?;
         writer.u64(snapshot.version.graph);
         writer.u64(snapshot.version.process);
@@ -248,7 +86,7 @@ impl SnapshotCodecV3 {
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<ProcessSnapshot, SnapshotCodecError> {
         let mut reader = Reader::new(bytes);
-        if reader.raw(PAYLOAD_MAGIC_V3.len())? != PAYLOAD_MAGIC_V3 {
+        if reader.raw(PAYLOAD_MAGIC_SNAPSHOT.len())? != PAYLOAD_MAGIC_SNAPSHOT {
             return Err(SnapshotCodecError::InvalidMagic);
         }
         let process_id = reader.string()?;
@@ -258,7 +96,7 @@ impl SnapshotCodecV3 {
             operations: reader.u64()?,
         };
 
-        let task_count = reader.count_bounded(MIN_EXECUTION_BYTES_V3)?;
+        let task_count = reader.count_bounded(MIN_EXECUTION_BYTES)?;
         let mut tasks = HashMap::with_capacity(task_count);
         for _ in 0..task_count {
             let (id, value) = reader.task_record()?;
@@ -267,7 +105,7 @@ impl SnapshotCodecV3 {
             }
         }
 
-        let variable_count = reader.count_bounded(MIN_VARIABLE_BYTES_V3)?;
+        let variable_count = reader.count_bounded(MIN_VARIABLE_BYTES)?;
         let mut variables = BTreeMap::new();
         for _ in 0..variable_count {
             let ((scope, name), value) = reader.variable_record()?;
@@ -279,7 +117,7 @@ impl SnapshotCodecV3 {
             }
         }
 
-        let operation_count = reader.count_bounded(MIN_OPERATION_BYTES_V3)?;
+        let operation_count = reader.count_bounded(MIN_OPERATION_BYTES)?;
         let mut operations = HashMap::with_capacity(operation_count);
         for _ in 0..operation_count {
             let operation = reader.wire_operation()?;
@@ -463,9 +301,7 @@ impl LogPayload {
     }
 }
 
-pub(crate) struct SnapshotCodecV4;
-
-impl SnapshotCodecV4 {
+impl SnapshotCodec {
     pub(crate) fn encode_head(head: &HeadPayload) -> Result<Vec<u8>, SnapshotCodecError> {
         if head.process_id.trim().is_empty() {
             return Err(SnapshotCodecError::InvalidLog("empty process id".into()));
@@ -476,7 +312,7 @@ impl SnapshotCodecV4 {
             ));
         }
         let mut writer = Writer::default();
-        writer.raw(PAYLOAD_MAGIC_V4_HEAD);
+        writer.raw(PAYLOAD_MAGIC_HEAD);
         writer.string(&head.process_id)?;
         writer.u64(head.version.graph);
         writer.u64(head.version.process);
@@ -489,7 +325,7 @@ impl SnapshotCodecV4 {
 
     pub(crate) fn decode_head(bytes: &[u8]) -> Result<HeadPayload, SnapshotCodecError> {
         let mut reader = Reader::new(bytes);
-        if reader.raw(PAYLOAD_MAGIC_V4_HEAD.len())? != PAYLOAD_MAGIC_V4_HEAD {
+        if reader.raw(PAYLOAD_MAGIC_HEAD.len())? != PAYLOAD_MAGIC_HEAD {
             return Err(SnapshotCodecError::InvalidMagic);
         }
         let head = HeadPayload {
@@ -521,9 +357,9 @@ impl SnapshotCodecV4 {
         snapshot: &ProcessSnapshot,
         base_seq: u64,
     ) -> Result<Vec<u8>, SnapshotCodecError> {
-        let payload = SnapshotCodecV3::encode(snapshot)?;
+        let payload = SnapshotCodec::encode(snapshot)?;
         let mut writer = Writer::default();
-        writer.raw(PAYLOAD_MAGIC_V4_BASE);
+        writer.raw(PAYLOAD_MAGIC_BASE);
         writer.u64(base_seq);
         writer.bytes(&payload)?;
         Ok(writer.bytes)
@@ -531,11 +367,11 @@ impl SnapshotCodecV4 {
 
     pub(crate) fn decode_base(bytes: &[u8]) -> Result<(u64, ProcessSnapshot), SnapshotCodecError> {
         let mut reader = Reader::new(bytes);
-        if reader.raw(PAYLOAD_MAGIC_V4_BASE.len())? != PAYLOAD_MAGIC_V4_BASE {
+        if reader.raw(PAYLOAD_MAGIC_BASE.len())? != PAYLOAD_MAGIC_BASE {
             return Err(SnapshotCodecError::InvalidMagic);
         }
         let base_seq = reader.u64()?;
-        let snapshot = SnapshotCodecV3::decode(reader.bytes()?)?;
+        let snapshot = SnapshotCodec::decode(reader.bytes()?)?;
         if !reader.is_finished() {
             return Err(SnapshotCodecError::TrailingBytes);
         }
@@ -544,7 +380,7 @@ impl SnapshotCodecV4 {
 
     pub(crate) fn encode_log(entry: &LogPayload) -> Result<Vec<u8>, SnapshotCodecError> {
         let mut writer = Writer::default();
-        writer.raw(PAYLOAD_MAGIC_V4_LOG);
+        writer.raw(PAYLOAD_MAGIC_LOG);
         writer.string(&entry.process_id)?;
         writer.u64(entry.sequence);
         writer.count(entry.tasks.len())?;
@@ -568,13 +404,13 @@ impl SnapshotCodecV4 {
 
     pub(crate) fn decode_log(bytes: &[u8]) -> Result<LogPayload, SnapshotCodecError> {
         let mut reader = Reader::new(bytes);
-        if reader.raw(PAYLOAD_MAGIC_V4_LOG.len())? != PAYLOAD_MAGIC_V4_LOG {
+        if reader.raw(PAYLOAD_MAGIC_LOG.len())? != PAYLOAD_MAGIC_LOG {
             return Err(SnapshotCodecError::InvalidMagic);
         }
         let process_id = reader.string()?;
         let sequence = reader.u64()?;
 
-        let task_count = reader.count_bounded(MIN_EXECUTION_BYTES_V3)?;
+        let task_count = reader.count_bounded(MIN_EXECUTION_BYTES)?;
         let mut tasks = Vec::with_capacity(task_count);
         let mut task_ids = std::collections::HashSet::with_capacity(task_count);
         for _ in 0..task_count {
@@ -585,7 +421,7 @@ impl SnapshotCodecV4 {
             tasks.push((id, value));
         }
 
-        let variable_count = reader.count_bounded(MIN_VARIABLE_BYTES_V3)?;
+        let variable_count = reader.count_bounded(MIN_VARIABLE_BYTES)?;
         let mut variables = Vec::with_capacity(variable_count);
         let mut variable_keys = std::collections::HashSet::with_capacity(variable_count);
         for _ in 0..variable_count {
@@ -599,7 +435,7 @@ impl SnapshotCodecV4 {
             variables.push(record);
         }
 
-        let operation_count = reader.count_bounded(MIN_OPERATION_BYTES_V3)?;
+        let operation_count = reader.count_bounded(MIN_OPERATION_BYTES)?;
         let mut operations = Vec::with_capacity(operation_count);
         let mut operation_ids = std::collections::HashSet::with_capacity(operation_count);
         for _ in 0..operation_count {
@@ -668,33 +504,6 @@ impl Writer {
         self.raw(value.as_bytes());
         Ok(())
     }
-    /// The V2 id shapes — the fixture writer's vocabulary only ([`SnapshotCodecV2::encode`]
-    /// is `cfg(test)`); production writes the wire-shaped ids below.
-    #[cfg(test)]
-    fn task_id(&mut self, id: &TaskId) -> Result<(), SnapshotCodecError> {
-        self.string(id.node.as_str())?;
-        self.u64(id.generation);
-        Ok(())
-    }
-    #[cfg(test)]
-    fn optional_task(&mut self, id: Option<&TaskId>) -> Result<(), SnapshotCodecError> {
-        match id {
-            Some(id) => {
-                self.u8(1);
-                self.task_id(id)?;
-            }
-            None => self.u8(0),
-        }
-        Ok(())
-    }
-    #[cfg(test)]
-    fn operation_id(&mut self, id: &OperationId) -> Result<(), SnapshotCodecError> {
-        self.string(&id.process_id)?;
-        self.string(id.task.node.as_str())?;
-        self.u64(id.task.generation);
-        self.u64(id.sequence);
-        Ok(())
-    }
     fn wire_task_id(&mut self, id: &TaskId, process_id: &str) -> Result<(), SnapshotCodecError> {
         self.string(&id.wire(process_id))?;
         self.string(id.node.as_str())?;
@@ -734,14 +543,6 @@ impl Writer {
         self.u64(commit.process_version);
         self.string(&commit.digest)
     }
-    #[cfg(test)]
-    fn operation(&mut self, operation: &OperationRecord) -> Result<(), SnapshotCodecError> {
-        self.operation_id(&operation.id)?;
-        self.u8(operation_kind_tag(operation.kind));
-        self.u64(operation.revision);
-        self.operation_state(&operation.state)
-    }
-
     fn wire_operation(&mut self, operation: &OperationRecord) -> Result<(), SnapshotCodecError> {
         self.wire_operation_id(&operation.id)?;
         self.u8(operation_kind_tag(operation.kind));
@@ -749,9 +550,9 @@ impl Writer {
         self.operation_state(&operation.state)
     }
 
-    /// One task record, in the V3 shape: the base snapshot and every log
-    /// entry use this exact layout, so applying a log record cannot drift from
-    /// decoding a whole snapshot.
+    /// One task record: the base snapshot, every log entry and a whole
+    /// snapshot use this exact layout, so applying a log record cannot drift
+    /// from decoding a snapshot.
     fn task_record(
         &mut self,
         id: &TaskId,
@@ -794,7 +595,6 @@ impl Writer {
         self.bytes(&bytes)
     }
 
-    /// The lifecycle state both document versions encode identically.
     fn operation_state(&mut self, state: &OperationState) -> Result<(), SnapshotCodecError> {
         match state {
             OperationState::Pending => self.u8(0),
@@ -900,28 +700,11 @@ impl<'a> Reader<'a> {
         let length = self.count()?;
         String::from_utf8(self.raw(length)?.to_vec()).map_err(|_| SnapshotCodecError::InvalidUtf8)
     }
-    fn task_id(&mut self) -> Result<TaskId, SnapshotCodecError> {
-        TaskId::new(self.string()?, self.u64()?).map_err(|_| SnapshotCodecError::InvalidTaskId)
-    }
-    fn optional_task(&mut self) -> Result<Option<TaskId>, SnapshotCodecError> {
-        match self.u8()? {
-            0 => Ok(None),
-            1 => Ok(Some(self.task_id()?)),
-            value => Err(SnapshotCodecError::InvalidTag(value)),
-        }
-    }
-    fn operation_id(&mut self) -> Result<OperationId, SnapshotCodecError> {
-        Ok(OperationId {
-            process_id: self.string()?,
-            task: TaskId::new(self.string()?, self.u64()?)
-                .map_err(|_| SnapshotCodecError::InvalidTaskId)?,
-            sequence: self.u64()?,
-        })
-    }
-    /// The V3 identity: the wire string rides along (the instance id as
-    /// rendered at write time) but the `TaskId` rebuilds from the node string
-    /// and the generation — the derivation is pure, so the two agree by
-    /// construction, and the read path never recomputes the digest.
+    /// Every identity carries the wire string (the instance id as rendered at
+    /// write time) next to the node string and the generation. The `TaskId`
+    /// rebuilds from the node string and the generation — the derivation is
+    /// pure, so the two agree by construction, and the read path never
+    /// recomputes the digest.
     fn wire_task_id(&mut self) -> Result<TaskId, SnapshotCodecError> {
         let _wire = self.string()?;
         TaskId::new(self.string()?, self.u64()?).map_err(|_| SnapshotCodecError::InvalidTaskId)
@@ -957,18 +740,6 @@ impl<'a> Reader<'a> {
             digest: self.string()?,
         })
     }
-    fn operation(&mut self) -> Result<OperationRecord, SnapshotCodecError> {
-        let id = self.operation_id()?;
-        let kind = decode_operation_kind(self.u8()?)?;
-        let revision = self.u64()?;
-        Ok(OperationRecord {
-            id,
-            kind,
-            state: self.operation_state()?,
-            revision,
-        })
-    }
-
     fn wire_operation(&mut self) -> Result<OperationRecord, SnapshotCodecError> {
         let id = self.wire_operation_id()?;
         let kind = decode_operation_kind(self.u8()?)?;
@@ -986,7 +757,7 @@ impl<'a> Reader<'a> {
         let model_node =
             NodeId::parse(self.string()?).map_err(|_| SnapshotCodecError::InvalidNodeId)?;
         let parent = self.wire_optional_task()?;
-        let predecessor_count = self.count_bounded(MIN_EXECUTION_ID_BYTES_V3)?;
+        let predecessor_count = self.count_bounded(MIN_WIRE_TASK_ID_BYTES)?;
         let mut predecessors = Vec::with_capacity(predecessor_count);
         for _ in 0..predecessor_count {
             predecessors.push(self.wire_task_id()?);
@@ -1019,7 +790,6 @@ impl<'a> Reader<'a> {
             .map_err(|error| SnapshotCodecError::InvalidOutbox(error.to_string()))
     }
 
-    /// The lifecycle state both document versions encode identically.
     fn operation_state(&mut self) -> Result<OperationState, SnapshotCodecError> {
         Ok(match self.u8()? {
             0 => OperationState::Pending,
@@ -1226,8 +996,8 @@ mod tests {
     #[test]
     fn round_trip_preserves_complete_domain_snapshot() {
         let source = snapshot();
-        let encoded = SnapshotCodecV3::encode(&source).unwrap();
-        assert_eq!(SnapshotCodecV3::decode(&encoded).unwrap(), source);
+        let encoded = SnapshotCodec::encode(&source).unwrap();
+        assert_eq!(SnapshotCodec::decode(&encoded).unwrap(), source);
     }
 
     #[test]
@@ -1248,51 +1018,47 @@ mod tests {
         reordered.variables = source.variables.clone();
         reordered.outbox = source.outbox.clone();
         assert_eq!(
-            SnapshotCodecV3::encode(&source).unwrap(),
-            SnapshotCodecV3::encode(&reordered).unwrap()
+            SnapshotCodec::encode(&source).unwrap(),
+            SnapshotCodec::encode(&reordered).unwrap()
         );
     }
 
     #[test]
     fn truncated_and_trailing_payloads_are_rejected() {
-        let encoded = SnapshotCodecV3::encode(&snapshot()).unwrap();
+        let encoded = SnapshotCodec::encode(&snapshot()).unwrap();
         for length in 0..encoded.len() {
-            assert!(SnapshotCodecV3::decode(&encoded[..length]).is_err());
+            assert!(SnapshotCodec::decode(&encoded[..length]).is_err());
         }
         let mut trailing = encoded;
         trailing.push(0);
         assert_eq!(
-            SnapshotCodecV3::decode(&trailing),
+            SnapshotCodec::decode(&trailing),
             Err(SnapshotCodecError::TrailingBytes)
         );
     }
 
     #[test]
     fn decoded_snapshot_passes_repository_validation_boundary() {
-        let decoded =
-            SnapshotCodecV3::decode(&SnapshotCodecV3::encode(&snapshot()).unwrap()).unwrap();
+        let decoded = SnapshotCodec::decode(&SnapshotCodec::encode(&snapshot()).unwrap()).unwrap();
         let mut repository = MemoryProcessRepository::default();
         repository.insert_for_test(decoded).unwrap();
         assert!(repository.load("p").unwrap().is_some());
     }
     #[test]
     fn impossible_task_count_is_rejected_before_allocation() {
-        let mut encoded = SnapshotCodecV3::encode(&snapshot()).unwrap();
+        let mut encoded = SnapshotCodec::encode(&snapshot()).unwrap();
         let process_length = usize::try_from(encoded_u32(&encoded, 8)).unwrap();
         let task_count_offset = 12 + process_length + 24;
         encoded[task_count_offset..task_count_offset + 4].copy_from_slice(&u32::MAX.to_be_bytes());
         assert_eq!(
-            SnapshotCodecV3::decode(&encoded),
+            SnapshotCodec::decode(&encoded),
             Err(SnapshotCodecError::Truncated)
         );
     }
-    /// The V3 golden (C5): the frozen wire format once the identity carries
-    /// its wire. The V2 golden this test replaced (286 bytes,
-    /// `26dc1279e7f4eddd825ee0c655877f26236ad360ba3ae62adcfac54168b7e693`)
-    /// is preserved one test down as the upcast anchor.
+    /// The frozen current wire format, where every identity carries its wire.
     #[test]
     fn snapshot_wire_format_matches_golden_fingerprint() {
-        let encoded = SnapshotCodecV3::encode(&snapshot()).unwrap();
+        let encoded = SnapshotCodec::encode(&snapshot()).unwrap();
         assert_eq!(encoded.len(), 502);
         assert_eq!(
             crate::scheduler::core::commit::aggregate::sha256_hex(&encoded),
@@ -1322,19 +1088,9 @@ mod tests {
         .unwrap()
     }
 
-    fn v2_header(process_id: &str) -> Writer {
+    fn snapshot_header(process_id: &str) -> Writer {
         let mut writer = Writer::default();
-        writer.raw(PAYLOAD_MAGIC);
-        writer.string(process_id).unwrap();
-        writer.u64(0);
-        writer.u64(0);
-        writer.u64(0);
-        writer
-    }
-
-    fn v3_header(process_id: &str) -> Writer {
-        let mut writer = Writer::default();
-        writer.raw(PAYLOAD_MAGIC_V3);
+        writer.raw(PAYLOAD_MAGIC_SNAPSHOT);
         writer.string(process_id).unwrap();
         writer.u64(0);
         writer.u64(0);
@@ -1344,121 +1100,37 @@ mod tests {
 
     fn log_header(process_id: &str, sequence: u64) -> Writer {
         let mut writer = Writer::default();
-        writer.raw(PAYLOAD_MAGIC_V4_LOG);
+        writer.raw(PAYLOAD_MAGIC_LOG);
         writer.string(process_id).unwrap();
         writer.u64(sequence);
         writer
     }
 
-    /// The V2 writer/reader pair still carries outbox records (the fixture
-    /// format predates the L8 log), and every duplicate a hostile payload can
-    /// express is rejected rather than silently overwriting a record.
+    /// The current snapshot codec carries outbox records, and every duplicate
+    /// a hostile payload can express is rejected rather than silently
+    /// overwriting a record.
     #[test]
-    fn v2_outbox_round_trips_and_duplicates_are_rejected() {
+    fn snapshot_outbox_round_trips_and_duplicates_are_rejected() {
         let mut source = snapshot();
         let record = outbox_record("p", "k");
         source.outbox.insert(record.id.clone(), record);
-        let encoded = SnapshotCodecV2::encode(&source).unwrap();
-        assert_eq!(SnapshotCodecV2::decode(&encoded).unwrap(), source);
+        let encoded = SnapshotCodec::encode(&source).unwrap();
+        assert_eq!(SnapshotCodec::decode(&encoded).unwrap(), source);
 
         let id = TaskId::new("dup", 0).unwrap();
         let task = task_snapshot("model-dup");
-        let mut duplicate_task = v2_header("p");
-        duplicate_task.count(2).unwrap();
-        for _ in 0..2 {
-            duplicate_task.task_id(&id).unwrap();
-            duplicate_task.string(task.model_node.as_str()).unwrap();
-            duplicate_task.optional_task(None).unwrap();
-            duplicate_task.count(0).unwrap();
-            duplicate_task.u8(task_state_tag(TaskState::Ready));
-            duplicate_task.u64(0);
-        }
-        assert_eq!(
-            SnapshotCodecV2::decode(&duplicate_task.bytes),
-            Err(SnapshotCodecError::DuplicateTask(id.clone()))
-        );
 
-        let mut duplicate_variable = v2_header("p");
-        duplicate_variable.count(0).unwrap();
-        duplicate_variable.count(2).unwrap();
-        for _ in 0..2 {
-            duplicate_variable.task_id(&id).unwrap();
-            duplicate_variable.string("name").unwrap();
-            duplicate_variable.string("value").unwrap();
-        }
-        assert_eq!(
-            SnapshotCodecV2::decode(&duplicate_variable.bytes),
-            Err(SnapshotCodecError::DuplicateVariable(
-                id.clone(),
-                "name".into()
-            ))
-        );
-
-        let operation_id = OperationId {
-            process_id: "p".into(),
-            task: id.clone(),
-            sequence: 3,
-        };
-        let operation = OperationRecord {
-            id: operation_id.clone(),
-            kind: OperationKind::ExecuteTask,
-            state: OperationState::Pending,
-            revision: 1,
-        };
-        let mut duplicate_operation = v2_header("p");
-        duplicate_operation.count(0).unwrap();
-        duplicate_operation.count(0).unwrap();
-        duplicate_operation.count(2).unwrap();
-        for _ in 0..2 {
-            duplicate_operation.operation(&operation).unwrap();
-        }
-        assert_eq!(
-            SnapshotCodecV2::decode(&duplicate_operation.bytes),
-            Err(SnapshotCodecError::DuplicateOperation(operation_id))
-        );
-
-        let duplicate = outbox_record("p", "same");
-        let bytes =
-            crate::scheduler::core::outbox::outbox_codec::OutboxCodec::encode(&duplicate).unwrap();
-        let mut duplicate_outbox = v2_header("p");
-        duplicate_outbox.count(0).unwrap();
-        duplicate_outbox.count(0).unwrap();
-        duplicate_outbox.count(0).unwrap();
-        duplicate_outbox.count(2).unwrap();
-        for _ in 0..2 {
-            duplicate_outbox.bytes(&bytes).unwrap();
-        }
-        assert_eq!(
-            SnapshotCodecV2::decode(&duplicate_outbox.bytes),
-            Err(SnapshotCodecError::DuplicateOutboxKey("same".into()))
-        );
-
-        let mut trailing = SnapshotCodecV2::encode(&snapshot()).unwrap();
-        trailing.push(0);
-        assert_eq!(
-            SnapshotCodecV2::decode(&trailing),
-            Err(SnapshotCodecError::TrailingBytes)
-        );
-    }
-
-    /// The V3 reader applies the same duplicate checks to the wire-shaped
-    /// records a committed snapshot can contain.
-    #[test]
-    fn v3_duplicate_records_are_rejected() {
-        let id = TaskId::new("dup", 0).unwrap();
-        let task = task_snapshot("model-dup");
-
-        let mut duplicate_task = v3_header("p");
+        let mut duplicate_task = snapshot_header("p");
         duplicate_task.count(2).unwrap();
         for _ in 0..2 {
             duplicate_task.task_record(&id, &task, "p").unwrap();
         }
         assert_eq!(
-            SnapshotCodecV3::decode(&duplicate_task.bytes),
+            SnapshotCodec::decode(&duplicate_task.bytes),
             Err(SnapshotCodecError::DuplicateTask(id.clone()))
         );
 
-        let mut duplicate_variable = v3_header("p");
+        let mut duplicate_variable = snapshot_header("p");
         duplicate_variable.count(0).unwrap();
         duplicate_variable.count(2).unwrap();
         for _ in 0..2 {
@@ -1467,7 +1139,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            SnapshotCodecV3::decode(&duplicate_variable.bytes),
+            SnapshotCodec::decode(&duplicate_variable.bytes),
             Err(SnapshotCodecError::DuplicateVariable(
                 id.clone(),
                 "name".into()
@@ -1485,7 +1157,7 @@ mod tests {
             state: OperationState::Pending,
             revision: 1,
         };
-        let mut duplicate_operation = v3_header("p");
+        let mut duplicate_operation = snapshot_header("p");
         duplicate_operation.count(0).unwrap();
         duplicate_operation.count(0).unwrap();
         duplicate_operation.count(2).unwrap();
@@ -1493,12 +1165,12 @@ mod tests {
             duplicate_operation.wire_operation(&operation).unwrap();
         }
         assert_eq!(
-            SnapshotCodecV3::decode(&duplicate_operation.bytes),
+            SnapshotCodec::decode(&duplicate_operation.bytes),
             Err(SnapshotCodecError::DuplicateOperation(operation_id))
         );
 
         let duplicate = outbox_record("p", "same");
-        let mut duplicate_outbox = v3_header("p");
+        let mut duplicate_outbox = snapshot_header("p");
         duplicate_outbox.count(0).unwrap();
         duplicate_outbox.count(0).unwrap();
         duplicate_outbox.count(0).unwrap();
@@ -1507,7 +1179,7 @@ mod tests {
             duplicate_outbox.outbox_record(&duplicate).unwrap();
         }
         assert_eq!(
-            SnapshotCodecV3::decode(&duplicate_outbox.bytes),
+            SnapshotCodec::decode(&duplicate_outbox.bytes),
             Err(SnapshotCodecError::DuplicateOutboxKey("same".into()))
         );
     }
@@ -1575,34 +1247,34 @@ mod tests {
     /// window cannot be persisted or loaded.
     #[test]
     fn head_codec_rejects_invalid_windows_and_documents() {
-        let empty_process = SnapshotCodecV4::encode_head(&HeadPayload {
+        let empty_process = SnapshotCodec::encode_head(&HeadPayload {
             process_id: "   ".into(),
             ..head(0, 0)
         })
         .unwrap_err()
         .to_string();
         assert!(empty_process.contains("empty process id"));
-        let inverted_window = SnapshotCodecV4::encode_head(&head(2, 1))
+        let inverted_window = SnapshotCodec::encode_head(&head(2, 1))
             .unwrap_err()
             .to_string();
         assert!(inverted_window.contains("inverted"));
 
-        let mut invalid_magic = SnapshotCodecV4::encode_head(&head(0, 2)).unwrap();
+        let mut invalid_magic = SnapshotCodec::encode_head(&head(0, 2)).unwrap();
         invalid_magic[0] ^= 0xff;
         assert_eq!(
-            SnapshotCodecV4::decode_head(&invalid_magic),
+            SnapshotCodec::decode_head(&invalid_magic),
             Err(SnapshotCodecError::InvalidMagic)
         );
 
-        let mut trailing = SnapshotCodecV4::encode_head(&head(0, 2)).unwrap();
+        let mut trailing = SnapshotCodec::encode_head(&head(0, 2)).unwrap();
         trailing.push(0);
         assert_eq!(
-            SnapshotCodecV4::decode_head(&trailing),
+            SnapshotCodec::decode_head(&trailing),
             Err(SnapshotCodecError::TrailingBytes)
         );
 
         let mut empty = Writer::default();
-        empty.raw(PAYLOAD_MAGIC_V4_HEAD);
+        empty.raw(PAYLOAD_MAGIC_HEAD);
         empty.string("").unwrap();
         empty.u64(0);
         empty.u64(0);
@@ -1610,13 +1282,13 @@ mod tests {
         empty.u64(0);
         empty.u64(0);
         empty.u64(0);
-        let empty_process = SnapshotCodecV4::decode_head(&empty.bytes)
+        let empty_process = SnapshotCodec::decode_head(&empty.bytes)
             .unwrap_err()
             .to_string();
         assert!(empty_process.contains("empty process id"));
 
         let mut inverted = Writer::default();
-        inverted.raw(PAYLOAD_MAGIC_V4_HEAD);
+        inverted.raw(PAYLOAD_MAGIC_HEAD);
         inverted.string("p").unwrap();
         inverted.u64(0);
         inverted.u64(0);
@@ -1624,7 +1296,7 @@ mod tests {
         inverted.u64(0);
         inverted.u64(2);
         inverted.u64(1);
-        let inverted_window = SnapshotCodecV4::decode_head(&inverted.bytes)
+        let inverted_window = SnapshotCodec::decode_head(&inverted.bytes)
             .unwrap_err()
             .to_string();
         assert!(inverted_window.contains("inverted"));
@@ -1655,17 +1327,17 @@ mod tests {
 
     #[test]
     fn base_codec_rejects_foreign_magic_and_trailing_bytes() {
-        let mut encoded = SnapshotCodecV4::encode_base(&snapshot(), 3).unwrap();
+        let mut encoded = SnapshotCodec::encode_base(&snapshot(), 3).unwrap();
         encoded[0] ^= 0xff;
         assert_eq!(
-            SnapshotCodecV4::decode_base(&encoded),
+            SnapshotCodec::decode_base(&encoded),
             Err(SnapshotCodecError::InvalidMagic)
         );
 
-        let mut trailing = SnapshotCodecV4::encode_base(&snapshot(), 3).unwrap();
+        let mut trailing = SnapshotCodec::encode_base(&snapshot(), 3).unwrap();
         trailing.push(0);
         assert_eq!(
-            SnapshotCodecV4::decode_base(&trailing),
+            SnapshotCodec::decode_base(&trailing),
             Err(SnapshotCodecError::TrailingBytes)
         );
     }
@@ -1682,11 +1354,10 @@ mod tests {
             outbox: source.outbox.keys().cloned().collect(),
         };
         let mut invalid_magic =
-            SnapshotCodecV4::encode_log(&LogPayload::collect(&source, 0, &changes).unwrap())
-                .unwrap();
+            SnapshotCodec::encode_log(&LogPayload::collect(&source, 0, &changes).unwrap()).unwrap();
         invalid_magic[0] ^= 0xff;
         assert_eq!(
-            SnapshotCodecV4::decode_log(&invalid_magic),
+            SnapshotCodec::decode_log(&invalid_magic),
             Err(SnapshotCodecError::InvalidMagic)
         );
 
@@ -1698,7 +1369,7 @@ mod tests {
             duplicate_task.task_record(&id, &task, "p").unwrap();
         }
         assert_eq!(
-            SnapshotCodecV4::decode_log(&duplicate_task.bytes),
+            SnapshotCodec::decode_log(&duplicate_task.bytes),
             Err(SnapshotCodecError::DuplicateTask(id.clone()))
         );
 
@@ -1711,7 +1382,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            SnapshotCodecV4::decode_log(&duplicate_variable.bytes),
+            SnapshotCodec::decode_log(&duplicate_variable.bytes),
             Err(SnapshotCodecError::DuplicateVariable(
                 id.clone(),
                 "name".into()
@@ -1737,7 +1408,7 @@ mod tests {
             duplicate_operation.wire_operation(&operation).unwrap();
         }
         assert_eq!(
-            SnapshotCodecV4::decode_log(&duplicate_operation.bytes),
+            SnapshotCodec::decode_log(&duplicate_operation.bytes),
             Err(SnapshotCodecError::DuplicateOperation(operation_id))
         );
 
@@ -1751,16 +1422,15 @@ mod tests {
             duplicate_outbox.outbox_record(&duplicate).unwrap();
         }
         assert_eq!(
-            SnapshotCodecV4::decode_log(&duplicate_outbox.bytes),
+            SnapshotCodec::decode_log(&duplicate_outbox.bytes),
             Err(SnapshotCodecError::DuplicateOutboxKey("same".into()))
         );
 
         let mut trailing =
-            SnapshotCodecV4::encode_log(&LogPayload::collect(&source, 0, &changes).unwrap())
-                .unwrap();
+            SnapshotCodec::encode_log(&LogPayload::collect(&source, 0, &changes).unwrap()).unwrap();
         trailing.push(0);
         assert_eq!(
-            SnapshotCodecV4::decode_log(&trailing),
+            SnapshotCodec::decode_log(&trailing),
             Err(SnapshotCodecError::TrailingBytes)
         );
     }
@@ -1849,8 +1519,8 @@ mod tests {
                 },
             );
         }
-        let encoded = SnapshotCodecV3::encode(&source).unwrap();
-        assert_eq!(SnapshotCodecV3::decode(&encoded).unwrap(), source);
+        let encoded = SnapshotCodec::encode(&source).unwrap();
+        assert_eq!(SnapshotCodec::decode(&encoded).unwrap(), source);
     }
 
     /// Unknown tags are refused by every tagged reader instead of being mapped
@@ -1882,10 +1552,6 @@ mod tests {
         );
 
         assert_eq!(
-            Reader::new(&[2]).optional_task(),
-            Err(SnapshotCodecError::InvalidTag(2))
-        );
-        assert_eq!(
             Reader::new(&[2]).wire_optional_task(),
             Err(SnapshotCodecError::InvalidTag(2))
         );
@@ -1907,26 +1573,6 @@ mod tests {
             SnapshotCodecError::InvalidMagic
                 .to_string()
                 .contains("snapshot codec error")
-        );
-    }
-
-    /// The upcast anchor: the V2 bytes are exactly what the pre-C5 kernel
-    /// wrote (the old golden, unchanged), the V2 reader still loads them, and
-    /// the V3 reader refuses them only by magic — which is what
-    /// `ProcessDocumentCodec::decode` falls back on (document.rs).
-    #[test]
-    fn v2_documents_still_decode() {
-        let source = snapshot();
-        let encoded = SnapshotCodecV2::encode(&source).unwrap();
-        assert_eq!(encoded.len(), 286);
-        assert_eq!(
-            crate::scheduler::core::commit::aggregate::sha256_hex(&encoded),
-            "26dc1279e7f4eddd825ee0c655877f26236ad360ba3ae62adcfac54168b7e693"
-        );
-        assert_eq!(SnapshotCodecV2::decode(&encoded).unwrap(), source);
-        assert_eq!(
-            SnapshotCodecV3::decode(&encoded),
-            Err(SnapshotCodecError::InvalidMagic)
         );
     }
 }

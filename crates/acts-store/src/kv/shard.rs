@@ -63,11 +63,10 @@
 //! latch so producers stop admitting new work before a second unbounded queue
 //! forms.
 
-use crate::pressure::WriteGate;
-use acts::{
-    ActError, KvStore, Result, STABLE_READ_ATTEMPTS, ScanOperation, ScanOptions, StorageUsage,
-    StoreBatchOp, StoreGuard, StoreView,
-};
+use crate::error::{Result, StoreError};
+use crate::kv::pressure::WriteGate;
+use crate::kv::{KvStore, ScanOperation, ScanOptions, StoreBatchOp, StoreGuard};
+use crate::storage::{STABLE_READ_ATTEMPTS, StorageUsage, StoreView};
 use futures::future::join_all;
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, HashMap};
@@ -553,7 +552,7 @@ impl Inner {
                         .cached_pid(&collection, &id)
                         .or_else(|| sibling_pid.get(&cache).cloned())
                         .ok_or_else(|| {
-                            ActError::Store(format!(
+                            StoreError::Store(format!(
                                 "sharded batch cannot route {key:?}: the row is absent from the \
                                  id cache and no sibling pid index or pid value names its process"
                             ))
@@ -564,7 +563,7 @@ impl Inner {
             };
             match target {
                 Some(existing) if existing != shard => {
-                    return Err(ActError::Store(format!(
+                    return Err(StoreError::Store(format!(
                         "sharded store cannot commit one batch across physical shards \
                          (shard {existing} and shard {shard}): the batch's keys must share one \
                          process or all be non-process keys. Run ShardedStore::rebalance after a \
@@ -575,8 +574,9 @@ impl Inner {
                 None => target = Some(shard),
             }
         }
-        target
-            .ok_or_else(|| ActError::Store("sharded store cannot route an empty batch".to_string()))
+        target.ok_or_else(|| {
+            StoreError::Store("sharded store cannot route an empty batch".to_string())
+        })
     }
 
     async fn read_one(&self, key: &str) -> Result<Option<Vec<u8>>> {
@@ -670,12 +670,12 @@ impl ShardedStore {
         let mut ids = HashMap::new();
         for shard in &shards {
             if shard.id.is_empty() {
-                return Err(ActError::Config(
+                return Err(StoreError::Config(
                     "a sharded store needs a non-empty shard id".to_string(),
                 ));
             }
             if ids.insert(shard.id.clone(), ()).is_some() {
-                return Err(ActError::Config(format!(
+                return Err(StoreError::Config(format!(
                     "duplicate shard id {:?}: ids are the ring identity and must be unique",
                     shard.id
                 )));
@@ -687,7 +687,7 @@ impl ShardedStore {
             .filter_map(|(index, shard)| (shard.role == ShardRole::Active).then_some(index))
             .collect();
         if active.is_empty() {
-            return Err(ActError::Config(
+            return Err(StoreError::Config(
                 "a sharded store needs at least one active shard".to_string(),
             ));
         }
@@ -882,7 +882,7 @@ impl KvStore for ShardedStore {
         self.inner.learn_pid(key, &value);
         let index = match classify_key(key) {
             KeyRoute::Data { .. } => self.inner.route_key(key).ok_or_else(|| {
-                ActError::Store(format!(
+                StoreError::Store(format!(
                     "sharded put cannot route {key:?}: the row carries no pid and no sibling \
                      index row has taught the id cache its process"
                 ))
@@ -946,7 +946,7 @@ impl KvStore for ShardedStore {
             }
             tokio::task::yield_now().await;
         }
-        Err(ActError::Store(format!(
+        Err(StoreError::Store(format!(
             "sharded store keys did not stay stable across {STABLE_READ_ATTEMPTS} samples"
         )))
     }
@@ -995,7 +995,7 @@ impl KvStore for ShardedStore {
             }
             tokio::task::yield_now().await;
         }
-        Err(ActError::Store(format!(
+        Err(StoreError::Store(format!(
             "sharded store view did not reach one stable version across \
              {STABLE_READ_ATTEMPTS} samples"
         )))

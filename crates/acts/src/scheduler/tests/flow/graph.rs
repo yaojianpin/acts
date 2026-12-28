@@ -14,8 +14,11 @@
 use serde_json::json;
 use serial_test::serial;
 
+#[cfg(feature = "assign")]
+use crate::Principal;
+
 use crate::{
-    MessageState, Principal, Step, Vars, Workflow,
+    MessageState, Step, Vars, Workflow,
     event::EventAction,
     scheduler::core::model::task_graph::TaskState,
     utils::test::{USES_IRQ, USES_MSG, USES_PARALLEL},

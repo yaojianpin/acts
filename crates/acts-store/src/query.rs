@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
+use std::cmp::Ordering;
 use std::str::FromStr;
 
-use crate::ActError;
+use crate::StoreError;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Query {
@@ -271,28 +272,141 @@ impl FromStr for OrderBy {
 }
 
 impl TryFrom<JsonValue> for Query {
-    type Error = ActError;
+    type Error = StoreError;
     fn try_from(value: JsonValue) -> Result<Self, Self::Error> {
-        serde_json::from_value(value).map_err(|err| ActError::Convert(err.to_string()))
+        serde_json::from_value(value).map_err(|err| StoreError::Convert(err.to_string()))
     }
 }
 
 impl TryFrom<Query> for JsonValue {
-    type Error = ActError;
+    type Error = StoreError;
     fn try_from(value: Query) -> Result<Self, Self::Error> {
-        serde_json::to_value(value).map_err(|err| ActError::Convert(err.to_string()))
+        serde_json::to_value(value).map_err(|err| StoreError::Convert(err.to_string()))
     }
+}
+
+impl Expr {
+    pub fn op(&self, l: &JsonValue, r: &JsonValue) -> bool {
+        match &self.op {
+            ExprOp::EQ => l == r,
+            ExprOp::NE => l != r,
+            ExprOp::LT => {
+                if let (JsonValue::Number(v1), JsonValue::Number(v2)) = (l, r) {
+                    return cmp_order_numbers(v1, v2) == Ordering::Less;
+                }
+                false
+            }
+            ExprOp::LE => {
+                if let (JsonValue::Number(v1), JsonValue::Number(v2)) = (l, r) {
+                    return cmp_order_numbers(v1, v2) != Ordering::Greater;
+                }
+                false
+            }
+            ExprOp::GT => {
+                if let (JsonValue::Number(v1), JsonValue::Number(v2)) = (l, r) {
+                    return cmp_order_numbers(v1, v2) == Ordering::Greater;
+                }
+                false
+            }
+            ExprOp::GE => {
+                if let (JsonValue::Number(v1), JsonValue::Number(v2)) = (l, r) {
+                    return cmp_order_numbers(v1, v2) != Ordering::Less;
+                }
+                false
+            }
+            ExprOp::Match => {
+                let l_str: String = match l {
+                    JsonValue::String(v) => v.clone(),
+                    other => other.to_string(),
+                };
+                let r_str: String = match r {
+                    JsonValue::String(v) => v.clone(),
+                    other => other.to_string(),
+                };
+                l_str.contains(&r_str)
+            }
+            ExprOp::Between => {
+                let arr = match r.as_array() {
+                    Some(a) if a.len() >= 2 => a,
+                    _ => return false,
+                };
+                cmp_json_val(l, &arr[0]) != Ordering::Less
+                    && cmp_json_val(l, &arr[1]) != Ordering::Greater
+            }
+            ExprOp::In => {
+                let arr = match r.as_array() {
+                    Some(a) => a,
+                    None => return false,
+                };
+                arr.iter().any(|v| cmp_json_val(l, v) == Ordering::Equal)
+            }
+        }
+    }
+}
+
+pub(crate) fn cmp_json_val(a: &JsonValue, b: &JsonValue) -> Ordering {
+    if let (JsonValue::Number(na), JsonValue::Number(nb)) = (a, b) {
+        cmp_order_numbers(na, nb)
+    } else {
+        a.to_string().cmp(&b.to_string())
+    }
+}
+
+pub(crate) fn cmp_order_docs(a: &JsonValue, b: &JsonValue, order_by: &[OrderBy]) -> Ordering {
+    let mut ret = Ordering::Equal;
+    for ob in order_by {
+        let av = a.get(&ob.field).filter(|v| !v.is_null());
+        let bv = b.get(&ob.field).filter(|v| !v.is_null());
+        let mut cmp = match (av, bv) {
+            (Some(av), Some(bv)) => cmp_order_values(av, bv),
+            (Some(_), None) => Ordering::Greater,
+            (None, Some(_)) => Ordering::Less,
+            (None, None) => Ordering::Equal,
+        };
+        if ob.order == Sort::Desc {
+            cmp = cmp.reverse();
+        }
+        ret = ret.then(cmp);
+    }
+    ret
+}
+
+fn cmp_order_values(a: &JsonValue, b: &JsonValue) -> Ordering {
+    match (a, b) {
+        (JsonValue::Number(na), JsonValue::Number(nb)) => cmp_order_numbers(na, nb),
+        _ => a.to_string().cmp(&b.to_string()),
+    }
+}
+
+pub(crate) fn cmp_order_numbers(a: &serde_json::Number, b: &serde_json::Number) -> Ordering {
+    if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
+        return x.cmp(&y);
+    }
+    if let (Some(x), Some(y)) = (a.as_u64(), b.as_u64()) {
+        return x.cmp(&y);
+    }
+    if let (Some(x), Some(y)) = (a.as_i64(), b.as_u64()) {
+        return if x < 0 {
+            Ordering::Less
+        } else {
+            (x as u64).cmp(&y)
+        };
+    }
+    if let (Some(x), Some(y)) = (a.as_u64(), b.as_i64()) {
+        return if y < 0 {
+            Ordering::Greater
+        } else {
+            x.cmp(&(y as u64))
+        };
+    }
+    let fa = a.as_f64().unwrap_or_default();
+    let fb = b.as_f64().unwrap_or_default();
+    fa.partial_cmp(&fb).unwrap_or(Ordering::Equal)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Expr;
-    #[cfg(feature = "delivery")]
-    use crate::store::DeliveryStatus;
-    use crate::{
-        query::{OrderBy, Sort},
-        store::ExprOp,
-    };
+    use super::{Expr, ExprOp, OrderBy, Sort};
     use serde_json::json;
 
     #[test]
@@ -373,14 +487,6 @@ mod tests {
         assert_eq!(expr.key(), "a");
         assert_eq!(expr.value(), &json!(5));
         assert_eq!(expr.op, ExprOp::GE);
-    }
-
-    #[cfg(feature = "delivery")]
-    #[test]
-    fn store_query_expr_enum() {
-        let expr = Expr::eq("a", DeliveryStatus::Acked);
-        assert_eq!(expr.key(), "a");
-        assert_eq!(expr.value(), &json!(DeliveryStatus::Acked));
     }
 
     #[test]
@@ -522,6 +628,6 @@ mod tests {
         assert_eq!(restored.order_by[0].order, Sort::Desc);
 
         let err = Query::try_from(json!("nope")).unwrap_err();
-        assert!(matches!(err, crate::ActError::Convert(_)));
+        assert!(matches!(err, crate::StoreError::Convert(_)));
     }
 }

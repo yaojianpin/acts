@@ -51,6 +51,15 @@ async-stream = { version = "0.3.6" }
 # serialization / configuration
 serde = "1.0.219"
 serde_json = "1.0.140"
+# SQL backend of `acts-store`: SeaORM 2.0.0-rc.38 is the last release line
+# compatible with the workspace MSRV (2.0.4 raised it to 1.94) and it already
+# shares the workspace's strum 0.28 / sqlx 0.8 generation.
+sea-orm = { version = "=2.0.0-rc.38", default-features = false, features = [
+    "macros",
+    "with-json",
+    "runtime-tokio-rustls",
+] }
+tokio-util = "0.7.18"
 # The UI data-source fetcher (`plugins/acts-plugin-ui`) shares the http
 # package's client; the features union must cover both users.
 reqwest = { version = "0.12.18", features = ["rustls-tls", "json", "stream"] }

@@ -9,7 +9,7 @@
 //! - a write takes one permit before it enters the backend, so at most
 //!   `capacity` writes are in flight per physical database;
 //! - while every permit is held (or a writer is queued for one), the gate
-//!   reports saturated, which [`KvStore::saturated`](acts::KvStore::saturated)
+//!   reports saturated, which `KvStore::saturated`
 //!   exposes to the engine's writer.
 //!
 //! Waiting is deliberate: engine writes that are already admitted have to be
@@ -23,7 +23,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use acts::{ActError, Result};
+use crate::error::{Result, StoreError};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// A bounded write pipeline for one physical database.
@@ -57,7 +57,7 @@ impl WriteGate {
         self.waiters.fetch_sub(1, Ordering::AcqRel);
         permit
             .map(|permit| WritePermit { _permit: permit })
-            .map_err(|_| ActError::Store("store write gate is closed".to_string()))
+            .map_err(|_| StoreError::Store("store write gate is closed".to_string()))
     }
 
     /// Whether a new write would have to wait for a slot. A gate is saturated

@@ -63,7 +63,6 @@ wildcards = "deny"
 
 skip = [
     { crate = "base64@0.22.1", reason = "async-nats 0.52, tonic 0.14 and sqlx-postgres 0.8 are on base64 0.22; acts-package-http 0.23 and bashkit's archive/byte builtins use 0.23" },
-    { crate = "blake2@0.10.6", reason = "argon2 0.5.3 — the ACL's password KDF — is on the RustCrypto 0.10 line; bashkit 0.20's checksum builtins use blake2 0.11" },
     { crate = "block-buffer@0.10.4", reason = "digest 0.10.7, which sha2 0.10.9 (acts' token hashing) and hmac 0.12.1 (sqlx-postgres) remain on" },
     { crate = "core-foundation@0.9.4", reason = "system-configuration 0.7 (hyper-util) is still on 0.9 while security-framework 3 uses 0.10; macOS-only" },
     { crate = "cpufeatures@0.2.17", reason = "sha2 0.10 and blake2 0.10.6 (argon2) pin cpufeatures 0.2, chacha20 0.10 needs 0.3" },
@@ -74,6 +73,7 @@ skip = [
     { crate = "getrandom@0.3.4", reason = "ahash 0.8 and rand_core 0.9 (rand 0.9/0.10) resolve 0.3" },
     { crate = "hashbrown@0.14.5", reason = "dashmap 6.2" },
     { crate = "hashbrown@0.15.5", reason = "hashlink 0.10, petgraph 0.8 and sqlx-core 0.8" },
+    { crate = "itertools@0.13.0", reason = "bindgen 0.72 (the librocksdb-sys build dependency) is still on itertools 0.13; sea-orm 2.0-rc.38 and criterion 0.8 use 0.14" },
     { crate = "hmac@0.12.1", reason = "sqlx-postgres 0.8 through hkdf 0.12; bashkit's checksum builtins use hmac 0.13" },
     { crate = "md-5@0.10.6", reason = "sqlx-postgres 0.8; bashkit's md5sum builtin uses md-5 0.11" },
     { crate = "parking_lot@0.11.2", reason = "sled 0.34 has not moved past parking_lot 0.11" },

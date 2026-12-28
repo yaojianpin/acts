@@ -26,25 +26,20 @@ use crate::{
         },
         durable::{
             document_store::{
-                DocumentGuard, DocumentMutation, DocumentRepositoryError, InstallWrite,
-                LoadedProcess, OUTBOX_INDEX_KEY_PREFIX, PROCESS_KEY_PREFIX, READY_INDEX_KEY_PREFIX,
-                RECOVERY_INDEX_KEY_PREFIX, ReplaceWrite, build_create_transaction,
-                build_migration_transaction, build_orphan_reclaim_transaction,
+                DocumentRepositoryError, InstallWrite, LoadedProcess, OUTBOX_INDEX_KEY_PREFIX,
+                PROCESS_KEY_PREFIX, READY_INDEX_KEY_PREFIX, RECOVERY_INDEX_KEY_PREFIX,
+                ReplaceWrite, build_create_transaction, build_orphan_reclaim_transaction,
                 build_outbox_confirm_transaction, build_reclaim_transaction,
                 build_repair_transaction, build_replace_transaction, decode_loaded_process,
                 decode_loaded_process_for_repair, decode_process_key, decode_process_key_under,
-                install_migration, loaded_after_write, outbox_index_document, outbox_index_key,
-                process_base_key, process_key, process_log_prefix, ready_index_key,
-                recovery_entries, recovery_entry_process_prefix, recovery_index_document,
-                recovery_index_key,
+                loaded_after_write, outbox_index_document, outbox_index_key, process_base_key,
+                process_key, process_log_prefix, ready_index_key, recovery_entries,
+                recovery_entry_process_prefix, recovery_index_document, recovery_index_key,
             },
             snapshot_codec::LogChanges,
         },
     },
-    store::{
-        KvStore, STABLE_READ_ATTEMPTS, ScanOperation, ScanOptions, StoreBatchOp, StoreGuard,
-        StoreView,
-    },
+    store::{DocumentGuard, DocumentMutation, DocumentStore},
 };
 
 use std::collections::HashMap;
@@ -70,187 +65,11 @@ const LOAD_ATTEMPTS: usize = 64;
 /// would only multiply the cost of a store that keeps refusing.
 const CAS_ATTEMPTS: usize = 8;
 
-#[async_trait::async_trait]
-pub(crate) trait AsyncDocumentStore: Send + Sync {
-    async fn read_many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, ActError>;
-
-    /// Return a stable key-ordered snapshot under `prefix`.
-    async fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, ActError>;
-
-    /// Return the key-ordered entries under `prefix` inside the half-open
-    /// range `[lower, upper)`. An absent bound is unrestricted on that side.
-    /// Paging uses this so a page resumes at its cursor instead of rescanning
-    /// the documents before it.
-    async fn scan_range(
-        &self,
-        prefix: &str,
-        lower: Option<&str>,
-        upper: Option<&str>,
-    ) -> Result<Vec<(String, Vec<u8>)>, ActError>;
-
-    /// Read `keys` as one committed version — the cheap half of
-    /// [`Self::read_view`], for validating a cached aggregate against the
-    /// documents it was decoded from. Log entries cannot change under one head
-    /// (any commit installs a new head), so a cache hit needs no prefix scan.
-    async fn read_stable(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, ActError> {
-        for _ in 0..STABLE_READ_ATTEMPTS {
-            let before = self.read_many(keys).await?;
-            let after = self.read_many(keys).await?;
-            if before == after {
-                return Ok(before);
-            }
-            tokio::task::yield_now().await;
-        }
-        Err(ActError::Store(format!(
-            "document keys did not reach one stable version across \
-             {STABLE_READ_ATTEMPTS} samples"
-        )))
-    }
-
-    /// Read `keys` and every entry under `prefix` as one committed version.
-    ///
-    /// This is the read a document family is reassembled from: its head, base,
-    /// log window and derived indexes are one [`KvStore::batch`] write, so a
-    /// view that mixes two versions would make an intact family look corrupt.
-    ///
-    /// The default samples the keys around the prefix scan and repeats until
-    /// the samples agree — the head is the version token, and it changes on
-    /// every commit. A store that can serve a native snapshot overrides this
-    /// (see [`KvDocumentStore`]); exhausting
-    /// [`STABLE_READ_ATTEMPTS`] is an error the caller may retry, never a
-    /// corruption verdict.
-    async fn read_view(&self, keys: &[String], prefix: &str) -> Result<StoreView, ActError> {
-        for _ in 0..STABLE_READ_ATTEMPTS {
-            let before = self.read_many(keys).await?;
-            let entries = self.scan_prefix(prefix).await?;
-            let after = self.read_many(keys).await?;
-            if before == after {
-                // The view promises key order even from a store whose scan
-                // promises none.
-                let mut entries: Vec<(String, Vec<u8>)> = entries
-                    .into_iter()
-                    .filter(|(key, _)| key.starts_with(prefix))
-                    .collect();
-                entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-                return Ok(StoreView {
-                    values: before,
-                    entries,
-                });
-            }
-            tokio::task::yield_now().await;
-        }
-        Err(ActError::Store(format!(
-            "document view did not reach one stable version across \
-             {STABLE_READ_ATTEMPTS} samples"
-        )))
-    }
-
-    /// Apply every mutation atomically if and only if all guards still match.
-    /// `Ok(false)` means no mutation became visible.
-    async fn atomic_batch(
-        &self,
-        guards: &[DocumentGuard],
-        mutations: &[DocumentMutation],
-    ) -> Result<bool, ActError>;
-}
-
-/// Zero-blocking adapter from the engine's async storage contract to the
-/// kernel's async document port.
-pub(crate) struct KvDocumentStore {
-    inner: Arc<dyn KvStore>,
-}
-
-impl KvDocumentStore {
-    pub(crate) fn new(inner: Arc<dyn KvStore>) -> Self {
-        Self { inner }
-    }
-}
-
-#[async_trait::async_trait]
-impl AsyncDocumentStore for KvDocumentStore {
-    async fn read_many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, ActError> {
-        self.inner.many(keys).await
-    }
-
-    async fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, ActError> {
-        let mut entries = self
-            .inner
-            .scan_prefix(
-                prefix,
-                ScanOptions::new(ScanOperation::Eq, prefix.to_owned(), false),
-            )
-            .await?;
-        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        Ok(entries)
-    }
-
-    async fn scan_range(
-        &self,
-        prefix: &str,
-        lower: Option<&str>,
-        upper: Option<&str>,
-    ) -> Result<Vec<(String, Vec<u8>)>, ActError> {
-        let mut entries = self
-            .inner
-            .scan_prefix(
-                prefix,
-                ScanOptions::new(
-                    ScanOperation::Range {
-                        lower: lower.map(str::to_owned),
-                        upper: upper.map(str::to_owned),
-                    },
-                    prefix.to_owned(),
-                    false,
-                ),
-            )
-            .await?;
-        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        Ok(entries)
-    }
-
-    /// The backend's native snapshot when it has one (memory, sled, SQLite,
-    /// Postgres all do); the trait's sampling default otherwise.
-    async fn read_stable(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, ActError> {
-        self.inner.read_stable(keys).await
-    }
-
-    /// The backend's native snapshot when it has one (memory, sled, SQLite,
-    /// Postgres all do); the trait's sampling default otherwise.
-    async fn read_view(&self, keys: &[String], prefix: &str) -> Result<StoreView, ActError> {
-        self.inner.read_view(keys, prefix).await
-    }
-
-    async fn atomic_batch(
-        &self,
-        guards: &[DocumentGuard],
-        mutations: &[DocumentMutation],
-    ) -> Result<bool, ActError> {
-        let guards = guards
-            .iter()
-            .map(|guard| StoreGuard {
-                key: guard.key.clone(),
-                expected: guard.expected.clone(),
-            })
-            .collect::<Vec<_>>();
-        let mutations = mutations
-            .iter()
-            .map(|mutation| match mutation {
-                DocumentMutation::Put { key, value } => StoreBatchOp::Put {
-                    key: key.clone(),
-                    value: value.clone(),
-                },
-                DocumentMutation::Delete { key } => StoreBatchOp::Delete { key: key.clone() },
-            })
-            .collect::<Vec<_>>();
-        self.inner.batch(&mutations, &guards).await
-    }
-}
-
 /// Async aggregate repository for production I/O. It batch-loads the aggregate
 /// and both derived indexes in one round trip, then delegates all integrity
 /// checks to the same decoder used by the deterministic synchronous repository.
 pub(crate) struct AsyncProcessRepository {
-    store: Arc<dyn AsyncDocumentStore>,
+    store: Arc<dyn DocumentStore>,
     /// The last aggregate decoded per process, keyed by pid and validated by
     /// the exact head bytes before use (see [`Self::load`]).
     ///
@@ -300,7 +119,7 @@ pub(crate) struct ObservedLoads {
 const LOAD_CACHE_CAP: usize = 64;
 
 impl AsyncProcessRepository {
-    pub(crate) fn new(store: Arc<dyn AsyncDocumentStore>) -> Self {
+    pub(crate) fn new(store: Arc<dyn DocumentStore>) -> Self {
         Self {
             store,
             cached: parking_lot::Mutex::new(HashMap::new()),
@@ -1473,39 +1292,10 @@ impl AsyncProcessRepository {
         Err(AsyncRepositoryError::Conflict(process_id.to_string()))
     }
 
-    /// Upgrade a legacy whole-snapshot aggregate to the L8 family. A store
-    /// write failure is not fatal to reads: the caller keeps serving the
-    /// legacy snapshot and the next load retries. A guard loss means another
-    /// load migrated first, so the caller re-reads.
-    async fn migrate_legacy(
-        &self,
-        loaded: LoadedProcess,
-    ) -> Result<MigrationOutcome, AsyncRepositoryError> {
-        let (transaction, head, base) = build_migration_transaction(&loaded)?;
-        match self
-            .store
-            .atomic_batch(transaction.guards(), transaction.mutations())
-            .await
-        {
-            Ok(true) => Ok(MigrationOutcome::Migrated(install_migration(
-                loaded, head, base,
-            ))),
-            Ok(false) => Ok(MigrationOutcome::Conflict),
-            Err(error) => {
-                tracing::warn!(
-                    process_id = loaded.snapshot.process_id,
-                    error = %error,
-                    "legacy aggregate migration failed; keeping the legacy document readable"
-                );
-                Ok(MigrationOutcome::Failed(loaded))
-            }
-        }
-    }
-
     /// Load one aggregate family with its derived indexes.
     ///
     /// The head, base, indexes **and** the log window are read as one
-    /// committed version ([`AsyncDocumentStore::read_view`]). The family is a
+    /// committed version ([`DocumentStore::read_view`]). The family is a
     /// single guarded batch write, so the view can never pair a head with a
     /// document from the version on either side of it — the mixed version a
     /// key-by-key read used to manufacture cannot reach the decoder.
@@ -1581,32 +1371,6 @@ impl AsyncProcessRepository {
                 outbox_index,
                 ready_index,
             ) {
-                Ok(loaded) if loaded.is_legacy() => {
-                    suspect = None;
-                    match self.migrate_legacy(loaded).await? {
-                        MigrationOutcome::Migrated(loaded) => {
-                            self.cache_loaded(&loaded);
-                            return Ok(Some(loaded));
-                        }
-                        MigrationOutcome::Failed(loaded) => {
-                            // The legacy document stays readable, but the next
-                            // load must retry the migration: caching it would
-                            // pin the un-migrated read forever.
-                            self.forget_loaded(process_id);
-                            return Ok(Some(loaded));
-                        }
-                        MigrationOutcome::Conflict if attempt + 1 < LOAD_ATTEMPTS => {
-                            tracing::debug!(
-                                process_id,
-                                attempt,
-                                "legacy migration lost a guard; re-reading"
-                            );
-                        }
-                        MigrationOutcome::Conflict => {
-                            return Err(AsyncRepositoryError::Conflict(process_id.into()));
-                        }
-                    }
-                }
                 Ok(loaded) => {
                     self.cache_loaded(&loaded);
                     return Ok(Some(loaded));
@@ -1709,15 +1473,6 @@ fn family_keys(
         ready_index_key(process_id)?,
         process_base_key(process_id)?,
     ])
-}
-
-enum MigrationOutcome {
-    /// The legacy document was rewritten as an L8 head + base.
-    Migrated(LoadedProcess),
-    /// Another writer changed the head first; the caller re-reads.
-    Conflict,
-    /// The store refused the migration; the legacy snapshot stays readable.
-    Failed(LoadedProcess),
 }
 
 /// Recovery-specific production port. Recovery owns scanning and paging;
@@ -1844,6 +1599,12 @@ impl From<ActError> for AsyncRepositoryError {
     }
 }
 
+impl From<crate::StoreError> for AsyncRepositoryError {
+    fn from(error: crate::StoreError) -> Self {
+        Self::Store(error.into())
+    }
+}
+
 impl From<DocumentRepositoryError> for AsyncRepositoryError {
     fn from(error: DocumentRepositoryError) -> Self {
         Self::Integrity(error)
@@ -1883,8 +1644,8 @@ mod tests {
     use crate::scheduler::core::model::task_graph::TaskState;
     use crate::scheduler::core::model::transition_plan::ProcessVersion;
     use crate::scheduler::core::recovery::recovery_index::{RecoveryIndex, RecoveryIndexCodec};
-    use crate::scheduler::durable::document::ProcessDocumentCodec;
     use crate::scheduler::durable::document_store::{MAX_LOG_ENTRIES, outbox_index_document};
+    use crate::store::{KvDocumentStore, KvStore};
     use std::collections::{BTreeMap, HashMap};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1953,8 +1714,11 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl AsyncDocumentStore for TornIndexStore {
-        async fn read_many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, ActError> {
+    impl DocumentStore for TornIndexStore {
+        async fn read_many(
+            &self,
+            keys: &[String],
+        ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
             let read = self.reads.fetch_add(1, Ordering::SeqCst);
             if keys.len() == 1 {
                 // The post-decode head re-read.
@@ -1975,7 +1739,10 @@ mod tests {
             ])
         }
 
-        async fn scan_prefix(&self, _prefix: &str) -> Result<Vec<(String, Vec<u8>)>, ActError> {
+        async fn scan_prefix(
+            &self,
+            _prefix: &str,
+        ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
             Ok(Vec::new())
         }
 
@@ -1984,7 +1751,7 @@ mod tests {
             _prefix: &str,
             _lower: Option<&str>,
             _upper: Option<&str>,
-        ) -> Result<Vec<(String, Vec<u8>)>, ActError> {
+        ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
             unimplemented!("the load path does not scan")
         }
 
@@ -1992,7 +1759,7 @@ mod tests {
             &self,
             _guards: &[DocumentGuard],
             _mutations: &[DocumentMutation],
-        ) -> Result<bool, ActError> {
+        ) -> std::result::Result<bool, crate::StoreError> {
             unimplemented!("the load path does not write")
         }
     }
@@ -2007,8 +1774,11 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl AsyncDocumentStore for StableMismatchStore {
-        async fn read_many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, ActError> {
+    impl DocumentStore for StableMismatchStore {
+        async fn read_many(
+            &self,
+            keys: &[String],
+        ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
             assert_eq!(keys.len(), 5, "the view reads the whole family");
             Ok(vec![
                 Some(self.head.clone()),
@@ -2019,7 +1789,10 @@ mod tests {
             ])
         }
 
-        async fn scan_prefix(&self, _prefix: &str) -> Result<Vec<(String, Vec<u8>)>, ActError> {
+        async fn scan_prefix(
+            &self,
+            _prefix: &str,
+        ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
             Ok(Vec::new())
         }
 
@@ -2028,7 +1801,7 @@ mod tests {
             _prefix: &str,
             _lower: Option<&str>,
             _upper: Option<&str>,
-        ) -> Result<Vec<(String, Vec<u8>)>, ActError> {
+        ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
             Ok(Vec::new())
         }
 
@@ -2036,7 +1809,7 @@ mod tests {
             &self,
             _guards: &[DocumentGuard],
             _mutations: &[DocumentMutation],
-        ) -> Result<bool, ActError> {
+        ) -> std::result::Result<bool, crate::StoreError> {
             Ok(false)
         }
     }
@@ -2232,7 +2005,7 @@ mod tests {
 
     #[tokio::test]
     async fn reclaim_deletes_the_guarded_documents_and_is_idempotent() {
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let repository = AsyncProcessRepository::new(Arc::new(KvDocumentStore::new(kv.clone())));
         let snapshot = reclaimable_snapshot("reclaim");
         repository
@@ -2291,7 +2064,7 @@ mod tests {
 
     #[tokio::test]
     async fn reclaim_retains_effect_unknown_and_quarantined_runs() {
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let repository = AsyncProcessRepository::new(Arc::new(KvDocumentStore::new(kv.clone())));
         for (pid, state) in [
             (
@@ -2328,7 +2101,7 @@ mod tests {
 
     #[tokio::test]
     async fn reclaim_retains_outbox_records_that_did_not_deliver() {
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let repository = AsyncProcessRepository::new(Arc::new(KvDocumentStore::new(kv.clone())));
         for (pid, state) in [
             (
@@ -2376,7 +2149,7 @@ mod tests {
     /// nothing that belongs to another pid.
     #[tokio::test]
     async fn reclaim_cleans_orphan_indexes_after_the_aggregate_is_gone() {
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let repository = AsyncProcessRepository::new(Arc::new(KvDocumentStore::new(kv.clone())));
         let pid = "orphan";
         for key in [
@@ -2421,16 +2194,23 @@ mod tests {
     /// the aggregate nor its indexes may be removed.
     struct RaceOnReclaimStore {
         inner: Arc<KvDocumentStore>,
-        replacement: Vec<u8>,
+        replacement_guards: Vec<DocumentGuard>,
+        replacement_mutations: Vec<DocumentMutation>,
         raced: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
-    impl AsyncDocumentStore for RaceOnReclaimStore {
-        async fn read_many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, ActError> {
+    impl DocumentStore for RaceOnReclaimStore {
+        async fn read_many(
+            &self,
+            keys: &[String],
+        ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
             self.inner.read_many(keys).await
         }
-        async fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, ActError> {
+        async fn scan_prefix(
+            &self,
+            prefix: &str,
+        ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
             self.inner.scan_prefix(prefix).await
         }
         async fn scan_range(
@@ -2438,14 +2218,14 @@ mod tests {
             prefix: &str,
             lower: Option<&str>,
             upper: Option<&str>,
-        ) -> Result<Vec<(String, Vec<u8>)>, ActError> {
+        ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
             self.inner.scan_range(prefix, lower, upper).await
         }
         async fn atomic_batch(
             &self,
             guards: &[DocumentGuard],
             mutations: &[DocumentMutation],
-        ) -> Result<bool, ActError> {
+        ) -> std::result::Result<bool, crate::StoreError> {
             let deletes_aggregate = mutations.iter().any(|mutation| match mutation {
                 DocumentMutation::Delete { key } => key.starts_with(PROCESS_KEY_PREFIX),
                 DocumentMutation::Put { .. } => false,
@@ -2454,15 +2234,11 @@ mod tests {
             if deletes_aggregate & !raced {
                 // The commit the reclamation read did not see: it installs a
                 // newer, non-reclaimable aggregate version.
-                self.inner
-                    .atomic_batch(
-                        &[],
-                        &[DocumentMutation::Put {
-                            key: process_key("race").unwrap(),
-                            value: self.replacement.clone(),
-                        }],
-                    )
-                    .await?;
+                assert!(
+                    self.inner
+                        .atomic_batch(&self.replacement_guards, &self.replacement_mutations)
+                        .await?
+                );
             }
             self.inner.atomic_batch(guards, mutations).await
         }
@@ -2470,10 +2246,10 @@ mod tests {
 
     #[tokio::test]
     async fn reclaim_refuses_to_delete_an_aggregate_that_moved() {
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let inner = Arc::new(KvDocumentStore::new(kv.clone()));
         let creator = AsyncProcessRepository::new(inner.clone());
-        creator
+        let loaded = creator
             .create(&reclaimable_snapshot("race"), 0, 800)
             .await
             .unwrap();
@@ -2483,11 +2259,21 @@ mod tests {
         for task in replacement.tasks.values_mut() {
             task.state = TaskState::Running;
         }
-        let replacement_document = ProcessDocumentCodec::encode(&replacement).unwrap();
+        let changes = LogChanges {
+            tasks: replacement.tasks.keys().cloned().collect(),
+            variables: replacement.variables.keys().cloned().collect(),
+            operations: replacement.operations.keys().cloned().collect(),
+            outbox: replacement.outbox.keys().cloned().collect(),
+        };
+        let entries = recovery_entries(&loaded.snapshot);
+        let InstallWrite { transaction, write } =
+            build_replace_transaction(&loaded, &replacement, &entries, None, &changes).unwrap();
+        let replacement_head = write.document;
         let replacement = std::sync::Arc::new(replacement);
         let repository = AsyncProcessRepository::new(Arc::new(RaceOnReclaimStore {
             inner,
-            replacement: replacement_document.clone(),
+            replacement_guards: transaction.guards().to_vec(),
+            replacement_mutations: transaction.mutations().to_vec(),
             raced: std::sync::atomic::AtomicBool::new(false),
         }));
         assert_eq!(
@@ -2506,13 +2292,13 @@ mod tests {
             replacement.as_ref(),
             "the concurrent commit's aggregate must survive the reclaim attempt"
         );
-        assert_ne!(
+        assert_eq!(
             kv.one(&process_key("race").unwrap())
                 .await
                 .unwrap()
                 .unwrap(),
-            replacement_document,
-            "the legacy document the rival writer installed was migrated, not deleted"
+            replacement_head,
+            "the concurrent writer's head must survive the reclaim attempt"
         );
     }
 
@@ -2523,7 +2309,7 @@ mod tests {
     async fn outbox_page_skips_an_index_whose_aggregate_is_gone() {
         use crate::scheduler::core::outbox::outbox_index::OutboxIndex;
 
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let repository = AsyncProcessRepository::new(Arc::new(KvDocumentStore::new(kv.clone())));
         let pid = "gone";
         let outbox_id = crate::scheduler::core::outbox::records::OutboxId {
@@ -2618,8 +2404,11 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl AsyncDocumentStore for FlappingIndexStore {
-        async fn read_many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, ActError> {
+    impl DocumentStore for FlappingIndexStore {
+        async fn read_many(
+            &self,
+            keys: &[String],
+        ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
             assert_eq!(keys.len(), 5, "the view reads the whole family");
             let mixed = self
                 .flip
@@ -2633,7 +2422,10 @@ mod tests {
             ])
         }
 
-        async fn scan_prefix(&self, _prefix: &str) -> Result<Vec<(String, Vec<u8>)>, ActError> {
+        async fn scan_prefix(
+            &self,
+            _prefix: &str,
+        ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
             Ok(Vec::new())
         }
 
@@ -2642,7 +2434,7 @@ mod tests {
             _prefix: &str,
             _lower: Option<&str>,
             _upper: Option<&str>,
-        ) -> Result<Vec<(String, Vec<u8>)>, ActError> {
+        ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
             Ok(Vec::new())
         }
 
@@ -2650,7 +2442,7 @@ mod tests {
             &self,
             _guards: &[DocumentGuard],
             _mutations: &[DocumentMutation],
-        ) -> Result<bool, ActError> {
+        ) -> std::result::Result<bool, crate::StoreError> {
             Ok(false)
         }
     }
@@ -2740,7 +2532,7 @@ mod tests {
             .operations
             .insert(operation_id.clone(), committed.clone());
 
-        let store: Arc<dyn KvStore> = Arc::new(crate::store::MemoryStore::new());
+        let store: Arc<dyn KvStore> = Arc::new(crate::store::KvMemoryStore::new());
         let repository = AsyncProcessRepository::new(Arc::new(KvDocumentStore::new(store)));
         repository.create(&process, 0, 800).await.unwrap();
 
@@ -2806,7 +2598,7 @@ mod tests {
     }
 
     fn repository_with_store() -> (AsyncProcessRepository, Arc<dyn KvStore>) {
-        let store: Arc<dyn KvStore> = Arc::new(crate::store::MemoryStore::new());
+        let store: Arc<dyn KvStore> = Arc::new(crate::store::KvMemoryStore::new());
         (
             AsyncProcessRepository::new(Arc::new(KvDocumentStore::new(store.clone()))),
             store,
@@ -3007,28 +2799,6 @@ mod tests {
         assert_eq!(seen.len(), 3);
     }
 
-    fn snapshot_for(process_id: &str) -> ProcessSnapshot {
-        let mut source = snapshot(true);
-        source.process_id = process_id.into();
-        source.operations = source
-            .operations
-            .into_values()
-            .map(|mut operation| {
-                operation.id.process_id = process_id.into();
-                (operation.id.clone(), operation)
-            })
-            .collect();
-        source.outbox = source
-            .outbox
-            .into_values()
-            .map(|mut record| {
-                record.id.process_id = process_id.into();
-                (record.id.clone(), record)
-            })
-            .collect();
-        source
-    }
-
     /// A 30-task aggregate: enough that a whole-snapshot write dwarfs the
     /// records one commit changes.
     fn long_snapshot(process_id: &str) -> ProcessSnapshot {
@@ -3064,149 +2834,6 @@ mod tests {
         }
     }
 
-    fn legacy_document(source: &ProcessSnapshot, use_v2_payload: bool) -> Vec<u8> {
-        if use_v2_payload {
-            crate::scheduler::durable::envelope::ProcessEnvelope::seal(
-                crate::scheduler::durable::snapshot_codec::SnapshotCodecV2::encode(source).unwrap(),
-            )
-            .unwrap()
-        } else {
-            ProcessDocumentCodec::encode(source).unwrap()
-        }
-    }
-
-    async fn seed_legacy(kv: &crate::store::MemoryStore, source: &ProcessSnapshot, v2: bool) {
-        let pid = &source.process_id;
-        kv.put(&process_key(pid).unwrap(), legacy_document(source, v2))
-            .await
-            .unwrap();
-        if let Some(index) = recovery_index_document(source).unwrap() {
-            kv.put(&recovery_index_key(pid).unwrap(), index)
-                .await
-                .unwrap();
-        }
-        if let Some(index) = outbox_index_document(source).unwrap() {
-            kv.put(&outbox_index_key(pid).unwrap(), index)
-                .await
-                .unwrap();
-        }
-    }
-
-    /// An old V2 (payload) or V3 document opens through the new family: the
-    /// load migrates it in one atomic batch, the rebuilt snapshot is
-    /// value-equal, and a second load reads the family without rewriting it.
-    #[tokio::test]
-    async fn legacy_v2_and_v3_documents_migrate_on_load() {
-        for (pid, v2) in [("legacy-v2", true), ("legacy-v3", false)] {
-            let kv = Arc::new(crate::store::MemoryStore::new());
-            let repository =
-                AsyncProcessRepository::new(Arc::new(KvDocumentStore::new(kv.clone())));
-            let source = snapshot_for(pid);
-            seed_legacy(&kv, &source, v2).await;
-            let legacy_bytes = kv.one(&process_key(pid).unwrap()).await.unwrap().unwrap();
-
-            let loaded = repository.load(pid).await.unwrap().expect("aggregate");
-            assert_eq!(loaded.snapshot.as_ref(), &source);
-            assert!(!loaded.is_legacy(), "{pid} must migrate on load");
-            let head = kv.one(&process_key(pid).unwrap()).await.unwrap().unwrap();
-            assert_ne!(head, legacy_bytes, "{pid}'s head is an L8 document");
-            assert!(
-                kv.one(&process_base_key(pid).unwrap())
-                    .await
-                    .unwrap()
-                    .is_some(),
-                "{pid}'s base snapshot was written"
-            );
-
-            let again = repository.load(pid).await.unwrap().expect("aggregate");
-            assert_eq!(again.snapshot.as_ref(), &source);
-            assert_eq!(
-                again.original_document(),
-                head,
-                "a migrated aggregate is not rewritten on the next load"
-            );
-        }
-    }
-
-    enum MigrationFault {
-        StoreError,
-        LostGuard,
-    }
-
-    /// Refuses the first migration batch, either with a store error or with a
-    /// lost guard.
-    struct FaultyMigrationStore {
-        inner: Arc<KvDocumentStore>,
-        fault: MigrationFault,
-        fired: std::sync::atomic::AtomicBool,
-    }
-
-    #[async_trait::async_trait]
-    impl AsyncDocumentStore for FaultyMigrationStore {
-        async fn read_many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, ActError> {
-            self.inner.read_many(keys).await
-        }
-        async fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, ActError> {
-            self.inner.scan_prefix(prefix).await
-        }
-        async fn scan_range(
-            &self,
-            prefix: &str,
-            lower: Option<&str>,
-            upper: Option<&str>,
-        ) -> Result<Vec<(String, Vec<u8>)>, ActError> {
-            self.inner.scan_range(prefix, lower, upper).await
-        }
-        async fn atomic_batch(
-            &self,
-            guards: &[DocumentGuard],
-            mutations: &[DocumentMutation],
-        ) -> Result<bool, ActError> {
-            if !self.fired.swap(true, Ordering::SeqCst) {
-                return match self.fault {
-                    MigrationFault::StoreError => {
-                        Err(ActError::Store("injected migration failure".into()))
-                    }
-                    MigrationFault::LostGuard => Ok(false),
-                };
-            }
-            self.inner.atomic_batch(guards, mutations).await
-        }
-    }
-
-    /// A migration the store refuses leaves the legacy document readable —
-    /// the load still answers the old snapshot — and the next load retries
-    /// and succeeds. A lost guard re-reads and then migrates too.
-    #[tokio::test]
-    async fn migration_failure_keeps_the_legacy_document_readable_and_reenters() {
-        for (pid, fault) in [
-            ("migration-error", MigrationFault::StoreError),
-            ("migration-conflict", MigrationFault::LostGuard),
-        ] {
-            let kv = Arc::new(crate::store::MemoryStore::new());
-            let inner = Arc::new(KvDocumentStore::new(kv.clone()));
-            let source = snapshot_for(pid);
-            seed_legacy(&kv, &source, false).await;
-            let legacy_bytes = kv.one(&process_key(pid).unwrap()).await.unwrap().unwrap();
-            let repository = AsyncProcessRepository::new(Arc::new(FaultyMigrationStore {
-                inner,
-                fault,
-                fired: std::sync::atomic::AtomicBool::new(false),
-            }));
-
-            let first = repository.load(pid).await.unwrap().expect("aggregate");
-            assert_eq!(first.snapshot.as_ref(), &source);
-            let second = repository.load(pid).await.unwrap().expect("aggregate");
-            assert_eq!(second.snapshot.as_ref(), &source);
-            assert!(!second.is_legacy(), "{pid} must migrate on the retry");
-            assert_ne!(
-                kv.one(&process_key(pid).unwrap()).await.unwrap().unwrap(),
-                legacy_bytes,
-                "{pid}'s head was rewritten by the retry"
-            );
-        }
-    }
-
     /// A commit that leaves a derived index (and a per-operation recovery
     /// entry) byte-identical does not rewrite it: the key's exact guard is
     /// still in the batch, but the identical write is left out. Before L5 the
@@ -3215,7 +2842,7 @@ mod tests {
     async fn a_commit_that_leaves_derived_indexes_unchanged_does_not_rewrite_them() {
         use crate::scheduler::durable::snapshot_codec::LogChanges;
 
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let repository = AsyncProcessRepository::new(Arc::new(KvDocumentStore::new(kv)));
         let source = snapshot(true);
         let loaded = repository.create(&source, 0, 800).await.unwrap();
@@ -3265,7 +2892,7 @@ mod tests {
     async fn commits_append_log_entries_and_compact_at_the_window() {
         use crate::scheduler::durable::snapshot_codec::LogChanges;
 
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let repository = AsyncProcessRepository::new(Arc::new(KvDocumentStore::new(kv.clone())));
         let process_id = "log-window";
         let source = long_snapshot(process_id);
@@ -3387,11 +3014,17 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl AsyncDocumentStore for StaleScanStore {
-        async fn read_many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, ActError> {
+    impl DocumentStore for StaleScanStore {
+        async fn read_many(
+            &self,
+            keys: &[String],
+        ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
             self.inner.read_many(keys).await
         }
-        async fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, ActError> {
+        async fn scan_prefix(
+            &self,
+            prefix: &str,
+        ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
             if prefix == self.prefix {
                 return Ok(self.entries.clone());
             }
@@ -3402,7 +3035,7 @@ mod tests {
             prefix: &str,
             lower: Option<&str>,
             upper: Option<&str>,
-        ) -> Result<Vec<(String, Vec<u8>)>, ActError> {
+        ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
             if prefix == self.prefix {
                 return Ok(self.entries.clone());
             }
@@ -3412,7 +3045,7 @@ mod tests {
             &self,
             guards: &[DocumentGuard],
             mutations: &[DocumentMutation],
-        ) -> Result<bool, ActError> {
+        ) -> std::result::Result<bool, crate::StoreError> {
             self.inner.atomic_batch(guards, mutations).await
         }
     }
@@ -3435,14 +3068,20 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl AsyncDocumentStore for FaultyStore {
-        async fn read_many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, ActError> {
+    impl DocumentStore for FaultyStore {
+        async fn read_many(
+            &self,
+            keys: &[String],
+        ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
             if self.read_fails {
-                return Err(ActError::Store("injected read failure".into()));
+                return Err(crate::StoreError::Store("injected read failure".into()));
             }
             self.inner.read_many(keys).await
         }
-        async fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, ActError> {
+        async fn scan_prefix(
+            &self,
+            prefix: &str,
+        ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
             self.inner.scan_prefix(prefix).await
         }
         async fn scan_range(
@@ -3450,16 +3089,16 @@ mod tests {
             prefix: &str,
             lower: Option<&str>,
             upper: Option<&str>,
-        ) -> Result<Vec<(String, Vec<u8>)>, ActError> {
+        ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
             self.inner.scan_range(prefix, lower, upper).await
         }
         async fn atomic_batch(
             &self,
             guards: &[DocumentGuard],
             mutations: &[DocumentMutation],
-        ) -> Result<bool, ActError> {
+        ) -> std::result::Result<bool, crate::StoreError> {
             match self.fault {
-                BatchFault::Fail => Err(ActError::Store("injected batch failure".into())),
+                BatchFault::Fail => Err(crate::StoreError::Store("injected batch failure".into())),
                 BatchFault::Lose => Ok(false),
                 BatchFault::LoseAfterApply => {
                     if !self.fired.swap(true, Ordering::SeqCst) {
@@ -3523,7 +3162,7 @@ mod tests {
     /// operation moved on (or never existed) are stale and skipped.
     #[tokio::test]
     async fn recovery_page_skips_corrupt_and_stale_index_documents() {
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let inner = Arc::new(KvDocumentStore::new(kv.clone()));
         let repository = AsyncProcessRepository::new(inner.clone());
         let (process, operation) = ready_snapshot("process");
@@ -3658,7 +3297,7 @@ mod tests {
                 revision: 0,
             },
         );
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let inner = Arc::new(KvDocumentStore::new(kv));
         AsyncProcessRepository::new(inner.clone())
             .create(&retired_process, 0, 800)
@@ -3747,7 +3386,7 @@ mod tests {
     #[tokio::test]
     async fn operation_event_reports_an_already_committed_or_conflicting_write() {
         let (process, id) = ready_snapshot("process");
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let inner = Arc::new(KvDocumentStore::new(kv));
         let creator = AsyncProcessRepository::new(inner.clone());
         creator.create(&process, 0, 800).await.unwrap();
@@ -3767,7 +3406,7 @@ mod tests {
 
         // A second, independent aggregate for the plain lost-guard case.
         let (process, id) = ready_snapshot("process");
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let inner = Arc::new(KvDocumentStore::new(kv));
         let creator = AsyncProcessRepository::new(inner.clone());
         let loaded = creator.create(&process, 0, 800).await.unwrap();
@@ -3808,7 +3447,7 @@ mod tests {
         let source = snapshot(false);
         let task = source.tasks.keys().next().unwrap().clone();
         let plan = transition_plan(&source, task);
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let inner = Arc::new(KvDocumentStore::new(kv));
         let creator = AsyncProcessRepository::new(inner.clone());
         creator.create(&source, 0, 800).await.unwrap();
@@ -3822,7 +3461,7 @@ mod tests {
 
         // A fresh aggregate for the plain lost-guard case: the applied attempt
         // above advanced the version this plan expects.
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let inner = Arc::new(KvDocumentStore::new(kv));
         let creator = AsyncProcessRepository::new(inner.clone());
         creator.create(&source, 0, 800).await.unwrap();
@@ -3993,7 +3632,7 @@ mod tests {
         assert!(!repository.repair_ready("absent", 0, 800).await.unwrap());
 
         let (process, _) = ready_snapshot("process");
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let inner = Arc::new(KvDocumentStore::new(kv.clone()));
         let creator = AsyncProcessRepository::new(inner.clone());
         creator.create(&process, 0, 800).await.unwrap();
@@ -4012,7 +3651,7 @@ mod tests {
     #[tokio::test]
     async fn repair_ready_rebuilds_a_damaged_outbox_index() {
         let (process, _) = outbox_snapshot();
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let repository = AsyncProcessRepository::new(Arc::new(KvDocumentStore::new(kv.clone())));
         repository.create(&process, 0, 800).await.unwrap();
         let key = outbox_index_key("outbox").unwrap();
@@ -4044,7 +3683,7 @@ mod tests {
     #[tokio::test]
     async fn a_corrupt_ready_document_fails_the_commit_that_reads_it() {
         let (process, id) = ready_snapshot("process");
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let repository = AsyncProcessRepository::new(Arc::new(KvDocumentStore::new(kv.clone())));
         repository.create(&process, 0, 800).await.unwrap();
         kv.put(&ready_index_key("process").unwrap(), b"junk".to_vec())
@@ -4189,7 +3828,7 @@ mod tests {
         use crate::scheduler::core::outbox::outbox_index::{OutboxIndex, OutboxIndexState};
 
         let (process, _) = outbox_snapshot();
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let inner = Arc::new(KvDocumentStore::new(kv));
         let repository = AsyncProcessRepository::new(inner.clone());
         repository.create(&process, 0, 800).await.unwrap();
@@ -4299,7 +3938,7 @@ mod tests {
         };
 
         let (process, _) = outbox_snapshot();
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let inner = Arc::new(KvDocumentStore::new(kv));
         let repository = AsyncProcessRepository::new(inner.clone());
         repository.create(&process, 0, 800).await.unwrap();
@@ -4359,7 +3998,7 @@ mod tests {
     #[tokio::test]
     async fn evolve_outbox_reports_revision_conflicts_and_store_failures() {
         let (process, _) = outbox_snapshot();
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let inner = Arc::new(KvDocumentStore::new(kv));
         let creator = AsyncProcessRepository::new(inner.clone());
         creator.create(&process, 0, 800).await.unwrap();
@@ -4405,7 +4044,7 @@ mod tests {
             OutboxId,
         ) {
             let (process, _) = outbox_snapshot();
-            let kv = Arc::new(crate::store::MemoryStore::new());
+            let kv = Arc::new(crate::store::KvMemoryStore::new());
             let inner = Arc::new(KvDocumentStore::new(kv));
             let creator = AsyncProcessRepository::new(inner.clone());
             let loaded = creator.create(&process, 0, 800).await.unwrap();
@@ -4541,7 +4180,7 @@ mod tests {
     #[tokio::test]
     async fn reclaim_reports_store_failures_and_exhausted_conflicts() {
         let process = reclaimable_snapshot("process");
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let inner = Arc::new(KvDocumentStore::new(kv.clone()));
         let creator = AsyncProcessRepository::new(inner.clone());
         creator.create(&process, 0, 800).await.unwrap();
@@ -4575,17 +4214,6 @@ mod tests {
         assert!(error.to_string().contains(": orphan"));
     }
 
-    #[tokio::test]
-    async fn a_lost_migration_guard_for_every_attempt_is_a_conflict() {
-        let kv = Arc::new(crate::store::MemoryStore::new());
-        let inner = Arc::new(KvDocumentStore::new(kv.clone()));
-        let source = snapshot_for("legacy-conflict");
-        seed_legacy(&kv, &source, false).await;
-        let repository = faulty_repository(inner, BatchFault::Lose, false);
-        let error = repository.load("legacy-conflict").await.unwrap_err();
-        assert!(error.to_string().contains("legacy-conflict"));
-    }
-
     /// A head that moved while its log was damaged is re-read; the retry stops
     /// at the bounded attempt count and surfaces the damage.
     struct MovedHeadStore {
@@ -4597,8 +4225,11 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl AsyncDocumentStore for MovedHeadStore {
-        async fn read_many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, ActError> {
+    impl DocumentStore for MovedHeadStore {
+        async fn read_many(
+            &self,
+            keys: &[String],
+        ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
             if keys.len() == 1 {
                 return Ok(vec![Some(self.moved.clone())]);
             }
@@ -4610,7 +4241,10 @@ mod tests {
                 Some(self.base.clone()),
             ])
         }
-        async fn scan_prefix(&self, _prefix: &str) -> Result<Vec<(String, Vec<u8>)>, ActError> {
+        async fn scan_prefix(
+            &self,
+            _prefix: &str,
+        ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
             Ok(vec![(self.log_key.clone(), self.bad_log.clone())])
         }
         async fn scan_range(
@@ -4618,14 +4252,14 @@ mod tests {
             _prefix: &str,
             _lower: Option<&str>,
             _upper: Option<&str>,
-        ) -> Result<Vec<(String, Vec<u8>)>, ActError> {
+        ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
             Ok(Vec::new())
         }
         async fn atomic_batch(
             &self,
             _guards: &[DocumentGuard],
             _mutations: &[DocumentMutation],
-        ) -> Result<bool, ActError> {
+        ) -> std::result::Result<bool, crate::StoreError> {
             Ok(false)
         }
     }
@@ -4676,48 +4310,13 @@ mod tests {
         );
     }
 
-    /// A legacy database may already carry an outbox index; seeding a fixture
-    /// with one exercises the same migration/load path.
-    #[tokio::test]
-    async fn legacy_documents_with_an_outbox_index_still_migrate() {
-        let kv = Arc::new(crate::store::MemoryStore::new());
-        let repository = AsyncProcessRepository::new(Arc::new(KvDocumentStore::new(kv.clone())));
-        let pid = "legacy-outbox";
-        let mut source = snapshot(false);
-        source.process_id = pid.into();
-        let id = crate::scheduler::core::outbox::records::OutboxId {
-            process_id: pid.into(),
-            key: "k".into(),
-        };
-        source.outbox.insert(
-            id.clone(),
-            crate::scheduler::core::outbox::records::OutboxRecord::pending(
-                id,
-                "topic".into(),
-                "{}".into(),
-                0,
-            )
-            .unwrap(),
-        );
-        seed_legacy(&kv, &source, false).await;
-        assert!(
-            kv.one(&outbox_index_key(pid).unwrap())
-                .await
-                .unwrap()
-                .is_some()
-        );
-        let loaded = repository.load(pid).await.unwrap().expect("aggregate");
-        assert_eq!(loaded.snapshot.as_ref(), &source);
-        assert!(!loaded.is_legacy());
-    }
-
     /// A base document names the log sequence it covers. Pairing it with a head
     /// from another window is a torn read, not a silently mixed snapshot.
     #[tokio::test]
     async fn a_base_from_another_window_is_not_mixed_into_the_snapshot() {
         use crate::scheduler::durable::document::ProcessLogCodec;
 
-        let kv = Arc::new(crate::store::MemoryStore::new());
+        let kv = Arc::new(crate::store::KvMemoryStore::new());
         let repository = AsyncProcessRepository::new(Arc::new(KvDocumentStore::new(kv.clone())));
         let source = snapshot(false);
         repository.create(&source, 0, 800).await.unwrap();
@@ -4784,7 +4383,7 @@ mod tests {
     async fn concurrent_commit_and_load_never_reports_an_index_mismatch() {
         for lanes in [1usize, 4, 70] {
             let repository = Arc::new(AsyncProcessRepository::new(Arc::new(KvDocumentStore::new(
-                Arc::new(crate::store::MemoryStore::new()),
+                Arc::new(crate::store::KvMemoryStore::new()),
             ))));
             let pid = format!("hot-{lanes}");
             let mut source = snapshot(false);
@@ -4861,7 +4460,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn concurrent_cleanup_outbox_and_recovery_do_not_tear_a_hot_aggregate() {
         let repository = Arc::new(AsyncProcessRepository::new(Arc::new(KvDocumentStore::new(
-            Arc::new(crate::store::MemoryStore::new()),
+            Arc::new(crate::store::KvMemoryStore::new()),
         ))));
         let pid = "hot-beside-loops";
         let mut source = snapshot(false);

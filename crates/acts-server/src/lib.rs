@@ -8,7 +8,7 @@ pub use fs_hardening::{
     ensure_dir_secure, ensure_file_secure, validate_dir_secure, validate_file_secure,
 };
 
-use acts::{AclOptions, ConfigLog, Engine, EngineBuilder, KvStore, UserAcl};
+use acts::{AclOptions, ConfigLog, Engine, EngineBuilder, Storage, UserAcl};
 
 /// The engine configuration [`engine_builder`] reads. Re-exported because a
 /// caller of this crate builds the config before it can build the engine — the
@@ -763,7 +763,7 @@ pub fn log_file_appender(log: &ConfigLog) -> std::io::Result<RollingFileAppender
 #[derive(Clone)]
 pub struct OpenedStore {
     /// The store to hand the engine.
-    pub store: Arc<dyn KvStore>,
+    pub store: Arc<dyn Storage>,
     lease: Option<Arc<acts::DbLease>>,
     renew: Duration,
 }
@@ -833,11 +833,18 @@ pub async fn open_store(config_dir: &Path, db: &DbConfig) -> acts::Result<Opened
         ));
     }
 
-    let raw: Arc<dyn KvStore> = if db.shards.is_empty() {
+    let raw: Arc<dyn Storage> = if db.shards.is_empty() {
         let env_url = std::env::var(ACTS_DATABASE_URL_ENV).ok();
         let url = database_url(config_dir, db, env_url.as_deref())?;
-        open_backend(db.kind, &url, db.max_in_flight_writes).await?
+        open_storage_backend(db.kind, &url, db.max_in_flight_writes).await?
     } else {
+        if !matches!(db.kind, DbType::Sled | DbType::Rocksdb) {
+            return Err(acts::ActError::Config(
+                "[db].shards is supported for KV store kinds (sled / rocksdb) only; \
+                 SQL backends use one database"
+                    .to_string(),
+            ));
+        }
         let mut shards = Vec::with_capacity(shard_count);
         for url in &db.shards {
             if url.trim().is_empty() {
@@ -845,7 +852,7 @@ pub async fn open_store(config_dir: &Path, db: &DbConfig) -> acts::Result<Opened
                     "[db].shards contains an empty URL".to_string(),
                 ));
             }
-            let store = open_backend(db.kind, url, db.max_in_flight_writes).await?;
+            let store = open_kv_backend(db.kind, url, db.max_in_flight_writes).await?;
             shards.push(acts_store::Shard::new(url.clone(), store));
         }
         for url in &db.draining_shards {
@@ -854,7 +861,7 @@ pub async fn open_store(config_dir: &Path, db: &DbConfig) -> acts::Result<Opened
                     "[db].draining_shards contains an empty URL".to_string(),
                 ));
             }
-            let store = open_backend(db.kind, url, db.max_in_flight_writes).await?;
+            let store = open_kv_backend(db.kind, url, db.max_in_flight_writes).await?;
             shards.push(acts_store::Shard::draining(url.clone(), store));
         }
         let config = acts_store::ShardConfig {
@@ -874,7 +881,7 @@ pub async fn open_store(config_dir: &Path, db: &DbConfig) -> acts::Result<Opened
                 "shard rebalance finished"
             );
         }
-        Arc::new(sharded)
+        Arc::new(acts_store::KvStorage::new(Arc::new(sharded)))
     };
 
     let lease_config = db.lease_config()?;
@@ -904,23 +911,33 @@ pub async fn open_store(config_dir: &Path, db: &DbConfig) -> acts::Result<Opened
     })
 }
 
-/// Open one physical database of the configured type. Sharded and single
-/// backends share this so a shard list behaves exactly like the single URL.
-async fn open_backend(
+async fn open_storage_backend(
     kind: DbType,
     url: &str,
     max_in_flight_writes: Option<usize>,
-) -> acts::Result<Arc<dyn KvStore>> {
+) -> acts::Result<Arc<dyn Storage>> {
     Ok(match kind {
-        DbType::Sled => {
-            ensure_store_dir(url)?;
-            Arc::new(acts_store::SledStore::open(url)?)
-        }
+        DbType::Sled | DbType::Rocksdb => Arc::new(acts_store::KvStorage::new(
+            open_kv_backend(kind, url, max_in_flight_writes).await?,
+        )),
         DbType::Sqlite => {
             ensure_store_dir(url)?;
             Arc::new(acts_store::SqliteStore::open(url).await?)
         }
         DbType::Postgres => Arc::new(acts_store::PostgresStore::open(url).await?),
+    })
+}
+
+async fn open_kv_backend(
+    kind: DbType,
+    url: &str,
+    max_in_flight_writes: Option<usize>,
+) -> acts::Result<Arc<dyn acts_store::KvStore>> {
+    Ok(match kind {
+        DbType::Sled => {
+            ensure_store_dir(url)?;
+            Arc::new(acts_store::SledStore::open(url)?)
+        }
         DbType::Rocksdb => {
             ensure_store_dir(url)?;
             Arc::new(acts_store::RocksdbStore::open_with(
@@ -932,13 +949,26 @@ async fn open_backend(
                 },
             )?)
         }
+        DbType::Sqlite | DbType::Postgres => {
+            return Err(acts::ActError::Config(
+                "this backend kind is not a KV store".to_string(),
+            ));
+        }
     })
 }
 
 /// Describe the live lease that blocked a startup, for the operator reading
 /// the error. Never fails: an unreadable row is still a reason not to start.
-async fn lease_holder_text(store: &Arc<dyn KvStore>) -> String {
-    let Ok(Some(bytes)) = store.one(acts::LEASE_KEY).await else {
+async fn lease_holder_text(store: &Arc<dyn Storage>) -> String {
+    let bytes = match store
+        .documents()
+        .read_many(&[acts::LEASE_KEY.to_string()])
+        .await
+    {
+        Ok(mut values) => values.pop().flatten(),
+        Err(_) => None,
+    };
+    let Some(bytes) = bytes else {
         return "the database lease row is held".to_string();
     };
     match serde_json::from_slice::<acts::LeaseRecord>(&bytes) {
@@ -1133,7 +1163,7 @@ where
 /// them on demand.
 pub fn engine_builder(
     config: &Config,
-    store: Arc<dyn KvStore>,
+    store: Arc<dyn Storage>,
     plugins: &ServerPlugins,
 ) -> acts::Result<EngineBuilder> {
     // the store-backed user registry: users, sessions and the builtin admin
@@ -1168,6 +1198,53 @@ pub fn engine_builder(
 mod tests {
     use super::*;
     use acts::MemoryStore;
+
+    #[async_trait::async_trait]
+    trait StoreDocs {
+        async fn put(&self, key: &str, value: Vec<u8>) -> acts::Result<()>;
+        async fn one(&self, key: &str) -> acts::Result<Option<Vec<u8>>>;
+        async fn delete(&self, key: &str) -> acts::Result<()>;
+    }
+
+    #[async_trait::async_trait]
+    impl StoreDocs for Arc<dyn Storage> {
+        async fn put(&self, key: &str, value: Vec<u8>) -> acts::Result<()> {
+            self.documents()
+                .atomic_batch(
+                    &[],
+                    &[acts::DocumentMutation::Put {
+                        key: key.to_string(),
+                        value,
+                    }],
+                )
+                .await
+                .map_err(Into::into)
+                .map(|_| ())
+        }
+
+        async fn one(&self, key: &str) -> acts::Result<Option<Vec<u8>>> {
+            Ok(self
+                .documents()
+                .read_many(&[key.to_string()])
+                .await?
+                .into_iter()
+                .next()
+                .flatten())
+        }
+
+        async fn delete(&self, key: &str) -> acts::Result<()> {
+            self.documents()
+                .atomic_batch(
+                    &[],
+                    &[acts::DocumentMutation::Delete {
+                        key: key.to_string(),
+                    }],
+                )
+                .await
+                .map_err(Into::into)
+                .map(|_| ())
+        }
+    }
 
     fn write_config(body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
         let thread = std::thread::current()
@@ -1908,7 +1985,7 @@ mod tests {
     /// and an unreadable row are both still reasons not to start.
     #[tokio::test]
     async fn lease_holder_text_reports_missing_and_unreadable_rows() {
-        let store: Arc<dyn KvStore> = Arc::new(MemoryStore::new());
+        let store: Arc<dyn Storage> = Arc::new(MemoryStore::new());
         assert_eq!(
             lease_holder_text(&store).await,
             "the database lease row is held"

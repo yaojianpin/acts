@@ -597,7 +597,7 @@ async fn crash_and_reboot(engine: &Engine, store: Arc<dyn KvStore>, kv: &DocCutK
 /// spends its budget only on those and is immune to that interleave. Reads keep
 /// answering (the crash is of the writer, not the backend).
 struct DocCutKv {
-    inner: MemoryStore,
+    inner: KvMemoryStore,
     /// The authoritative document the budget's commits carry.
     key: String,
     /// The derived index that only an operation commit changes.
@@ -612,7 +612,7 @@ struct DocCutKv {
 impl DocCutKv {
     fn new(pid: &str) -> Arc<Self> {
         Arc::new(Self {
-            inner: MemoryStore::new(),
+            inner: KvMemoryStore::new(),
             key: process_key(pid),
             recovery_key: crate::scheduler::durable::document_store::recovery_index_key(pid)
                 .expect("a pid encodes as an index key"),
@@ -706,30 +706,41 @@ impl DocCutKv {
 
 #[async_trait::async_trait]
 impl KvStore for DocCutKv {
-    async fn one(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, crate::StoreError> {
         self.inner.one(key).await
     }
 
-    async fn many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+    async fn many(
+        &self,
+        keys: &[String],
+    ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
         self.inner.many(keys).await
     }
 
-    async fn put(&self, key: &str, value: Vec<u8>) -> Result<()> {
+    async fn put(&self, key: &str, value: Vec<u8>) -> std::result::Result<(), crate::StoreError> {
         self.inner.put(key, value).await
     }
 
-    async fn delete(&self, key: &str) -> Result<()> {
+    async fn delete(&self, key: &str) -> std::result::Result<(), crate::StoreError> {
         self.inner.delete(key).await
     }
 
-    async fn batch(&self, ops: &[StoreBatchOp], guards: &[StoreGuard]) -> Result<bool> {
+    async fn batch(
+        &self,
+        ops: &[StoreBatchOp],
+        guards: &[StoreGuard],
+    ) -> std::result::Result<bool, crate::StoreError> {
         if self.blocks(ops).await {
             return Err(injected("document write cut"));
         }
         self.inner.batch(ops, guards).await
     }
 
-    async fn scan_prefix(&self, key: &str, options: ScanOptions) -> Result<Vec<(String, Vec<u8>)>> {
+    async fn scan_prefix(
+        &self,
+        key: &str,
+        options: ScanOptions,
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
         self.inner.scan_prefix(key, options).await
     }
 }
@@ -1094,7 +1105,7 @@ async fn sch_stall_run_parked_at_boot_waits_for_a_slot_and_converges() {
 }
 
 async fn boot_slot_inner() {
-    let store: Arc<dyn KvStore> = Arc::new(MemoryStore::new());
+    let store: Arc<dyn KvStore> = Arc::new(KvMemoryStore::new());
     let mut config = Config::default();
     config.data.cache_cap = Some(1);
 

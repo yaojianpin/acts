@@ -19,6 +19,9 @@ rust-version.workspace = true
 [dependencies]
 tokio = { features = ["full", "macros"], workspace = true }
 async-trait = { workspace = true }
+# The storage contracts and implementations live in `acts-store`; the kernel
+# only depends on its port surface and keeps no built-in backend.
+acts-store = { workspace = true }
 # the `acl` feature's password hashing (Argon2id PHC strings — the parameters
 # travel inside the PHC string, so a verifier always uses what the hash itself
 # declares); off unless the feature is on
@@ -42,7 +45,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 toml = { workspace = true }
 dashmap = "6.1.0"
-tokio-util = "0.7.18"
+tokio-util = { workspace = true }
 parking_lot = { workspace = true }
 xxhash-rust = { workspace = true }
 

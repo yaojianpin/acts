@@ -21,7 +21,7 @@ fn guider(runtime: &Arc<Runtime>) -> Arc<TimerGuider> {
 /// lookup and must distinguish "the message is gone" from "the read failed".
 #[cfg(feature = "delivery")]
 struct MessageReadFaultKv {
-    inner: crate::store::MemoryStore,
+    inner: crate::store::KvMemoryStore,
     armed: std::sync::atomic::AtomicBool,
 }
 
@@ -29,7 +29,7 @@ struct MessageReadFaultKv {
 impl MessageReadFaultKv {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            inner: crate::store::MemoryStore::new(),
+            inner: crate::store::KvMemoryStore::new(),
             armed: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -42,26 +42,29 @@ impl MessageReadFaultKv {
 #[cfg(feature = "delivery")]
 #[async_trait::async_trait]
 impl crate::store::KvStore for MessageReadFaultKv {
-    async fn one(&self, key: &str) -> crate::Result<Option<Vec<u8>>> {
+    async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, crate::StoreError> {
         if key.starts_with("messages-")
             && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
         {
-            return Err(crate::ActError::Store(
+            return Err(crate::StoreError::Store(
                 "injected message read failure".into(),
             ));
         }
         self.inner.one(key).await
     }
 
-    async fn many(&self, keys: &[String]) -> crate::Result<Vec<Option<Vec<u8>>>> {
+    async fn many(
+        &self,
+        keys: &[String],
+    ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
         self.inner.many(keys).await
     }
 
-    async fn put(&self, key: &str, value: Vec<u8>) -> crate::Result<()> {
+    async fn put(&self, key: &str, value: Vec<u8>) -> std::result::Result<(), crate::StoreError> {
         self.inner.put(key, value).await
     }
 
-    async fn delete(&self, key: &str) -> crate::Result<()> {
+    async fn delete(&self, key: &str) -> std::result::Result<(), crate::StoreError> {
         self.inner.delete(key).await
     }
 
@@ -69,7 +72,7 @@ impl crate::store::KvStore for MessageReadFaultKv {
         &self,
         ops: &[crate::store::StoreBatchOp],
         guards: &[crate::store::StoreGuard],
-    ) -> crate::Result<bool> {
+    ) -> std::result::Result<bool, crate::StoreError> {
         self.inner.batch(ops, guards).await
     }
 
@@ -77,7 +80,7 @@ impl crate::store::KvStore for MessageReadFaultKv {
         &self,
         key: &str,
         options: crate::store::ScanOptions,
-    ) -> crate::Result<Vec<(String, Vec<u8>)>> {
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
         self.inner.scan_prefix(key, options).await
     }
 }
@@ -237,7 +240,9 @@ async fn sch_timers_retry_keeps_a_delivery_when_the_message_read_fails() {
 
     let kv = MessageReadFaultKv::new();
     let kv_handle: StdArc<dyn crate::store::KvStore> = kv.clone();
-    let runtime = Runtime::new(&Config::default(), Some(kv_handle)).unwrap();
+    let storage: StdArc<dyn crate::store::Storage> =
+        StdArc::new(crate::store::KvStorage::new(kv_handle));
+    let runtime = Runtime::new(&Config::default(), Some(storage)).unwrap();
     let now = crate::utils::time::time_millis();
     runtime
         .store()

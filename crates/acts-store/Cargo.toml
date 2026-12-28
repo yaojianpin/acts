@@ -1,6 +1,6 @@
 [package]
 authors.workspace = true
-description = "external KvStore backends (sqlite / postgres / sled / rocksdb) and pid-consistent-hash sharding for the acts workflow engine"
+description = "storage contracts and backends (in-memory, SeaORM SQL, schema-to-KV sled/rocksdb, sharding) for the acts workflow engine"
 keywords = ["workflow", "store"]
 edition.workspace = true
 license.workspace = true
@@ -12,18 +12,25 @@ rust-version.workspace = true
 include = ["src/**/*", "LICENSE"]
 
 [dependencies]
-acts = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
+jsonschema = { workspace = true }
+parking_lot = { workspace = true }
 rocksdb = { workspace = true, optional = true }
+sea-orm = { workspace = true, optional = true }
+serde = { features = ["derive"], workspace = true }
 serde_json = { workspace = true }
+strum = { features = ["derive"], workspace = true }
 sled = { version = "0.34", optional = true }
-sqlx = { version = "0.8", features = ["runtime-tokio"], optional = true }
+thiserror = { workspace = true }
 tokio = { features = ["rt", "sync"], workspace = true }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 xxhash-rust = { workspace = true }
 
 [dev-dependencies]
+# `acts` depends on this crate's port surface; its dev-dependency on `acts` is
+# the integration test cycle Cargo permits for tests only.
 acts = { workspace = true, features = ["delivery"] }
 nanoid = { workspace = true }
 serde_json = { workspace = true }
@@ -37,8 +44,15 @@ tokio = { features = [
 tracing-subscriber = { features = ["env-filter"], workspace = true }
 
 [features]
-default = []
-postgres = ["dep:sqlx", "sqlx/postgres", "sqlx/tls-rustls"]
+default = ["memory"]
+memory = []
+postgres = [
+    "dep:sea-orm",
+    "sea-orm/sqlx-postgres",
+]
 rocksdb = ["dep:rocksdb"]
 sled = ["dep:sled"]
-sqlite = ["dep:sqlx", "sqlx/sqlite"]
+sqlite = [
+    "dep:sea-orm",
+    "sea-orm/sqlx-sqlite",
+]

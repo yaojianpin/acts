@@ -123,7 +123,12 @@ impl MessageExecutor {
     #[instrument(skip(self))]
     pub async fn rm(&self, id: &str) -> Result<bool> {
         self.principal.check(RM)?;
-        self.runtime.store().deliveries().delete(id).await
+        self.runtime
+            .store()
+            .deliveries()
+            .delete(id)
+            .await
+            .map_err(Into::into)
     }
 
     /// Clear error delivery rows: all of them (`None`) or only those of one
@@ -202,6 +207,7 @@ impl MessageExecutor {
             .collection::<crate::store::data::Channel>()
             .query(q)
             .await
+            .map_err(Into::into)
     }
 
     /// One persisted subscription by its channel key.

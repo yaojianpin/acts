@@ -130,7 +130,7 @@ pub struct HealthStatus {
     /// it only becomes `degraded` once loop ticks actually fail.
     pub state: String,
     /// The store-writer's queue and the backend's own write pressure
-    /// (`KvStore::saturated`). `saturated` is the exact flag
+    /// (`Storage::saturated`). `saturated` is the exact flag
     /// [`crate::Engine`] exposes as `store_writer_saturated`, so a status
     /// reader sees the same admission signal producers use.
     pub store_writer: StoreWriterStatus,
@@ -277,7 +277,7 @@ async fn collect_uncached(engine: &Engine) -> Result<SystemStatus> {
         .await?
         .count;
 
-    let usage = store.kv().usage().await?;
+    let usage = store.usage().await?;
     let storage = match usage {
         Some(usage) => StorageStatus {
             kind: usage.kind,

@@ -937,7 +937,7 @@ mod tests {
     #[cfg(feature = "delivery")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_subscription_is_persisted_and_restored_on_restart() {
-        let kv: Arc<dyn crate::store::KvStore> = Arc::new(crate::store::MemoryStore::new());
+        let kv: Arc<dyn crate::store::KvStore> = Arc::new(crate::store::KvMemoryStore::new());
         let engine = crate::Engine::builder()
             .set_store(kv.clone())
             .start()

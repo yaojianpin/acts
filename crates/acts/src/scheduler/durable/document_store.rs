@@ -9,11 +9,8 @@ use crate::scheduler::{
         },
     },
     durable::{
-        document::{ProcessDocumentCodec, ProcessDocumentError, ProcessLogCodec},
-        envelope::{
-            AGGREGATE_SCHEMA_VERSION, EnvelopeError, LEGACY_AGGREGATE_SCHEMA_VERSION,
-            ProcessEnvelope,
-        },
+        document::{ProcessDocumentError, ProcessLogCodec},
+        envelope::ProcessEnvelope,
         snapshot_codec::{HeadPayload, LogChanges, SnapshotCodecError},
     },
 };
@@ -52,7 +49,7 @@ pub(crate) struct ReplaceWrite {
 
 /// A loaded aggregate and the exact bytes observed from storage. The raw bytes
 /// are the CAS token. Re-encoding the snapshot is forbidden because a future
-/// codec may normalize legacy documents into different bytes.
+/// codec may normalize documents into different bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LoadedProcess {
     /// The decoded aggregate, shared with every reader of this load. A commit
@@ -67,7 +64,6 @@ pub(crate) struct LoadedProcess {
     epoch: u64,
     base_seq: u64,
     next_seq: u64,
-    legacy: bool,
     original_recovery_index: Option<Vec<u8>>,
     original_outbox_index: Option<Vec<u8>>,
     original_ready_index: Option<Vec<u8>>,
@@ -92,11 +88,6 @@ impl LoadedProcess {
     pub(crate) fn next_seq(&self) -> u64 {
         self.next_seq
     }
-    /// Whether this aggregate was loaded from a pre-L8 whole-snapshot
-    /// document and still needs its base snapshot written.
-    pub(crate) fn is_legacy(&self) -> bool {
-        self.legacy
-    }
     pub(crate) fn original_recovery_index(&self) -> Option<&[u8]> {
         self.original_recovery_index.as_deref()
     }
@@ -120,7 +111,6 @@ impl LoadedProcess {
         self.epoch = write.epoch;
         self.base_seq = write.base_seq;
         self.next_seq = write.next_seq;
-        self.legacy = false;
         self.original_recovery_index = write.recovery_index;
         self.original_outbox_index = write.outbox_index;
         self.original_ready_index = write.ready;
@@ -140,22 +130,11 @@ impl LoadedProcess {
         self.epoch = write.epoch;
         self.base_seq = write.base_seq;
         self.next_seq = write.next_seq;
-        self.legacy = false;
         self.original_outbox_index = write.outbox_index;
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct DocumentGuard {
-    pub(crate) key: String,
-    pub(crate) expected: Option<Vec<u8>>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum DocumentMutation {
-    Put { key: String, value: Vec<u8> },
-    Delete { key: String },
-}
+pub(crate) use acts_store::{DocumentGuard, DocumentMutation};
 
 /// Complete, validated installation intent for one atomic storage commit.
 /// Construction rejects ambiguous duplicate keys before any backend is called.
@@ -304,17 +283,6 @@ pub(crate) fn recovery_index_document(
         .transpose()
 }
 
-fn legacy_recovery_index_document(
-    snapshot: &ProcessSnapshot,
-) -> Result<Option<Vec<u8>>, DocumentRepositoryError> {
-    RecoveryIndex::project_legacy(snapshot)
-        .map(|index| {
-            RecoveryIndexCodec::encode(&index)
-                .map_err(|error| DocumentRepositoryError::RecoveryIndex(error.to_string()))
-        })
-        .transpose()
-}
-
 pub(crate) fn ready_index_key(process_id: &str) -> Result<String, DocumentRepositoryError> {
     encoded_process_key(READY_INDEX_KEY_PREFIX, process_id)
 }
@@ -381,9 +349,8 @@ fn next_counter(value: u64) -> Result<u64, DocumentRepositoryError> {
 /// The normal path appends one log entry that encodes only `changes` and
 /// writes a fresh head; the base snapshot is untouched. When the log window is
 /// full the same transaction instead writes a new base for `replacement` and
-/// deletes the folded entries. A loaded legacy document (or one whose
-/// migration could not be written) is rebased the same way, which is how a
-/// first commit after an old database opened upgrades it.
+/// deletes the folded entries. A partial aggregate with no base is rebased
+/// the same way.
 fn install_aggregate(
     loaded: &LoadedProcess,
     replacement: &ProcessSnapshot,
@@ -398,46 +365,45 @@ fn install_aggregate(
     // Deferred mutations: the head is always the first aggregate mutation, so
     // a fault aimed at the aggregate's exact key lands on the commit itself.
     let mut after_head: Vec<(String, Option<Vec<u8>>)> = Vec::new();
-    let (base, log_entry, base_seq, next_seq) =
-        if loaded.is_legacy() || loaded.original_base().is_none() {
-            // Rebase: the legacy (or partial) documents carry no base snapshot
-            // this format can append to.
-            let base = ProcessLogCodec::encode_base(replacement, 0)?;
-            transaction = match loaded.original_base() {
-                Some(previous) => transaction.require_exact(&base_key, previous.to_vec())?,
-                None => transaction.require_absent(&base_key)?,
-            };
-            after_head.push((base_key.clone(), Some(base.clone())));
-            (Some(base), None, 0, 0)
-        } else if loaded.next_seq().saturating_sub(loaded.base_seq()) >= MAX_LOG_ENTRIES {
-            // Compaction: fold the whole window into a fresh base and delete
-            // the entries in the same guarded batch.
-            let sequence = loaded.next_seq();
-            let base = ProcessLogCodec::encode_base(replacement, sequence)?;
-            let previous_base = loaded
-                .original_base()
-                .ok_or_else(|| DocumentStoreError("compaction requires a base snapshot".into()))?;
-            transaction = transaction.require_exact(&base_key, previous_base.to_vec())?;
-            for (log_sequence, bytes) in loaded.original_log() {
-                let entry_key = process_log_key(process_id, *log_sequence)?;
-                transaction = transaction.require_exact(&entry_key, bytes.clone())?;
-                after_head.push((entry_key, None));
-            }
-            after_head.push((base_key.clone(), Some(base.clone())));
-            (Some(base), None, sequence, sequence)
-        } else {
-            let sequence = loaded.next_seq();
-            let entry = ProcessLogCodec::encode_log(replacement, sequence, changes)?;
-            let entry_key = process_log_key(process_id, sequence)?;
-            transaction = transaction.require_absent(&entry_key)?;
-            after_head.push((entry_key, Some(entry.clone())));
-            (
-                None,
-                Some((sequence, entry)),
-                loaded.base_seq(),
-                next_counter(sequence)?,
-            )
+    let (base, log_entry, base_seq, next_seq) = if loaded.original_base().is_none() {
+        // Rebase: a partial aggregate carries no base snapshot this format
+        // can append to.
+        let base = ProcessLogCodec::encode_base(replacement, 0)?;
+        transaction = match loaded.original_base() {
+            Some(previous) => transaction.require_exact(&base_key, previous.to_vec())?,
+            None => transaction.require_absent(&base_key)?,
         };
+        after_head.push((base_key.clone(), Some(base.clone())));
+        (Some(base), None, 0, 0)
+    } else if loaded.next_seq().saturating_sub(loaded.base_seq()) >= MAX_LOG_ENTRIES {
+        // Compaction: fold the whole window into a fresh base and delete
+        // the entries in the same guarded batch.
+        let sequence = loaded.next_seq();
+        let base = ProcessLogCodec::encode_base(replacement, sequence)?;
+        let previous_base = loaded
+            .original_base()
+            .ok_or_else(|| DocumentStoreError("compaction requires a base snapshot".into()))?;
+        transaction = transaction.require_exact(&base_key, previous_base.to_vec())?;
+        for (log_sequence, bytes) in loaded.original_log() {
+            let entry_key = process_log_key(process_id, *log_sequence)?;
+            transaction = transaction.require_exact(&entry_key, bytes.clone())?;
+            after_head.push((entry_key, None));
+        }
+        after_head.push((base_key.clone(), Some(base.clone())));
+        (Some(base), None, sequence, sequence)
+    } else {
+        let sequence = loaded.next_seq();
+        let entry = ProcessLogCodec::encode_log(replacement, sequence, changes)?;
+        let entry_key = process_log_key(process_id, sequence)?;
+        transaction = transaction.require_absent(&entry_key)?;
+        after_head.push((entry_key, Some(entry.clone())));
+        (
+            None,
+            Some((sequence, entry)),
+            loaded.base_seq(),
+            next_counter(sequence)?,
+        )
+    };
     let head = ProcessLogCodec::encode_head(&HeadPayload {
         process_id: process_id.clone(),
         version: replacement.version.clone(),
@@ -707,8 +673,8 @@ pub(crate) fn build_create_transaction(
 ///
 /// The outbox index is part of the repair because it is derived state the
 /// aggregate fully determines: a document that no longer matches its records
-/// (an older database, an interrupted migration) is rewritten from the
-/// aggregate instead of being surfaced as a permanently poisoned run.
+/// (an older index, an interrupted repair) is rewritten from the aggregate
+/// instead of being surfaced as a permanently poisoned run.
 pub(crate) fn build_repair_transaction(
     loaded: &LoadedProcess,
     recovery_index: Option<&[u8]>,
@@ -882,68 +848,6 @@ fn guard_original_document(
     }
 }
 
-/// The transaction that upgrades one legacy whole-snapshot document to the L8
-/// family: a fresh head and base, in one guarded batch (the old head bytes are
-/// the guard). The derived indexes are bytes the legacy writer produced and
-/// stay untouched; a crash before the batch leaves the old document readable,
-/// and a retry after it sees the new head.
-pub(crate) fn build_migration_transaction(
-    loaded: &LoadedProcess,
-) -> Result<(DocumentTransaction, Vec<u8>, Vec<u8>), DocumentRepositoryError> {
-    if !loaded.is_legacy() {
-        return Err(DocumentStoreError("aggregate is already in the L8 format".into()).into());
-    }
-    let process_id = &loaded.snapshot.process_id;
-    let key = process_key(process_id)?;
-    let base_key = process_base_key(process_id)?;
-    let head = ProcessLogCodec::encode_head(&HeadPayload {
-        process_id: process_id.clone(),
-        version: loaded.snapshot.version.clone(),
-        epoch: 0,
-        base_seq: 0,
-        next_seq: 0,
-    })?;
-    let base = ProcessLogCodec::encode_base(&loaded.snapshot, 0)?;
-    // The head guard is the transition's version guard: any concurrent writer
-    // installs different head bytes. A base document left by an interrupted or
-    // older attempt is unreferenced by the legacy head and is replaced rather
-    // than guarded, so a first commit after an old database still upgrades.
-    let mut transaction =
-        DocumentTransaction::new().require_exact(&key, loaded.original_document().to_vec())?;
-    transaction = match loaded.original_base() {
-        Some(previous) => transaction.require_exact(&base_key, previous.to_vec())?,
-        None => transaction,
-    };
-    for (sequence, bytes) in loaded.original_log() {
-        let entry_key = process_log_key(process_id, *sequence)?;
-        transaction = transaction
-            .require_exact(&entry_key, bytes.clone())?
-            .delete(&entry_key)?;
-    }
-    transaction = transaction
-        .put(&key, head.clone())?
-        .put(&base_key, base.clone())?;
-    transaction.validate()?;
-    Ok((transaction, head, base))
-}
-
-pub(crate) fn install_migration(
-    loaded: LoadedProcess,
-    head: Vec<u8>,
-    base: Vec<u8>,
-) -> LoadedProcess {
-    LoadedProcess {
-        original_document: head,
-        original_base: Some(base),
-        original_log: BTreeMap::new(),
-        epoch: 0,
-        base_seq: 0,
-        next_seq: 0,
-        legacy: false,
-        ..loaded
-    }
-}
-
 pub(crate) fn loaded_after_write(snapshot: &ProcessSnapshot, write: ReplaceWrite) -> LoadedProcess {
     LoadedProcess {
         snapshot: std::sync::Arc::new(snapshot.clone()),
@@ -956,7 +860,6 @@ pub(crate) fn loaded_after_write(snapshot: &ProcessSnapshot, write: ReplaceWrite
         epoch: write.epoch,
         base_seq: write.base_seq,
         next_seq: write.next_seq,
-        legacy: false,
         original_recovery_index: write.recovery_index,
         original_outbox_index: write.outbox_index,
         original_ready_index: write.ready,
@@ -1041,126 +944,67 @@ fn decode_loaded_process_with(
 ) -> Result<LoadedProcess, DocumentRepositoryError> {
     let envelope = ProcessEnvelope::decode(&original_document)
         .map_err(|source| corrupt_process(process_id, source.into()))?;
-    let (snapshot, stored_base, stored_log, epoch, base_seq, next_seq, legacy) =
-        match envelope.schema_version {
-            LEGACY_AGGREGATE_SCHEMA_VERSION => {
-                let snapshot = ProcessDocumentCodec::decode_payload(&envelope.payload)
-                    .map_err(|source| corrupt_process(process_id, source))?;
-                // A pre-L8 head cannot reference a base or log, but an older
-                // writer may have left them behind. Retain the observed bytes
-                // so migration and reclaim delete the whole family.
-                let stale_log = log_entries
-                    .iter()
-                    .filter_map(|(key, bytes)| {
-                        process_log_sequence(process_id, key).map(|seq| (seq, bytes.clone()))
-                    })
-                    .collect();
-                (snapshot, original_base, stale_log, 0, 0, 0, true)
-            }
-            AGGREGATE_SCHEMA_VERSION => {
-                let head = ProcessLogCodec::decode_head_payload(&envelope.payload)
-                    .map_err(|source| corrupt_process(process_id, source))?;
-                if head.process_id != process_id {
-                    return Err(corrupt_log(
-                        process_id,
-                        format!("head names {:?}", head.process_id),
-                    ));
-                }
-                let base_bytes = original_base
-                    .ok_or_else(|| corrupt_log(process_id, "L8 aggregate has no base snapshot"))?;
-                let base_envelope = ProcessEnvelope::decode(&base_bytes)
-                    .map_err(|source| corrupt_process(process_id, source.into()))?;
-                if base_envelope.schema_version != AGGREGATE_SCHEMA_VERSION {
-                    return Err(corrupt_log(
-                        process_id,
-                        format!(
-                            "base uses schema {} instead of {AGGREGATE_SCHEMA_VERSION}",
-                            base_envelope.schema_version
-                        ),
-                    ));
-                }
-                let (base_seq_seen, base) =
-                    ProcessLogCodec::decode_base_payload(&base_envelope.payload)
-                        .map_err(|source| corrupt_process(process_id, source))?;
-                if base_seq_seen != head.base_seq {
-                    return Err(corrupt_log(
-                        process_id,
-                        format!(
-                            "base covers sequence {base_seq_seen}, head expects {}",
-                            head.base_seq
-                        ),
-                    ));
-                }
-                let mut stored_log = BTreeMap::new();
-                let mut payloads = Vec::new();
-                for (key, bytes) in log_entries {
-                    let entry_envelope = ProcessEnvelope::decode(bytes)
-                        .map_err(|source| corrupt_process(process_id, source.into()))?;
-                    if entry_envelope.schema_version != AGGREGATE_SCHEMA_VERSION {
-                        return Err(corrupt_log(
-                            process_id,
-                            format!("log entry {key:?} uses a foreign schema"),
-                        ));
-                    }
-                    let entry = ProcessLogCodec::decode_log_payload(&entry_envelope.payload)
-                        .map_err(|source| corrupt_process(process_id, source))?;
-                    let expected_key = process_log_key(process_id, entry.sequence)?;
-                    if key != &expected_key {
-                        return Err(corrupt_log(
-                            process_id,
-                            format!("log key {key:?} does not name sequence {}", entry.sequence),
-                        ));
-                    }
-                    // Entries outside the head's window belong to a commit
-                    // that landed after this head was read: the head/base view
-                    // is still consistent without them, and the next load sees
-                    // the newer head. Missing in-window entries are damage.
-                    if entry.sequence < head.base_seq || entry.sequence >= head.next_seq {
-                        continue;
-                    }
-                    stored_log.insert(entry.sequence, bytes.clone());
-                    payloads.push(entry);
-                }
-                for sequence in head.base_seq..head.next_seq {
-                    if !stored_log.contains_key(&sequence) {
-                        return Err(corrupt_log(
-                            process_id,
-                            format!("log sequence {sequence} is missing"),
-                        ));
-                    }
-                }
-                payloads.sort_by_key(|entry| entry.sequence);
-                let snapshot = ProcessLogCodec::assemble(base, &head, &payloads)
-                    .map_err(|source| corrupt_process(process_id, source))?;
-                (
-                    snapshot,
-                    Some(base_bytes),
-                    stored_log,
-                    head.epoch,
-                    head.base_seq,
-                    head.next_seq,
-                    false,
-                )
-            }
-            other => {
-                return Err(corrupt_process(
-                    process_id,
-                    EnvelopeError::UnsupportedSchema(other).into(),
-                ));
-            }
-        };
-    if snapshot.process_id != process_id {
-        return Err(DocumentRepositoryError::ProcessIdentityMismatch {
-            requested: process_id.into(),
-            stored: snapshot.process_id,
-        });
+    let head = ProcessLogCodec::decode_head_payload(&envelope.payload)
+        .map_err(|source| corrupt_process(process_id, source))?;
+    if head.process_id != process_id {
+        return Err(corrupt_log(
+            process_id,
+            format!("head names {:?}", head.process_id),
+        ));
     }
+    let base_bytes =
+        original_base.ok_or_else(|| corrupt_log(process_id, "aggregate has no base snapshot"))?;
+    let base_envelope = ProcessEnvelope::decode(&base_bytes)
+        .map_err(|source| corrupt_process(process_id, source.into()))?;
+    let (base_seq_seen, base) = ProcessLogCodec::decode_base_payload(&base_envelope.payload)
+        .map_err(|source| corrupt_process(process_id, source))?;
+    if base_seq_seen != head.base_seq {
+        return Err(corrupt_log(
+            process_id,
+            format!(
+                "base covers sequence {base_seq_seen}, head expects {}",
+                head.base_seq
+            ),
+        ));
+    }
+    let mut stored_log = BTreeMap::new();
+    let mut payloads = Vec::new();
+    for (key, bytes) in log_entries {
+        let entry_envelope = ProcessEnvelope::decode(bytes)
+            .map_err(|source| corrupt_process(process_id, source.into()))?;
+        let entry = ProcessLogCodec::decode_log_payload(&entry_envelope.payload)
+            .map_err(|source| corrupt_process(process_id, source))?;
+        let expected_key = process_log_key(process_id, entry.sequence)?;
+        if key != &expected_key {
+            return Err(corrupt_log(
+                process_id,
+                format!("log key {key:?} does not name sequence {}", entry.sequence),
+            ));
+        }
+        // Entries outside the head's window belong to a commit that landed
+        // after this head was read: the head/base view is still consistent
+        // without them, and the next load sees the newer head. Missing
+        // in-window entries are damage.
+        if entry.sequence < head.base_seq || entry.sequence >= head.next_seq {
+            continue;
+        }
+        stored_log.insert(entry.sequence, bytes.clone());
+        payloads.push(entry);
+    }
+    for sequence in head.base_seq..head.next_seq {
+        if !stored_log.contains_key(&sequence) {
+            return Err(corrupt_log(
+                process_id,
+                format!("log sequence {sequence} is missing"),
+            ));
+        }
+    }
+    payloads.sort_by_key(|entry| entry.sequence);
+    let snapshot = ProcessLogCodec::assemble(base, &head, &payloads)
+        .map_err(|source| corrupt_process(process_id, source))?;
     if !allow_index_mismatch {
         let expected_recovery_index = recovery_index_document(&snapshot)?;
-        let legacy_recovery_index = legacy_recovery_index_document(&snapshot)?;
-        if original_recovery_index.as_deref() != expected_recovery_index.as_deref()
-            && original_recovery_index.as_deref() != legacy_recovery_index.as_deref()
-        {
+        if original_recovery_index.as_deref() != expected_recovery_index.as_deref() {
             return Err(DocumentRepositoryError::RecoveryIndexMismatch {
                 process_id: process_id.into(),
             });
@@ -1175,12 +1019,11 @@ fn decode_loaded_process_with(
     Ok(LoadedProcess {
         snapshot: std::sync::Arc::new(snapshot),
         original_document,
-        original_base: stored_base,
+        original_base: Some(base_bytes),
         original_log: stored_log,
-        epoch,
-        base_seq,
-        next_seq,
-        legacy,
+        epoch: head.epoch,
+        base_seq: head.base_seq,
+        next_seq: head.next_seq,
         original_recovery_index,
         original_outbox_index,
         original_ready_index,
@@ -1213,12 +1056,6 @@ fn process_log_key(process_id: &str, sequence: u64) -> Result<String, DocumentRe
         process_log_prefix(process_id)?,
         sequence
     ))
-}
-
-fn process_log_sequence(process_id: &str, key: &str) -> Option<u64> {
-    let prefix = process_log_prefix(process_id).ok()?;
-    let sequence: u64 = key.strip_prefix(&prefix)?.parse().ok()?;
-    (process_log_key(process_id, sequence).ok().as_deref() == Some(key)).then_some(sequence)
 }
 
 /// Whether `key` is a process head (not the base or a log entry under it).
@@ -1353,7 +1190,6 @@ mod tests {
     use crate::scheduler::core::model::task_graph::{TaskId, TaskState};
     use crate::scheduler::core::model::transition_plan::ProcessVersion;
     use crate::scheduler::core::outbox::records::{OutboxId, OutboxRecord};
-    use crate::scheduler::durable::snapshot_codec::SnapshotCodecV3;
     use std::collections::HashMap;
 
     fn source_snapshot() -> ProcessSnapshot {
@@ -1509,18 +1345,6 @@ mod tests {
         assert!(!is_process_head_key(PROCESS_KEY_PREFIX));
     }
 
-    /// A log key names its sequence only in canonical zero-padded form, and
-    /// only under its own process's prefix.
-    #[test]
-    fn log_sequence_parsing_is_canonical() {
-        let key = process_log_key("p", 5).unwrap();
-        assert_eq!(process_log_sequence("p", &key), Some(5));
-        assert_eq!(process_log_sequence("q", &key), None);
-        let prefix = process_log_prefix("p").unwrap();
-        assert_eq!(process_log_sequence("p", &format!("{prefix}abc")), None);
-        assert_eq!(process_log_sequence("p", &format!("{prefix}5")), None);
-    }
-
     #[test]
     fn replace_and_confirm_transactions_reject_a_foreign_snapshot() {
         let source = source_snapshot();
@@ -1558,21 +1382,20 @@ mod tests {
         );
     }
 
-    /// A legacy or partially written aggregate is rebased: a missing base is
-    /// guarded absent, an existing stale base is guarded exactly.
+    /// A partially written aggregate is rebased: a missing base is guarded
+    /// absent, an existing stale base is guarded exactly.
     #[test]
     fn replace_transaction_rebases_an_aggregate_without_a_base() {
         let source = source_snapshot();
         let base_key = process_base_key(&source.process_id).unwrap();
-        let mut legacy = loaded_aggregate(&source);
-        legacy.legacy = true;
-        legacy.original_base = None;
-        legacy.original_log.clear();
+        let mut partial = loaded_aggregate(&source);
+        partial.original_base = None;
+        partial.original_log.clear();
 
         let InstallWrite {
             transaction, write, ..
         } = build_replace_transaction(
-            &legacy,
+            &partial,
             &source,
             &BTreeMap::new(),
             None,
@@ -1590,9 +1413,13 @@ mod tests {
                 .any(|guard| { guard.key == base_key && guard.expected.is_none() })
         );
 
-        let mut stale_base = legacy.clone();
+        // A full log window compacts into a fresh base and guards the base it
+        // observed, so a concurrent replacement of that base is refused.
+        let mut stale_base = loaded_aggregate(&source);
         stale_base.original_base = Some(b"stale base".to_vec());
-        let InstallWrite { transaction, .. } = build_replace_transaction(
+        stale_base.base_seq = 0;
+        stale_base.next_seq = MAX_LOG_ENTRIES;
+        let InstallWrite { transaction, write } = build_replace_transaction(
             &stale_base,
             &source,
             &BTreeMap::new(),
@@ -1600,42 +1427,11 @@ mod tests {
             &LogChanges::default(),
         )
         .unwrap();
+        assert!(write.base.is_some());
+        assert!(write.log_entry.is_none());
         assert!(transaction.guards().iter().any(|guard| {
             guard.key == base_key && guard.expected.as_deref() == Some(b"stale base".as_slice())
         }));
-    }
-
-    /// An L8 aggregate whose base document is missing but whose head says it
-    /// is not legacy is the same rebase: the head is kept, a fresh base is
-    /// guarded absent. This is the non-legacy half of the rebase decision.
-    #[test]
-    fn replace_transaction_rebases_a_partial_l8_aggregate() {
-        let source = source_snapshot();
-        let base_key = process_base_key(&source.process_id).unwrap();
-        let mut partial = loaded_aggregate(&source);
-        partial.legacy = false;
-        partial.original_base = None;
-        partial.original_log.clear();
-        assert!(!partial.is_legacy());
-        assert!(partial.original_base().is_none());
-
-        let InstallWrite { transaction, write } = build_replace_transaction(
-            &partial,
-            &source,
-            &BTreeMap::new(),
-            None,
-            &LogChanges::default(),
-        )
-        .unwrap();
-        assert!(write.base.is_some());
-        assert_eq!(write.base_seq, 0);
-        assert_eq!(write.next_seq, 0);
-        let guard = transaction
-            .guards()
-            .iter()
-            .find(|guard| guard.key == base_key)
-            .expect("the rebase must guard the base key");
-        assert!(guard.expected.is_none());
     }
 
     /// The repair batch guards every observed document and rewrites only the
@@ -1778,50 +1574,6 @@ mod tests {
         assert!(head_guard.expected.is_none());
     }
 
-    /// Migration is only meaningful for a legacy aggregate, and it replaces a
-    /// stale base and deletes stale log entries the legacy head cannot name.
-    #[test]
-    fn migration_transaction_replaces_stale_family_documents() {
-        let error = build_migration_transaction(&loaded_aggregate(&source_snapshot()))
-            .map(|_| ())
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("already in the L8 format"));
-
-        let source = source_snapshot();
-        let log_key = process_log_key("process", 0).unwrap();
-        let legacy = LoadedProcess {
-            snapshot: std::sync::Arc::new(source.clone()),
-            original_document: ProcessDocumentCodec::encode(&source).unwrap(),
-            original_base: Some(b"stale base".to_vec()),
-            original_log: BTreeMap::from([(0, b"stale log".to_vec())]),
-            epoch: 0,
-            base_seq: 0,
-            next_seq: 0,
-            legacy: true,
-            original_recovery_index: None,
-            original_outbox_index: None,
-            original_ready_index: None,
-        };
-        let (transaction, head, base) = build_migration_transaction(&legacy).unwrap();
-        assert!(transaction.guards().iter().any(|guard| {
-            guard.key == log_key && guard.expected.as_deref() == Some(b"stale log".as_slice())
-        }));
-        assert!(
-            transaction
-                .mutations()
-                .contains(&DocumentMutation::Delete { key: log_key })
-        );
-        assert!(transaction.mutations().contains(&DocumentMutation::Put {
-            key: process_key("process").unwrap(),
-            value: head,
-        }));
-        assert!(transaction.mutations().contains(&DocumentMutation::Put {
-            key: process_base_key("process").unwrap(),
-            value: base,
-        }));
-    }
-
     /// Every inconsistency the loader can detect is classified, and a valid
     /// family loads.
     #[test]
@@ -1845,7 +1597,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(loaded.snapshot.as_ref(), &source);
-        assert!(!loaded.is_legacy());
         assert_eq!(loaded.original_log().len(), 1);
 
         // The head must name the process it is filed under.
@@ -1868,12 +1619,13 @@ mod tests {
             .to_string();
         assert!(error.contains("no base snapshot"));
 
-        // A legacy-schema base is not this family.
-        let legacy_base = ProcessEnvelope::seal(SnapshotCodecV3::encode(&source).unwrap()).unwrap();
+        // A base under another schema version is refused by the envelope.
+        let mut foreign_base = base.clone();
+        foreign_base[8..10].copy_from_slice(&1u16.to_be_bytes());
         let error = decode_loaded_process(
             "process",
             head.clone(),
-            Some(legacy_base),
+            Some(foreign_base),
             &[],
             None,
             None,
@@ -1881,7 +1633,7 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(error.contains("base uses schema"));
+        assert!(error.contains("UnsupportedSchema(1)"));
 
         // The base must cover the sequence the head claims.
         let moved_base = ProcessLogCodec::encode_base(&source, 7).unwrap();
@@ -1913,19 +1665,20 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("does not name sequence"));
-        let legacy_log = ProcessEnvelope::seal(SnapshotCodecV3::encode(&source).unwrap()).unwrap();
+        let mut foreign_log = log.clone();
+        foreign_log[8..10].copy_from_slice(&1u16.to_be_bytes());
         let error = decode_loaded_process(
             "process",
             head.clone(),
             Some(base.clone()),
-            &[(log_key.clone(), legacy_log)],
+            &[(log_key.clone(), foreign_log)],
             recovery.clone(),
             outbox.clone(),
             None,
         )
         .unwrap_err()
         .to_string();
-        assert!(error.contains("foreign schema"));
+        assert!(error.contains("UnsupportedSchema(1)"));
 
         // An in-window sequence with no entry is damage; an out-of-window
         // entry is a newer commit and is simply not folded in.
@@ -1978,43 +1731,13 @@ mod tests {
         assert_eq!(loaded.original_log().len(), 1);
         assert_eq!(loaded.base_seq(), 2);
 
-        // The decoded snapshot must be the requested process.
-        let legacy = ProcessDocumentCodec::encode(&source).unwrap();
-        let error = decode_loaded_process("other", legacy.clone(), None, &[], None, None, None)
-            .unwrap_err();
-        assert_eq!(
-            error,
-            DocumentRepositoryError::ProcessIdentityMismatch {
-                requested: "other".into(),
-                stored: "process".into(),
-            }
-        );
-
-        // A legacy head keeps stale log documents so migration/reclaim can
-        // delete them, and the derived indexes must match the rebuilt snapshot.
-        let legacy_loaded = decode_loaded_process(
-            "process",
-            legacy.clone(),
-            Some(b"stale base".to_vec()),
-            &[(log_key.clone(), log.clone())],
-            recovery.clone(),
-            outbox.clone(),
-            None,
-        )
-        .unwrap();
-        assert!(legacy_loaded.is_legacy());
-        assert_eq!(legacy_loaded.original_log().len(), 1);
-        assert_eq!(
-            legacy_loaded.original_base(),
-            Some(b"stale base".as_slice())
-        );
-
+        // The derived indexes must match the rebuilt snapshot.
         assert!(matches!(
             decode_loaded_process(
                 "process",
-                legacy.clone(),
-                None,
-                &[],
+                head.clone(),
+                Some(base.clone()),
+                &[(log_key.clone(), log.clone())],
                 Some(b"wrong recovery".to_vec()),
                 outbox.clone(),
                 None
@@ -2022,29 +1745,12 @@ mod tests {
             Err(DocumentRepositoryError::RecoveryIndexMismatch { .. })
         ));
 
-        // A pre-A2 recovery projection (every non-terminal operation) still
-        // loads: it differs from the current projection but matches the legacy
-        // one, so the second half of the mismatch detection is what saves it.
-        let legacy_recovery = legacy_recovery_index_document(&source).unwrap();
-        assert_ne!(legacy_recovery, recovery);
-        let accepted = decode_loaded_process(
-            "process",
-            legacy.clone(),
-            None,
-            &[],
-            legacy_recovery,
-            outbox.clone(),
-            None,
-        )
-        .unwrap();
-        assert!(accepted.is_legacy());
-
         assert!(matches!(
             decode_loaded_process(
                 "process",
-                legacy,
-                None,
-                &[],
+                head,
+                Some(base),
+                &[(log_key, log)],
                 recovery,
                 Some(b"wrong outbox".to_vec()),
                 None

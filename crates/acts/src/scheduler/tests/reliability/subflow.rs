@@ -313,7 +313,7 @@ async fn assert_no_created(sig: &Signal<(String, String)>) {
 // SUBFLOW × store fault — a fault on the child's own start write
 // ---------------------------------------------------------------------------
 
-/// The store every cell here runs on: a `MemoryStore` that watches the starts
+/// The store every cell here runs on: a `KvMemoryStore` that watches the starts
 /// of runs — the first write of a run's aggregate key — so a cell can count how
 /// many runs were created and prove a child was never duplicated. The census is
 /// the durable one the row model cannot give: a run's *start* has no row until
@@ -337,7 +337,7 @@ async fn assert_no_created(sig: &Signal<(String, String)>) {
 /// never propagated into the operation — so the start's durable unit, the aggregate
 /// transaction, is what a fault has to break to reach the subflow effect.
 struct SubflowKv {
-    inner: MemoryStore,
+    inner: KvMemoryStore,
     /// The aggregate keys that must pass: the runs the cell starts itself.
     allowed: Mutex<Vec<String>>,
     armed: AtomicBool,
@@ -352,7 +352,7 @@ struct SubflowKv {
 impl SubflowKv {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            inner: MemoryStore::new(),
+            inner: KvMemoryStore::new(),
             allowed: Mutex::new(Vec::new()),
             armed: AtomicBool::new(false),
             fired: AtomicUsize::new(0),
@@ -445,36 +445,51 @@ impl SubflowKv {
 
 #[async_trait::async_trait]
 impl KvStore for SubflowKv {
-    async fn one(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, crate::StoreError> {
         self.inner.one(key).await
     }
 
-    async fn many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+    async fn many(
+        &self,
+        keys: &[String],
+    ) -> std::result::Result<Vec<Option<Vec<u8>>>, crate::StoreError> {
         self.inner.many(keys).await
     }
 
-    async fn put(&self, key: &str, value: Vec<u8>) -> Result<()> {
+    async fn put(&self, key: &str, value: Vec<u8>) -> std::result::Result<(), crate::StoreError> {
         if self.hit(std::iter::once(key.to_string())).is_some() {
-            return Err(ActError::Store("injected: child start refused".to_string()));
+            return Err(crate::StoreError::Store(
+                "injected: child start refused".to_string(),
+            ));
         }
         self.inner.put(key, value).await
     }
 
-    async fn delete(&self, key: &str) -> Result<()> {
+    async fn delete(&self, key: &str) -> std::result::Result<(), crate::StoreError> {
         self.inner.delete(key).await
     }
 
-    async fn batch(&self, ops: &[StoreBatchOp], guards: &[StoreGuard]) -> Result<bool> {
+    async fn batch(
+        &self,
+        ops: &[StoreBatchOp],
+        guards: &[StoreGuard],
+    ) -> std::result::Result<bool, crate::StoreError> {
         let keys = ops.iter().map(|op| match op {
             StoreBatchOp::Put { key, .. } | StoreBatchOp::Delete { key } => key.clone(),
         });
         if self.hit(keys).is_some() {
-            return Err(ActError::Store("injected: child start refused".to_string()));
+            return Err(crate::StoreError::Store(
+                "injected: child start refused".to_string(),
+            ));
         }
         self.inner.batch(ops, guards).await
     }
 
-    async fn scan_prefix(&self, key: &str, options: ScanOptions) -> Result<Vec<(String, Vec<u8>)>> {
+    async fn scan_prefix(
+        &self,
+        key: &str,
+        options: ScanOptions,
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
         self.inner.scan_prefix(key, options).await
     }
 }

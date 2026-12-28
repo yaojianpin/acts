@@ -21,7 +21,7 @@ use crate::{
         core::health::{CleanupMetrics, SchedulerHealth},
         shell::{ProcRead, TimerGuider, Workers, timers as shell_timers, validation::SchemaCache},
     },
-    store::{KvStore, Store, writebehind},
+    store::{Storage, Store, writebehind},
     utils::{self, LaneRouter, consts},
 };
 
@@ -131,7 +131,7 @@ impl Runtime {
         &self.writer
     }
 
-    pub fn new(config: &Config, store: Option<Arc<dyn KvStore>>) -> crate::Result<Arc<Self>> {
+    pub fn new(config: &Config, store: Option<Arc<dyn Storage>>) -> crate::Result<Arc<Self>> {
         let runtime = Self::create(config, store, false)?;
         Ok(runtime)
     }
@@ -147,7 +147,7 @@ impl Runtime {
     /// behaviour.
     pub(crate) fn new_gated(
         config: &Config,
-        store: Option<Arc<dyn KvStore>>,
+        store: Option<Arc<dyn Storage>>,
     ) -> crate::Result<Arc<Self>> {
         Self::create(config, store, true)
     }
@@ -351,7 +351,7 @@ impl Runtime {
             "store writer drained at shutdown"
         );
         let flush_started = std::time::Instant::now();
-        if let Err(error) = self.store.kv().flush().await {
+        if let Err(error) = self.store.flush().await {
             warn!(error = %error, "store flush at shutdown failed");
         }
         debug!(
@@ -744,7 +744,7 @@ impl Runtime {
 
     fn create(
         config: &Config,
-        store: Option<Arc<dyn KvStore>>,
+        store: Option<Arc<dyn Storage>>,
         start_gated: bool,
     ) -> crate::Result<Arc<Runtime>> {
         // refuse a config that switches the runaway protections off
@@ -755,9 +755,9 @@ impl Runtime {
         // gate: same hash, same lane count, so a process keeps one queue and
         // one execution lane.
         let router = Arc::new(LaneRouter::new(config.scheduler_workers()));
-        let store = Arc::new(Store::new(
-            store.unwrap_or_else(|| Arc::new(crate::store::MemoryStore::new())),
-        ));
+        let store = Arc::new(Store::new(store.unwrap_or_else(|| {
+            Arc::new(crate::store::MemoryStore::new()) as Arc<dyn Storage>
+        })));
         let writer = writebehind::StoreWriter::spawn(
             store.clone(),
             config.scheduler_workers(),
@@ -787,7 +787,7 @@ impl Runtime {
         #[cfg(test)]
         let _ = schedule.cleanup;
         let (workers, wake_rx) = Workers::new_with_admissions(
-            store.kv(),
+            store.documents(),
             Workers::caps_from_config(config),
             config.max_node_run_times() as u64,
             // A timer's idle round is deferred by the ready/timer interval,

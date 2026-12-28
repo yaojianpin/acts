@@ -2848,7 +2848,7 @@ async fn run_handle_reports_a_terminated_root() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn run_handle_waits_across_a_restart_on_the_same_pid() {
-    let store: Arc<dyn crate::KvStore> = Arc::new(crate::store::MemoryStore::new());
+    let store: Arc<dyn crate::KvStore> = Arc::new(crate::store::KvMemoryStore::new());
     let engine = Engine::builder()
         .set_store(store.clone())
         .start()

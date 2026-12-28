@@ -49,7 +49,7 @@ impl DbCollectionIden for Event {
         1
     }
 
-    fn upcast(value: JsonValue) -> Result<Self> {
+    fn upcast(value: JsonValue) -> std::result::Result<Self, crate::StoreError> {
         let v = value.get("v").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
         match v {
             0 => {
@@ -80,7 +80,7 @@ impl DbCollectionIden for Event {
                 Self::upcast_current(value)
             }
             _ if v == Self::version() => Self::upcast_current(value),
-            _ => Err(crate::ActError::Store(format!(
+            _ => Err(crate::StoreError::Store(format!(
                 "unsupported event version: {}",
                 v
             ))),

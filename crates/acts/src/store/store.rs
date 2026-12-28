@@ -6,35 +6,62 @@ use serde_json::Value as JsonValue;
 use std::fmt::Debug;
 use tracing::trace;
 
-use crate::store::KvStore;
 use crate::{
     ActError, Result, Trigger, Vars, Workflow,
     scheduler::TaskState,
-    store::{Model, Package},
+    store::{
+        CollectionSchema, ConditionalWrite, DbCollection, DbCollectionIden, DocLocks,
+        DocumentStore, DocumentWrite, IntoStorage, ProjectionHint, Storage, StorageUsage,
+        TypedCollection,
+        data::{Model, Package},
+        lock_docs,
+    },
     utils,
 };
 
+use super::data;
 #[cfg(feature = "delivery")]
 use super::data::DeliveryStatus;
-use super::{
-    DbCollection, DbCollectionIden, StoreBatchOp, StoreIden,
-    collection::{DocLocks, KvCollection, lock_docs},
-    data,
-};
 
 pub struct Store {
-    kv: Arc<dyn KvStore>,
+    storage: Arc<dyn Storage>,
 }
 
 impl Store {
-    pub fn new(kv: Arc<dyn KvStore>) -> Self {
-        Self { kv }
+    pub fn new<S: IntoStorage>(storage: S) -> Self {
+        Self {
+            storage: storage.into_storage(),
+        }
     }
 
-    /// The raw key-value backend. The kernel host's aggregate documents live
-    /// beside the engine's rows in the same store.
-    pub(crate) fn kv(&self) -> Arc<dyn KvStore> {
-        self.kv.clone()
+    /// The storage backend the kernel was handed (used to restart an engine
+    /// over the same database or to inspect its capabilities).
+    pub fn storage(&self) -> Arc<dyn Storage> {
+        self.storage.clone()
+    }
+
+    /// The aggregate document port used by the scheduler kernel.
+    pub fn documents(&self) -> Arc<dyn DocumentStore> {
+        self.storage.documents()
+    }
+
+    pub(crate) async fn flush(&self) -> Result<()> {
+        self.storage.flush().await.map_err(Into::into)
+    }
+
+    pub(crate) fn saturated(&self) -> bool {
+        self.storage.saturated()
+    }
+
+    pub(crate) async fn usage(&self) -> Result<Option<StorageUsage>> {
+        self.storage.usage().await.map_err(Into::into)
+    }
+
+    fn typed<DATA>(&self) -> TypedCollection<DATA>
+    where
+        DATA: DbCollectionIden,
+    {
+        TypedCollection::new(self.storage.clone(), CollectionSchema::of::<DATA>())
     }
 
     /// One collection of documents, keyed by the type's [`DbCollectionIden`]
@@ -45,8 +72,7 @@ impl Store {
         DATA:
             DbCollectionIden + Serialize + DeserializeOwned + Send + Sync + Clone + Debug + 'static,
     {
-        let prefix = DATA::iden();
-        Arc::new(KvCollection::new(&prefix, self.kv.clone()))
+        Arc::new(self.typed::<DATA>())
     }
 
     pub fn tasks(&self) -> Arc<dyn DbCollection<Item = data::Task>> {
@@ -74,8 +100,8 @@ impl Store {
         row: &T,
         revision: F,
         allow_equal: bool,
-        hint: Option<super::ProjectionHint<T>>,
-    ) -> Result<super::ConditionalWrite>
+        hint: Option<ProjectionHint<T>>,
+    ) -> Result<ConditionalWrite>
     where
         T: DbCollectionIden
             + Serialize
@@ -89,9 +115,10 @@ impl Store {
         R: Ord,
         F: Fn(&T) -> Option<R>,
     {
-        KvCollection::<T>::new(&T::iden(), self.kv.clone())
+        self.typed::<T>()
             .write_if_newer_with(row, revision, allow_equal, hint)
             .await
+            .map_err(Into::into)
     }
 
     /// One projection row with its exact stored bytes, for
@@ -100,9 +127,10 @@ impl Store {
     where
         T: DbCollectionIden + DeserializeOwned + Send + Sync + 'static,
     {
-        KvCollection::<T>::new(&T::iden(), self.kv.clone())
+        self.typed::<T>()
             .find_with_bytes(id)
             .await
+            .map_err(Into::into)
     }
 
     pub fn packages(&self) -> Arc<dyn DbCollection<Item = data::Package>> {
@@ -156,10 +184,10 @@ impl Store {
         DATA:
             DbCollectionIden + Serialize + DeserializeOwned + Send + Sync + Clone + Debug + 'static,
     {
-        let prefix = DATA::iden();
-        KvCollection::<DATA>::new(&prefix, self.kv.clone())
+        self.typed::<DATA>()
             .rebuild_index()
             .await
+            .map_err(Into::into)
     }
 
     /// Rebuild all collection index entries from stored data documents.
@@ -273,7 +301,7 @@ impl Store {
                     content_hash: hash,
                     ..pack.clone()
                 };
-                packages.upsert(&data).await
+                packages.upsert(&data).await.map_err(Into::into)
             }
             None => {
                 let data = Package {
@@ -281,7 +309,7 @@ impl Store {
                     content_hash: hash,
                     ..pack.clone()
                 };
-                packages.create(&data).await
+                packages.create(&data).await.map_err(Into::into)
             }
         }
     }
@@ -305,45 +333,41 @@ impl Store {
         // trigger rows it owns (`DocLocks::lock_more`), so a concurrent
         // deploy/remove of the model or a concurrent arm of one of its
         // triggers cannot interleave.
-        let models = KvCollection::<Model>::new(StoreIden::Models.as_ref(), self.kv.clone());
-        let mut locks = lock_docs([models.data_key(&model.id)]).await;
-        let mut ops = self.model_deploy_ops(model, view).await?;
-        ops.extend(
-            self.trigger_ops(&model.on, &model.id, &model.ver, &mut locks)
+        let models = self.typed::<Model>();
+        let mut locks = lock_docs([models.lock_key(&model.id)]).await;
+        let mut writes = self.model_deploy_writes(model, view).await?;
+        writes.extend(
+            self.trigger_writes(&model.on, &model.id, &model.ver, &mut locks)
                 .await?,
         );
-        self.kv.batch(&ops, &[]).await?;
+        self.storage.apply(&writes, &[], &[]).await?;
         Ok(true)
     }
 
-    /// KV mutations of the model row itself (create or re-deploy update) —
-    /// re-deploys keep the deployed version and the original creation time.
-    async fn model_deploy_ops(
+    /// The model row itself (create or re-deploy update) — re-deploys keep
+    /// the deployed version and the original creation time.
+    async fn model_deploy_writes(
         &self,
         model: &Workflow,
         view: Option<&JsonValue>,
-    ) -> Result<Vec<StoreBatchOp>> {
-        let models = KvCollection::<Model>::new(StoreIden::Models.as_ref(), self.kv.clone());
+    ) -> Result<Vec<DocumentWrite>> {
+        let models = self.typed::<Model>();
         let text = serde_yaml::to_string(model).unwrap();
-        match self.models().find(&model.id).await? {
-            Some(m) => {
-                models
-                    .update_ops(&Model {
-                        id: model.id.clone(),
-                        name: model.name.clone(),
-                        desc: model.desc.clone(),
-                        data: text.clone(),
-                        view: view.map(|v| v.to_string()),
-                        ver: m.ver.clone(),
-                        size: text.len() as i32,
-                        create_time: m.create_time,
-                        update_time: utils::time::time_millis(),
-                        timestamp: utils::time::timestamp(),
-                        v: Model::version(),
-                    })
-                    .await
-            }
-            None => models.create_ops(&Model {
+        let row = match self.models().find(&model.id).await? {
+            Some(m) => Model {
+                id: model.id.clone(),
+                name: model.name.clone(),
+                desc: model.desc.clone(),
+                data: text.clone(),
+                view: view.map(|v| v.to_string()),
+                ver: m.ver.clone(),
+                size: text.len() as i32,
+                create_time: m.create_time,
+                update_time: utils::time::time_millis(),
+                timestamp: utils::time::timestamp(),
+                v: Model::version(),
+            },
+            None => Model {
                 id: model.id.clone(),
                 name: model.name.clone(),
                 desc: model.desc.clone(),
@@ -355,8 +379,9 @@ impl Store {
                 update_time: 0,
                 timestamp: utils::time::timestamp(),
                 v: Model::version(),
-            }),
-        }
+            },
+        };
+        Ok(vec![models.write_of(&row)?])
     }
 
     /// KV mutations that reconcile the model's `events` rows against its
@@ -370,38 +395,33 @@ impl Store {
     /// `schedule` triggers keep their `last_run`/`next_run` state across
     /// re-deploys unless the cron expression itself changed (then the next
     /// run is re-armed to the new cron's next fire).
-    async fn trigger_ops(
+    async fn trigger_writes(
         &self,
         triggers: &[Trigger],
         mid: &str,
         ver: &str,
         locks: &mut DocLocks,
-    ) -> Result<Vec<StoreBatchOp>> {
+    ) -> Result<Vec<DocumentWrite>> {
         use super::query::{Expr, Filter, Query};
         use crate::utils::consts;
 
-        let events = KvCollection::<data::Event>::new(StoreIden::Events.as_ref(), self.kv.clone());
-        // Exhaustive: the reconciliation drops every stored trigger row the
-        // model no longer declares, so a row past a page limit would survive
-        // as a stale trigger of a removed declaration.
-        let existing = events
+        let events = self.typed::<data::Event>();
+        let existing = self
+            .events()
             .query_all(&Query::new().filter(Filter::and().expr(Expr::eq(consts::MODEL_ID, mid))))
             .await?;
 
-        // Every trigger row this reconciliation reads (the declared ones and
-        // the stale ones it drops) is written by the caller's batch: lock them
-        // under the already held model lock.
         locks
             .lock_more(
-                existing.iter().map(|row| events.data_key(&row.id)).chain(
+                existing.iter().map(|row| events.lock_key(&row.id)).chain(
                     triggers
                         .iter()
-                        .map(|trigger| events.data_key(&format!("{}:{}", mid, trigger.id))),
+                        .map(|trigger| events.lock_key(&format!("{}:{}", mid, trigger.id))),
                 ),
             )
             .await;
 
-        let mut ops = Vec::new();
+        let mut writes = Vec::new();
         let mut keep = Vec::new();
         let mut declared = Vec::new();
         for trigger in triggers {
@@ -410,15 +430,14 @@ impl Store {
             declared.push(data::Event::from_trigger(trigger, mid, ver, &event_id)?);
         }
 
-        // rows no longer declared: drop the stale trigger rows
         for row in existing.iter() {
             if !keep.contains(&row.id) {
-                ops.extend(events.delete_ops(&row.id).await?);
+                writes.push(events.delete_write(&row.id));
             }
         }
 
         for mut event in declared {
-            match events.find(&event.id).await? {
+            match self.events().find(&event.id).await? {
                 Some(evt) => {
                     let changed = evt.name != event.name
                         || evt.kind != event.kind
@@ -428,7 +447,6 @@ impl Store {
                     if !changed {
                         continue;
                     }
-                    // keep the schedule run state unless the cron changed
                     event.last_run = evt.last_run;
                     event.next_run = if evt.schedule == event.schedule {
                         evt.next_run
@@ -439,18 +457,17 @@ impl Store {
                             .map(crate::scheduler::Cron::next_fire_millis)
                             .unwrap_or(0)
                     };
-                    ops.extend(events.update_ops(&event).await?);
+                    writes.push(events.write_of(&event)?);
                 }
                 None => {
-                    // new trigger: arm `schedule` rows to their next cron fire
                     if let Some(schedule) = event.schedule.as_deref() {
                         event.next_run = crate::scheduler::Cron::next_fire_millis(schedule);
                     }
-                    ops.extend(events.create_ops(&event)?);
+                    writes.push(events.write_of(&event)?);
                 }
             }
         }
-        Ok(ops)
+        Ok(writes)
     }
 
     /// Atomically remove a model and every trigger (`events`) row of it in
@@ -461,30 +478,23 @@ impl Store {
         use super::query::{Expr, Filter};
         use crate::utils::consts;
 
-        let models = KvCollection::<Model>::new(StoreIden::Models.as_ref(), self.kv.clone());
-        let events = KvCollection::<data::Event>::new(StoreIden::Events.as_ref(), self.kv.clone());
+        let models = self.typed::<Model>();
+        let events = self.typed::<data::Event>();
 
-        // The model row and every trigger row of it are read-modify-writes
-        // committed as one batch: the model is locked first (nobody takes a
-        // trigger lock before a model lock), then the trigger rows discovered
-        // while that lock is held — a concurrent deploy of the same model
-        // cannot add a row in between.
-        let mut locks = lock_docs([models.data_key(id)]).await;
-        // Exhaustive ids: a trigger row past a page limit would outlive its
-        // model as an orphan.
+        let mut locks = lock_docs([models.lock_key(id)]).await;
         let row_ids = events
             .matching_ids(Some(&Filter::and().expr(Expr::eq(consts::MODEL_ID, id))))
             .await?;
         locks
-            .lock_more(row_ids.iter().map(|row_id| events.data_key(row_id)))
+            .lock_more(row_ids.iter().map(|row_id| events.lock_key(row_id)))
             .await;
 
-        let mut ops = Vec::new();
+        let mut writes = Vec::new();
         for row_id in &row_ids {
-            ops.extend(events.delete_ops(row_id).await?);
+            writes.push(events.delete_write(row_id));
         }
-        ops.extend(models.delete_ops(id).await?);
-        self.kv.batch(&ops, &[]).await?;
+        writes.push(models.delete_write(id));
+        self.storage.apply(&writes, &[], &[]).await?;
         Ok(true)
     }
 
@@ -499,26 +509,14 @@ impl Store {
     pub(crate) async fn remove_proc_rows(&self, pid: &str) -> Result<bool> {
         use super::query::{Expr, Filter};
 
-        let procs = KvCollection::<data::Proc>::new(StoreIden::Procs.as_ref(), self.kv.clone());
-        let tasks = KvCollection::<data::Task>::new(StoreIden::Tasks.as_ref(), self.kv.clone());
+        let procs = self.typed::<data::Proc>();
+        let tasks = self.typed::<data::Task>();
         #[cfg(feature = "delivery")]
-        let messages =
-            KvCollection::<data::Message>::new(StoreIden::Messages.as_ref(), self.kv.clone());
+        let messages = self.typed::<data::Message>();
         #[cfg(feature = "delivery")]
-        let deliveries =
-            KvCollection::<data::Delivery>::new(StoreIden::Deliveries.as_ref(), self.kv.clone());
-        let vars = KvCollection::<data::TaskVars>::new(StoreIden::Vars.as_ref(), self.kv.clone());
+        let deliveries = self.typed::<data::Delivery>();
+        let vars = self.typed::<data::TaskVars>();
 
-        // Every row is deleted by reading the document to compute its index
-        // rows: collect the ids first, then lock all of them (in key order)
-        // before any of the reads, and keep the locks until the batch is
-        // applied. Rows appearing after the queries are not part of this
-        // removal — the writer orders it after the process's own writes and
-        // the cache has evicted the process by then.
-        //
-        // The ids are exhaustive: a row past a page limit would survive the
-        // removal as an orphan that resurrects the process or keeps retrying
-        // its delivery.
         let filter = Filter::and().expr(Expr::eq("pid", pid.to_string()));
         let vars_ids = vars.matching_ids(Some(&filter)).await?;
         let task_ids = tasks.matching_ids(Some(&filter)).await?;
@@ -530,40 +528,40 @@ impl Store {
         let _locks = lock_docs(
             vars_ids
                 .iter()
-                .map(|id| vars.data_key(id))
-                .chain(task_ids.iter().map(|id| tasks.data_key(id)))
-                .chain(msg_ids.iter().map(|id| messages.data_key(id)))
-                .chain(dlv_ids.iter().map(|id| deliveries.data_key(id)))
-                .chain([procs.data_key(pid)]),
+                .map(|id| vars.lock_key(id))
+                .chain(task_ids.iter().map(|id| tasks.lock_key(id)))
+                .chain(msg_ids.iter().map(|id| messages.lock_key(id)))
+                .chain(dlv_ids.iter().map(|id| deliveries.lock_key(id)))
+                .chain([procs.lock_key(pid)]),
         )
         .await;
         #[cfg(not(feature = "delivery"))]
         let _locks = lock_docs(
             vars_ids
                 .iter()
-                .map(|id| vars.data_key(id))
-                .chain(task_ids.iter().map(|id| tasks.data_key(id)))
-                .chain([procs.data_key(pid)]),
+                .map(|id| vars.lock_key(id))
+                .chain(task_ids.iter().map(|id| tasks.lock_key(id)))
+                .chain([procs.lock_key(pid)]),
         )
         .await;
 
-        let mut batch = Vec::new();
+        let mut writes = Vec::new();
         for id in &vars_ids {
-            batch.extend(vars.delete_ops(id).await?);
+            writes.push(vars.delete_write(id));
         }
         for id in &task_ids {
-            batch.extend(tasks.delete_ops(id).await?);
+            writes.push(tasks.delete_write(id));
         }
         #[cfg(feature = "delivery")]
         for id in &msg_ids {
-            batch.extend(messages.delete_ops(id).await?);
+            writes.push(messages.delete_write(id));
         }
         #[cfg(feature = "delivery")]
         for id in &dlv_ids {
-            batch.extend(deliveries.delete_ops(id).await?);
+            writes.push(deliveries.delete_write(id));
         }
-        batch.extend(procs.delete_ops(pid).await?);
-        self.kv.batch(&batch, &[]).await?;
+        writes.push(procs.delete_write(pid));
+        self.storage.apply(&writes, &[], &[]).await?;
         Ok(true)
     }
 
@@ -598,8 +596,7 @@ impl Store {
     /// for the sweeper.
     #[cfg(feature = "delivery")]
     pub(crate) async fn try_mark_removable(&self, pid: &str) -> Result<bool> {
-        let procs = KvCollection::<data::Proc>::new(StoreIden::Procs.as_ref(), self.kv.clone());
-        let Ok(Some(proc)) = procs.find(pid).await else {
+        let Ok(Some(proc)) = self.procs().find(pid).await else {
             return Ok(false);
         };
         let state = TaskState::parse(proc.state.as_str());
@@ -611,7 +608,7 @@ impl Store {
         }
         let mut proc = proc;
         proc.removable = true;
-        procs.upsert(&proc).await?;
+        self.procs().upsert(&proc).await?;
         Ok(true)
     }
 
@@ -661,28 +658,24 @@ impl Store {
     where
         F: FnMut(data::Delivery) -> Option<data::Delivery>,
     {
-        let deliveries =
-            KvCollection::<data::Delivery>::new(data::Delivery::iden().as_ref(), self.kv.clone());
-        // Locked before the read: a concurrent transition of one of these rows
-        // waits here, so the row `f` decides on is the row the batch below
-        // commits over.
-        let _locks = lock_docs(ids.iter().map(|id| deliveries.data_key(id))).await;
+        let deliveries = self.typed::<data::Delivery>();
+        let _locks = lock_docs(ids.iter().map(|id| deliveries.lock_key(id))).await;
 
         let mut written = Vec::new();
-        let mut ops = Vec::new();
+        let mut writes = Vec::new();
         for id in ids {
-            let Some(stored) = deliveries.find(id).await? else {
+            let Some(stored) = self.deliveries().find(id).await? else {
                 continue;
             };
             let Some(mut next) = f(stored) else {
                 continue;
             };
             next.update_time = utils::time::time_millis();
-            ops.extend(deliveries.update_ops(&next).await?);
+            writes.push(deliveries.write_of(&next)?);
             written.push(next);
         }
-        if !ops.is_empty() {
-            self.kv.batch(&ops, &[]).await?;
+        if !writes.is_empty() {
+            self.storage.apply(&writes, &[], &[]).await?;
         }
         Ok(written)
     }
@@ -708,7 +701,10 @@ impl Store {
                 .expr(Expr::eq("pid", pid.to_string()))
                 .expr(Expr::eq("tid", tid.to_string())),
         );
-        self.deliveries().matching_ids(q.filter.as_ref()).await
+        self.deliveries()
+            .matching_ids(q.filter.as_ref())
+            .await
+            .map_err(Into::into)
     }
 
     /// Close the engine-owned delivery rows of a task: `Created`, `Delivered`
@@ -824,7 +820,7 @@ impl Store {
                         "delivery id '{}' reported present but its row was not readable",
                         delivery.id
                     ))),
-                    Err(error) => Err(error),
+                    Err(error) => Err(error.into()),
                 }
             }
         }
@@ -1009,12 +1005,12 @@ impl Store {
     pub(crate) async fn terminal_proc_ids(&self) -> Result<Vec<String>> {
         use super::query::{Expr, Filter};
 
-        let procs = KvCollection::<data::Proc>::new(StoreIden::Procs.as_ref(), self.kv.clone());
-        procs
+        self.procs()
             .matching_ids(Some(
                 &Filter::and().expr(Expr::r#in("state", terminal_proc_states())),
             ))
             .await
+            .map_err(Into::into)
     }
 
     /// Every finished process's row, `removable` or not: one scan over the
@@ -1023,14 +1019,10 @@ impl Store {
     pub(crate) async fn terminal_proc_rows(&self, limit: usize) -> Result<Vec<data::Proc>> {
         use super::query::{Expr, Filter, Query};
 
-        let procs = KvCollection::<data::Proc>::new(StoreIden::Procs.as_ref(), self.kv.clone());
-        // one scan over every terminal state (`state` is indexed); the
-        // `removable` filter is applied in memory because the flag is not
-        // indexed
         let q = Query::new()
             .limit(limit)
             .filter(Filter::and().expr(Expr::r#in("state", terminal_proc_states())));
-        Ok(procs.query(&q).await?.rows)
+        Ok(self.procs().query(&q).await?.rows)
     }
 }
 
@@ -1059,7 +1051,9 @@ mod tests {
     #[cfg(feature = "delivery")]
     use crate::store::data::DeliveryStatus;
     use crate::store::query::{Expr, Filter, Query};
-    use crate::store::{KvStore, MemoryStore, ScanOptions, StoreBatchOp, StoreGuard};
+    use crate::store::{
+        KvMemoryStore, KvStore, MemoryStore, ScanOptions, StoreBatchOp, StoreGuard,
+    };
     use crate::utils::consts::MODEL_ID;
     use std::sync::Arc;
     #[cfg(feature = "delivery")]
@@ -1073,7 +1067,7 @@ mod tests {
     /// through raw `put`/`delete`.
     #[derive(Default)]
     struct CountingKv {
-        inner: MemoryStore,
+        inner: KvMemoryStore,
         batches: AtomicUsize,
         puts: AtomicUsize,
         deletes: AtomicUsize,
@@ -1081,21 +1075,29 @@ mod tests {
 
     #[async_trait::async_trait]
     impl KvStore for CountingKv {
-        async fn one(&self, key: &str) -> crate::Result<Option<Vec<u8>>> {
+        async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, crate::StoreError> {
             self.inner.one(key).await
         }
 
-        async fn put(&self, key: &str, value: Vec<u8>) -> crate::Result<()> {
+        async fn put(
+            &self,
+            key: &str,
+            value: Vec<u8>,
+        ) -> std::result::Result<(), crate::StoreError> {
             self.puts.fetch_add(1, Ordering::SeqCst);
             self.inner.put(key, value).await
         }
 
-        async fn delete(&self, key: &str) -> crate::Result<()> {
+        async fn delete(&self, key: &str) -> std::result::Result<(), crate::StoreError> {
             self.deletes.fetch_add(1, Ordering::SeqCst);
             self.inner.delete(key).await
         }
 
-        async fn batch(&self, ops: &[StoreBatchOp], guards: &[StoreGuard]) -> crate::Result<bool> {
+        async fn batch(
+            &self,
+            ops: &[StoreBatchOp],
+            guards: &[StoreGuard],
+        ) -> std::result::Result<bool, crate::StoreError> {
             self.batches.fetch_add(1, Ordering::SeqCst);
             self.inner.batch(ops, guards).await
         }
@@ -1104,7 +1106,7 @@ mod tests {
             &self,
             key: &str,
             options: ScanOptions,
-        ) -> crate::Result<Vec<(String, Vec<u8>)>> {
+        ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
             self.inner.scan_prefix(key, options).await
         }
     }
@@ -1116,7 +1118,7 @@ mod tests {
     #[cfg(feature = "delivery")]
     #[derive(Default)]
     struct GateKv {
-        inner: MemoryStore,
+        inner: KvMemoryStore,
         gate_put: AtomicBool,
         gate_get: AtomicBool,
         in_gate: AtomicBool,
@@ -1157,17 +1159,21 @@ mod tests {
     #[cfg(feature = "delivery")]
     #[async_trait::async_trait]
     impl KvStore for GateKv {
-        async fn one(&self, key: &str) -> crate::Result<Option<Vec<u8>>> {
+        async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, crate::StoreError> {
             self.park(&self.gate_get).await;
             self.inner.one(key).await
         }
 
-        async fn put(&self, key: &str, value: Vec<u8>) -> crate::Result<()> {
+        async fn put(
+            &self,
+            key: &str,
+            value: Vec<u8>,
+        ) -> std::result::Result<(), crate::StoreError> {
             self.park(&self.gate_put).await;
             self.inner.put(key, value).await
         }
 
-        async fn delete(&self, key: &str) -> crate::Result<()> {
+        async fn delete(&self, key: &str) -> std::result::Result<(), crate::StoreError> {
             self.inner.delete(key).await
         }
 
@@ -1175,11 +1181,15 @@ mod tests {
             &self,
             key: &str,
             options: ScanOptions,
-        ) -> crate::Result<Vec<(String, Vec<u8>)>> {
+        ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
             self.inner.scan_prefix(key, options).await
         }
 
-        async fn batch(&self, ops: &[StoreBatchOp], guards: &[StoreGuard]) -> crate::Result<bool> {
+        async fn batch(
+            &self,
+            ops: &[StoreBatchOp],
+            guards: &[StoreGuard],
+        ) -> std::result::Result<bool, crate::StoreError> {
             // Guards first, as one committed read would see them; a guarded
             // read parks like any other when the get gate is armed.
             for guard in guards {
@@ -1200,7 +1210,7 @@ mod tests {
 
     fn counting_store() -> (Arc<CountingKv>, Store) {
         let kv = Arc::new(CountingKv::default());
-        let store = Store::new(kv.clone());
+        let store = Store::new(Arc::new(crate::store::KvStorage::new(kv.clone())));
         (kv, store)
     }
 
@@ -2001,7 +2011,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn retry_scan_does_not_overwrite_a_concurrent_close() {
         let kv = Arc::new(GateKv::default());
-        let store = Arc::new(Store::new(kv.clone()));
+        let store = Arc::new(Store::new(Arc::new(crate::store::KvStorage::new(
+            kv.clone(),
+        ))));
         seed_delivery(
             &store,
             "d1",
@@ -2051,10 +2063,12 @@ mod tests {
     #[cfg(feature = "delivery")]
     #[tokio::test(flavor = "multi_thread")]
     async fn retry_scan_skips_a_row_rewritten_after_its_candidate_scan() {
-        use super::{KvCollection, StoreIden};
+        use crate::store::{KvCollection, StoreIden};
 
         let kv = Arc::new(GateKv::default());
-        let store = Arc::new(Store::new(kv.clone()));
+        let store = Arc::new(Store::new(Arc::new(crate::store::KvStorage::new(
+            kv.clone(),
+        ))));
         seed_delivery(&store, "d1", "p1", "t1", DeliveryStatus::Created, 0, 10_000).await;
 
         // park the pass at its row read: the candidate ids are already
@@ -2108,7 +2122,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn ack_waits_for_a_close_in_flight_and_keeps_it_closed() {
         let kv = Arc::new(GateKv::default());
-        let store = Arc::new(Store::new(kv.clone()));
+        let store = Arc::new(Store::new(Arc::new(crate::store::KvStorage::new(
+            kv.clone(),
+        ))));
         seed_delivery(
             &store,
             "d1",
@@ -2300,8 +2316,8 @@ mod tests {
     #[cfg(feature = "delivery")]
     #[tokio::test(flavor = "multi_thread")]
     async fn recovery_and_removal_are_exhaustive_past_one_query_page() {
-        use super::{KvCollection, StoreIden};
         use crate::store::data::Message;
+        use crate::store::{KvCollection, StoreIden};
 
         let (kv, store) = counting_store();
         let pid = "p-huge";

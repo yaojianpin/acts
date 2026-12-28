@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::Result;
 use crate::store::{DbCollectionIden, StoreIden};
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -35,12 +34,12 @@ impl DbCollectionIden for Model {
         0
     }
 
-    fn upcast(value: JsonValue) -> Result<Self> {
+    fn upcast(value: JsonValue) -> std::result::Result<Self, crate::StoreError> {
         let v = value.get("v").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
         if v == Self::version() {
             return Self::upcast_current(value);
         }
-        Err(crate::ActError::Store(format!(
+        Err(crate::StoreError::Store(format!(
             "unsupported model version: {}",
             v
         )))

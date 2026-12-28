@@ -81,6 +81,7 @@ impl TimerGuider {
                 rows.rows
             }
             Err(err) => {
+                let err: ActError = err.into();
                 error!(error = %err, "schedule query failed");
                 self.timers.trigger().failed(&err);
                 return;

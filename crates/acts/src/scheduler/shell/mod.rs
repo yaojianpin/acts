@@ -92,7 +92,7 @@ use crate::{
             },
         },
         durable::async_document_store::{
-            AsyncProcessRepository, AsyncRecoveryRepository, KvDocumentStore, ReclaimOutcome,
+            AsyncProcessRepository, AsyncRecoveryRepository, ReclaimOutcome,
             TransitionCommitOutcome,
         },
         shell::caps::{
@@ -103,7 +103,7 @@ use crate::{
             predicate::PredicateRunner,
         },
     },
-    store::KvStore,
+    store::{DocumentStore, IntoDocumentStore},
 };
 
 pub(crate) use crate::scheduler::core::health::{
@@ -424,8 +424,8 @@ impl Workers {
     /// at once (see [`Admissions`]); tests pass
     /// `Arc::new(MemoryStore::new())` and a cap.
     #[cfg(test)]
-    pub(crate) fn new(
-        kv: Arc<dyn KvStore>,
+    pub(crate) fn new<S: IntoDocumentStore>(
+        kv: S,
         cache_cap: usize,
         max_node_run_times: u64,
         timer_poll_ms: i64,
@@ -446,8 +446,8 @@ impl Workers {
     /// A test host with an explicit scheduler lane count — the pool tests
     /// that need independent pids to execute on different workers.
     #[cfg(test)]
-    pub(crate) fn new_with_workers(
-        kv: Arc<dyn KvStore>,
+    pub(crate) fn new_with_workers<S: IntoDocumentStore>(
+        kv: S,
         cache_cap: usize,
         max_node_run_times: u64,
         timer_poll_ms: i64,
@@ -485,8 +485,8 @@ impl Workers {
     /// the builder's start transaction passes `true` so no recovered operation
     /// is planned against a half-registered package registry; every other
     /// constructor passes `false` and the driver starts immediately.
-    pub(crate) fn new_with_admissions(
-        kv: Arc<dyn KvStore>,
+    pub(crate) fn new_with_admissions<S: IntoDocumentStore>(
+        kv: S,
         admissions: AdmissionCaps,
         max_node_run_times: u64,
         timer_poll_ms: i64,
@@ -494,7 +494,7 @@ impl Workers {
         scheduler_queue_cap: usize,
         start_gated: bool,
     ) -> (Arc<Self>, Receiver<OperationId>) {
-        let store = Arc::new(KvDocumentStore::new(kv));
+        let store: Arc<dyn DocumentStore> = kv.into_document_store();
         let processes = Arc::new(AsyncProcessRepository::new(store));
         let recovery = Arc::new(AsyncRecoveryRepository::new(processes.clone()));
         let (wake_tx, wake_rx) = channel(PAGE_SIZE * 8);

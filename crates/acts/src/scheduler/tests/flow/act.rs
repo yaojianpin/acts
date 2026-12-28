@@ -13,22 +13,22 @@
 //! and is passed through verbatim (`fill_params`); that pass-through is pinned
 //! below so nobody mistakes the legacy expectations for kernel behavior.
 
+#[cfg(any(feature = "delivery", feature = "assign"))]
+use crate::scheduler::tests::reliability::poll_until;
 #[cfg(feature = "delivery")]
 use crate::{
     ChannelOptions,
     data::DeliveryStatus,
     query::{Expr, Filter, Query},
 };
+
 use crate::{
     MessageState, Principal, Step, Vars, Workflow,
     acl::UserPolicy,
     event::EventAction,
     scheduler::{
         core::model::task_graph::TaskState,
-        tests::{
-            flow::{FlowFixture, Terminal, irq_workflow},
-            reliability::poll_until,
-        },
+        tests::flow::{FlowFixture, Terminal, irq_workflow},
     },
     utils::{
         consts,
@@ -2795,7 +2795,7 @@ async fn sch_act_transfer_survives_restart() {
     fixture.start(Vars::new()).await;
     let created = fixture.wait_created("s1").await;
     let (pid, tid) = (fixture.pid().to_string(), created.tid.clone());
-    let store = fixture.engine().runtime().store().kv();
+    let store = fixture.engine().runtime().store().storage();
     wait_delivery_present(&fixture, &tid, &created.id).await;
 
     fixture
@@ -3548,7 +3548,7 @@ async fn sch_act_delegate_survives_restart() {
     fixture.start(Vars::new()).await;
     let created = fixture.wait_created("s1").await;
     let (pid, tid) = (fixture.pid().to_string(), created.tid.clone());
-    let store = fixture.engine().runtime().store().kv();
+    let store = fixture.engine().runtime().store().storage();
     let deadline = future_millis(600_000);
 
     fixture

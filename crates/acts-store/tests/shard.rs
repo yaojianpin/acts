@@ -1,4 +1,5 @@
-use acts::{KvStore, MemoryStore, ScanOperation, ScanOptions, Store, StoreBatchOp, StoreGuard};
+use acts::{KvStore, ScanOperation, ScanOptions, Store, StoreBatchOp, StoreGuard};
+use acts_store::KvMemoryStore as MemoryStore;
 #[cfg(feature = "sled")]
 use acts_store::SledStore;
 use acts_store::{Shard, ShardConfig, ShardedStore};
@@ -51,7 +52,9 @@ fn batch_ops(pid: &str, rows: &[(&str, &str)]) -> Vec<StoreBatchOp> {
 async fn engine_store() -> Option<Arc<Store>> {
     let backends = stores(4);
     let store = sharded(&backends, ShardConfig::default());
-    Some(Arc::new(Store::new(store)))
+    Some(Arc::new(Store::new(Arc::new(acts_store::KvStorage::new(
+        store,
+    )))))
 }
 
 gen_store_tests!(async { engine_store().await });
@@ -384,20 +387,20 @@ impl BlockingStore {
 
 #[async_trait::async_trait]
 impl KvStore for BlockingStore {
-    async fn one(&self, key: &str) -> acts::Result<Option<Vec<u8>>> {
+    async fn one(&self, key: &str) -> acts_store::Result<Option<Vec<u8>>> {
         self.inner.one(key).await
     }
 
-    async fn put(&self, key: &str, value: Vec<u8>) -> acts::Result<()> {
+    async fn put(&self, key: &str, value: Vec<u8>) -> acts_store::Result<()> {
         self.block_first().await;
         self.inner.put(key, value).await
     }
 
-    async fn delete(&self, key: &str) -> acts::Result<()> {
+    async fn delete(&self, key: &str) -> acts_store::Result<()> {
         self.inner.delete(key).await
     }
 
-    async fn batch(&self, ops: &[StoreBatchOp], guards: &[StoreGuard]) -> acts::Result<bool> {
+    async fn batch(&self, ops: &[StoreBatchOp], guards: &[StoreGuard]) -> acts_store::Result<bool> {
         self.block_first().await;
         self.inner.batch(ops, guards).await
     }
@@ -406,7 +409,7 @@ impl KvStore for BlockingStore {
         &self,
         key: &str,
         options: ScanOptions,
-    ) -> acts::Result<Vec<(String, Vec<u8>)>> {
+    ) -> acts_store::Result<Vec<(String, Vec<u8>)>> {
         self.inner.scan_prefix(key, options).await
     }
 }

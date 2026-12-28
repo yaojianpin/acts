@@ -4,7 +4,7 @@ use serde_json::Value as JsonValue;
 use serde_repr::{Deserialize_repr, Serialize_repr};
 
 use crate::{
-    MessageState, Result,
+    MessageState,
     store::{DbCollectionIden, StoreIden},
 };
 
@@ -109,7 +109,7 @@ impl DbCollectionIden for Message {
         3
     }
 
-    fn upcast(value: JsonValue) -> Result<Self> {
+    fn upcast(value: JsonValue) -> std::result::Result<Self, crate::StoreError> {
         let v = value.get("v").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
         match v {
             3 => Self::upcast_current(value),
@@ -141,7 +141,7 @@ impl DbCollectionIden for Message {
                 }
                 Self::migrate_v1(value)
             }
-            _ => Err(crate::ActError::Store(format!(
+            _ => Err(crate::StoreError::Store(format!(
                 "unsupported message version: {}",
                 v
             ))),
@@ -201,7 +201,7 @@ impl Message {
     /// the row key stays the message id, delivery state moves to the
     /// separated `deliveries` collection. Extra JSON fields are ignored by
     /// serde, only the version needs bumping.
-    fn migrate_v1(mut value: JsonValue) -> Result<Self> {
+    fn migrate_v1(mut value: JsonValue) -> std::result::Result<Self, crate::StoreError> {
         if let JsonValue::Object(map) = &mut value {
             map.insert(
                 "v".to_string(),
@@ -216,7 +216,7 @@ impl Message {
     /// field is `#[serde(default)]`, so bumping the version is the whole
     /// migration. A row a v3 kernel wrote may still carry a `delegatee` key;
     /// serde ignores it — the identity is the assignee.
-    fn migrate_v2(mut value: JsonValue) -> Result<Self> {
+    fn migrate_v2(mut value: JsonValue) -> std::result::Result<Self, crate::StoreError> {
         if let JsonValue::Object(map) = &mut value {
             map.insert(
                 "v".to_string(),

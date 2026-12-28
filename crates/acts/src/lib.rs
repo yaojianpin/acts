@@ -23,7 +23,7 @@
 //! `Engine::builder().start()` returns an `Engine` that owns one runtime and one kernel host. The runtime is layered:
 //!
 //! - **Kernel (`scheduler`)** — operations, claims, transition planning, outbox records and the run lifecycle (start, terminal, reclaim). One operation is one guarded commit: the aggregate, its appended log entry and the derived indexes move together or not at all.
-//! - **Durable layer (`scheduler/durable`)** — each run is an aggregate family (head, base snapshot, append-only log window and recovery/outbox/ready indexes) in a `KvStore`. Reads take one consistent snapshot of the family; commits are compare-and-swap batches; the log compacts online. `MemoryStore` is the default; `acts-store` adds sled, RocksDB, SQLite and Postgres, each with native snapshot reads, and a pid-consistent-hash `ShardedStore` over any of them.
+//! - **Durable layer (`scheduler/durable`)** — each run is an aggregate family (head, base snapshot, append-only log window and recovery/outbox/ready indexes) behind the kernel's storage ports (`Storage` and `DocumentStore`). Reads take one consistent snapshot of the family; commits are guarded atomic batches; the log compacts online. The default is `acts-store`'s non-KV in-memory `MemoryStore`; `acts-store` also owns the SeaORM SQL backends (SQLite, Postgres) and the schema-to-KV layer over sled/RocksDB, plus a pid-consistent-hash `ShardedStore` over KV backends.
 //! - **Runtime** — pid-keyed scheduler lanes, store-writer shards, and independent ready, recovery, outbox, cleanup and projection loops with bounded batches and their own health. In-memory queues are bounded and apply backpressure; the durable indexes are the overflow.
 //! - **Read model** — `procs`, `tasks` and `vars` are a versioned projection of the aggregate. Every row records the revision it was derived from and is written conditionally, so a slow projection cannot overwrite a newer one; `proc:get` re-projects a lagging run before answering.
 //!
@@ -42,13 +42,13 @@
 //! ### Lightweight
 //!
 //! - A single Rust library with no virtual machine and no mandatory broker; `Engine::builder().start()` is the whole setup.
-//! - The default store is in-memory; durability is a backend choice (sled, RocksDB, SQLite, Postgres) behind the same `KvStore`.
+//! - The default store is the non-KV in-memory `MemoryStore` (no persistence); durability is a backend choice in `acts-store` — SeaORM SQLite/Postgres or schema-to-KV sled/RocksDB — behind the same `Storage` port.
 //! - One kernel host per engine with independent loops, bounded batches, and no resident object per completed run: finished runs are reclaimed.
 //! - Optional layers — server, CLI, channels, packages and plugins — are separate crates; the core does not require them.
 //!
 //! ### Extensible
 //!
-//! - **Stores** — implement `KvStore` (see `crates/acts-store/src`) or use the embedded and SQL backends.
+//! - **Stores** — implement `Storage` for collection and aggregate-document storage, or implement `KvStore` for a key-value backend converted by the schema-to-KV layer (see `crates/acts-store/src`), or use the bundled memory, SQL and embedded backends.
 //! - **Packages** — declare `uses` in YAML and implement effects in Rust, JavaScript, HTTP, shell or state; see `examples/custom_package` and `packages/`.
 //! - **Plugins and channels** — gRPC, web and NATS integrations under `plugins/`, with delivery and transport seams in the kernel.
 //! - **Control** — roles and principals via the `acl` feature (`UserAcl`), secure variables via the `snap` feature's provider registrations (`snap:add`) and the env resolver, expressions via `acts-expr`.
@@ -494,8 +494,9 @@
 //! For more acts example, please see [`examples`](https://github.com/yaojianpin/acts/tree/main/examples)
 //!
 //! The active backend is created externally and passed to
-//! `EngineBuilder::set_store` — when unset, an in-memory store is used. The
-//! persistent backends live in the `acts-store` crate:
+//! `EngineBuilder::set_store` — when unset, `acts-store`'s non-KV in-memory
+//! `MemoryStore` is used. The storage contracts and every backend live in the
+//! `acts-store` crate:
 //!
 //! ```bash
 //! cargo add acts-store --features sqlite
@@ -519,25 +520,25 @@
 //!
 //! Backends enabled by the matching `acts-store` feature:
 //!
-//! - `MemoryStore` — built into `acts`, in-memory store, no persistence (default when unset)
-//! - `SqliteStore` — `acts-store` feature `sqlite`
-//! - `PostgresStore` — `acts-store` feature `postgres`
-//! - `SledStore` — `acts-store` feature `sled`
-//! - `RocksdbStore` — `acts-store` feature `rocksdb`
-//! - `ShardedStore` — no feature; spreads process-owned keys over several of the
-//!   backends above
+//! - `MemoryStore` — `acts-store`'s non-KV in-memory store, no persistence (default when unset)
+//! - `SqliteStore` — `acts-store` feature `sqlite`, SeaORM-backed
+//! - `PostgresStore` — `acts-store` feature `postgres`, SeaORM-backed
+//! - `SledStore` — `acts-store` feature `sled`, schema-to-KV
+//! - `RocksdbStore` — `acts-store` feature `rocksdb`, schema-to-KV
+//! - `ShardedStore` — no feature; spreads process-owned KV keys over several of
+//!   the KV backends above
 //!
 //! SQLite and Postgres make each commit durable before it returns. `SledStore`
 //! applies writes immediately and flushes in the background every 50 ms;
 //! `RocksdbStore` writes the WAL before returning and flushes on
-//! `KvStore::flush()`. A crash can lose the writes applied since the last
-//! completed flush on either embedded backend; call `KvStore::flush()` for an
+//! `Storage::flush()`. A crash can lose the writes applied since the last
+//! completed flush on either embedded backend; call `Storage::flush()` for an
 //! explicit barrier (a graceful engine shutdown does).
 //!
 //! `ShardedStore` places a process's keys on one physical shard through a
 //! pid consistent-hash ring (fixed 1024 virtual-node slots) and merges
 //! ordered scans across shards. It bounds each shard's write pipeline and reports
-//! that pressure through `KvStore::saturated`, which the engine's store-writer
+//! that pressure through `Storage::saturated`, which the engine's store-writer
 //! combines with its own backlog latch. `ShardedStore::rebalance` moves rows after
 //! a shard is added or removed, and `Shard::draining` keeps a removed shard
 //! readable until its rows have moved. A stable shard set can set
@@ -547,9 +548,10 @@
 //! on every write, so a multi-shard `acts-server` deployment requires
 //! `[db] lease = false` (one server per shard set).
 //!
-//! Custom stores can be built by implementing `acts::KvStore` (including its
-//! `batch` with the guards in the same atomic unit — an exclusive database lease
-//! depends on it) and passed to `set_store` the same way.
+//! Custom stores can be built by implementing `acts::Storage` (collections plus
+//! the aggregate document family) and passed to `set_store`; key-value backends
+//! can implement `acts::KvStore` and wrap it with `acts_store::KvStorage`, whose
+//! guarded `batch` must be atomic — the exclusive database lease depends on it.
 //!
 //! ## Package
 //!
@@ -622,6 +624,8 @@ mod tests;
 use parking_lot::RwLock;
 use std::sync::Arc;
 
+pub use acts_store::StoreError;
+
 /// The engine crate's version (`CARGO_PKG_VERSION`) — what `sys:status`
 /// reports as `version`, and what an external report (a benchmark, a
 /// deployment probe) can label its numbers with without re-deriving it.
@@ -681,6 +685,18 @@ pub use tokio_util::sync::CancellationToken;
 #[cfg(feature = "ui")]
 pub use ui::{UiAccess, UiContext, UiProvider, UiRequest, UiSource};
 pub type Result<T> = std::result::Result<T, ActError>;
+
+impl From<acts_store::StoreError> for ActError {
+    fn from(error: acts_store::StoreError) -> Self {
+        match error {
+            acts_store::StoreError::Store(message) => ActError::Store(message),
+            acts_store::StoreError::Config(message) => ActError::Config(message),
+            acts_store::StoreError::Convert(message) => ActError::Convert(message),
+            acts_store::StoreError::LeaseHeld(message) => ActError::LeaseHeld(message),
+            acts_store::StoreError::LeaseLost => ActError::LeaseLost,
+        }
+    }
+}
 
 pub(crate) use crate::scheduler::NodeKind;
 #[cfg(test)]

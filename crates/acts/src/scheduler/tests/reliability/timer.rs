@@ -252,7 +252,7 @@ async fn sch_timer_message_retry_resumes_after_restart_and_errored_stays_dead() 
 
 #[cfg(feature = "delivery")]
 async fn message_retry_resumes_after_restart_and_errored_stays_dead_inner() {
-    let store: Arc<dyn KvStore> = Arc::new(MemoryStore::new());
+    let store: Arc<dyn KvStore> = Arc::new(KvMemoryStore::new());
     let config = Config {
         data: ConfigData {
             max_message_retry_times: Some(2),
@@ -442,7 +442,7 @@ async fn sch_timer_unacked_delivery_is_re_sent_with_its_own_row() {
 
 #[cfg(feature = "delivery")]
 async fn an_unacked_delivery_is_re_sent_with_its_own_row_inner() {
-    let engine = engine_on(Arc::new(MemoryStore::new())).await;
+    let engine = engine_on(Arc::new(KvMemoryStore::new())).await;
     let store = engine.runtime().store();
     let seen = record_without_ack(&engine, "e1");
 
@@ -540,7 +540,7 @@ async fn an_unacked_delivery_exhausts_its_retries_into_error_inner() {
         },
         ..Default::default()
     };
-    let engine = engine_with(Arc::new(MemoryStore::new()), &config).await;
+    let engine = engine_with(Arc::new(KvMemoryStore::new()), &config).await;
     let store = engine.runtime().store();
     let seen = record_without_ack(&engine, "e1");
 
@@ -636,7 +636,7 @@ async fn sch_timer_redelivery_reaches_only_its_owning_channel() {
 
 #[cfg(feature = "delivery")]
 async fn a_redelivery_reaches_only_its_owning_channel_inner() {
-    let engine = engine_on(Arc::new(MemoryStore::new())).await;
+    let engine = engine_on(Arc::new(KvMemoryStore::new())).await;
 
     let seen_a: Seen = Arc::new(Mutex::new(Vec::new()));
     let seen_b: Seen = Arc::new(Mutex::new(Vec::new()));
@@ -822,7 +822,7 @@ async fn sch_timer_delivery_stored_after_its_task_closed_is_born_settled() {
 
 #[cfg(feature = "delivery")]
 async fn a_delivery_stored_after_its_task_closed_is_born_settled_inner() {
-    let engine = engine_on(Arc::new(MemoryStore::new())).await;
+    let engine = engine_on(Arc::new(KvMemoryStore::new())).await;
     let store = engine.runtime().store();
 
     // s1 finishes on its own, s2 waits for a client: the process — and with it

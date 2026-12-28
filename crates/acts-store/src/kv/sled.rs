@@ -13,10 +13,9 @@
 //! write-behind queue at a graceful shutdown. An embedder that needs a
 //! stronger acknowledgement boundary can call it directly.
 
-use acts::{
-    ActError, KvStore, Result, ScanOperation, ScanOptions, StorageUsage, StoreBatchOp, StoreGuard,
-    StoreView,
-};
+use crate::error::{Result, StoreError};
+use crate::kv::{KvStore, ScanOperation, ScanOptions, StoreBatchOp, StoreGuard};
+use crate::storage::{StorageUsage, StoreView};
 use sled::transaction::{ConflictableTransactionError, TransactionError};
 use std::path::Path;
 use std::sync::Arc;
@@ -79,7 +78,7 @@ impl SledStore {
             .path(path)
             .flush_every_ms(Some(DEFAULT_FLUSH_EVERY_MS))
             .open()
-            .map_err(|e| ActError::Store(e.to_string()))?;
+            .map_err(|e| StoreError::Store(e.to_string()))?;
         Ok(Self {
             db,
             path: Some(std::path::PathBuf::from(path)),
@@ -93,7 +92,7 @@ impl SledStore {
             .temporary(true)
             .flush_every_ms(Some(DEFAULT_FLUSH_EVERY_MS))
             .open()
-            .map_err(|e| ActError::Store(e.to_string()))?;
+            .map_err(|e| StoreError::Store(e.to_string()))?;
         Ok(Self {
             db,
             path: None,
@@ -137,8 +136,8 @@ impl KvStore for SledStore {
                 .map(|opt| opt.map(|ivec| ivec.to_vec()))
         })
         .await
-        .map_err(|e| ActError::Store(e.to_string()))?
-        .map_err(|e| ActError::Store(e.to_string()))
+        .map_err(|e| StoreError::Store(e.to_string()))?
+        .map_err(|e| StoreError::Store(e.to_string()))
     }
 
     /// The bytes the database's directory holds on disk: a walk of the
@@ -157,7 +156,7 @@ impl KvStore for SledStore {
         };
         let used = tokio::task::spawn_blocking(move || dir_size(&path))
             .await
-            .map_err(|e| ActError::Store(e.to_string()))?;
+            .map_err(|e| StoreError::Store(e.to_string()))?;
         Ok(Some(StorageUsage {
             kind: "sled".to_string(),
             used_bytes: Some(used),
@@ -172,9 +171,9 @@ impl KvStore for SledStore {
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || db.flush())
             .await
-            .map_err(|e| ActError::Store(e.to_string()))?
+            .map_err(|e| StoreError::Store(e.to_string()))?
             .map(|_| ())
-            .map_err(|e| ActError::Store(e.to_string()))
+            .map_err(|e| StoreError::Store(e.to_string()))
     }
 
     /// Every key read under one read guard of the write barrier: no mutation
@@ -193,10 +192,10 @@ impl KvStore for SledStore {
                         .map(|value| value.map(|bytes| bytes.to_vec()))
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| ActError::Store(e.to_string()))
+                .map_err(|e| StoreError::Store(e.to_string()))
         })
         .await
-        .map_err(|e| ActError::Store(e.to_string()))?
+        .map_err(|e| StoreError::Store(e.to_string()))?
     }
 
     /// The keys and the prefix walk are read under the same read guard: a
@@ -219,12 +218,12 @@ impl KvStore for SledStore {
                         .map(|value| value.map(|bytes| bytes.to_vec()))
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| ActError::Store(e.to_string()))?;
+                .map_err(|e| StoreError::Store(e.to_string()))?;
             let mut entries = Vec::new();
             for entry in db.scan_prefix(prefix.as_bytes()) {
-                let (key, value) = entry.map_err(|e| ActError::Store(e.to_string()))?;
-                let key =
-                    String::from_utf8(key.to_vec()).map_err(|e| ActError::Store(e.to_string()))?;
+                let (key, value) = entry.map_err(|e| StoreError::Store(e.to_string()))?;
+                let key = String::from_utf8(key.to_vec())
+                    .map_err(|e| StoreError::Store(e.to_string()))?;
                 if key.starts_with(prefix.as_str()) {
                     entries.push((key, value.to_vec()));
                 }
@@ -233,7 +232,7 @@ impl KvStore for SledStore {
             Ok(StoreView { values, entries })
         })
         .await
-        .map_err(|e| ActError::Store(e.to_string()))?
+        .map_err(|e| StoreError::Store(e.to_string()))?
     }
 
     async fn put(&self, key: &str, value: Vec<u8>) -> Result<()> {
@@ -246,10 +245,10 @@ impl KvStore for SledStore {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             db.insert(key.as_bytes(), value)
                 .map(|_| ())
-                .map_err(|e| ActError::Store(e.to_string()))
+                .map_err(|e| StoreError::Store(e.to_string()))
         })
         .await
-        .map_err(|e| ActError::Store(e.to_string()))?
+        .map_err(|e| StoreError::Store(e.to_string()))?
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
@@ -262,10 +261,10 @@ impl KvStore for SledStore {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             db.remove(key.as_bytes())
                 .map(|_| ())
-                .map_err(|e| ActError::Store(e.to_string()))
+                .map_err(|e| StoreError::Store(e.to_string()))
         })
         .await
-        .map_err(|e| ActError::Store(e.to_string()))?
+        .map_err(|e| StoreError::Store(e.to_string()))?
     }
 
     async fn many(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
@@ -282,10 +281,10 @@ impl KvStore for SledStore {
                         .map(|opt| opt.map(|ivec| ivec.to_vec()))
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| ActError::Store(e.to_string()))
+                .map_err(|e| StoreError::Store(e.to_string()))
         })
         .await
-        .map_err(|e| ActError::Store(e.to_string()))?
+        .map_err(|e| StoreError::Store(e.to_string()))?
     }
 
     async fn batch(&self, ops: &[StoreBatchOp], guards: &[StoreGuard]) -> Result<bool> {
@@ -315,7 +314,7 @@ impl KvStore for SledStore {
                     }
                 }
                 db.apply_batch(sled_batch)
-                    .map_err(|e| ActError::Store(e.to_string()))?;
+                    .map_err(|e| StoreError::Store(e.to_string()))?;
                 return Ok(true);
             }
 
@@ -354,13 +353,13 @@ impl KvStore for SledStore {
                 // through the abort channel.
                 Err(TransactionError::Abort(applied)) => applied,
                 Err(TransactionError::Storage(err)) => {
-                    return Err(ActError::Store(err.to_string()));
+                    return Err(StoreError::Store(err.to_string()));
                 }
             };
             Ok(applied)
         })
         .await
-        .map_err(|e| ActError::Store(e.to_string()))?
+        .map_err(|e| StoreError::Store(e.to_string()))?
     }
 
     async fn scan_prefix(&self, key: &str, options: ScanOptions) -> Result<Vec<(String, Vec<u8>)>> {
@@ -378,9 +377,9 @@ impl KvStore for SledStore {
                 // prefix for Eq.
                 ScanOperation::Eq if key.starts_with(prefix.as_str()) => {
                     for entry in db.scan_prefix(key.as_bytes()) {
-                        let (k, value) = entry.map_err(|e| ActError::Store(e.to_string()))?;
+                        let (k, value) = entry.map_err(|e| StoreError::Store(e.to_string()))?;
                         let key_str = String::from_utf8(k.to_vec())
-                            .map_err(|e| ActError::Store(e.to_string()))?;
+                            .map_err(|e| StoreError::Store(e.to_string()))?;
                         result.push((key_str, value.to_vec()));
                     }
                 }
@@ -391,9 +390,9 @@ impl KvStore for SledStore {
                         None => db.scan_prefix(prefix.as_bytes()),
                     };
                     for entry in iterator {
-                        let (k, value) = entry.map_err(|e| ActError::Store(e.to_string()))?;
+                        let (k, value) = entry.map_err(|e| StoreError::Store(e.to_string()))?;
                         let key_str = String::from_utf8(k.to_vec())
-                            .map_err(|e| ActError::Store(e.to_string()))?;
+                            .map_err(|e| StoreError::Store(e.to_string()))?;
                         if !key_str.starts_with(prefix.as_str()) {
                             break;
                         }
@@ -409,9 +408,9 @@ impl KvStore for SledStore {
                 }
                 _ => {
                     for entry in db.scan_prefix(prefix.as_bytes()) {
-                        let (k, value) = entry.map_err(|e| ActError::Store(e.to_string()))?;
+                        let (k, value) = entry.map_err(|e| StoreError::Store(e.to_string()))?;
                         let key_str = String::from_utf8(k.to_vec())
-                            .map_err(|e| ActError::Store(e.to_string()))?;
+                            .map_err(|e| StoreError::Store(e.to_string()))?;
                         if key_matches(&key_str, &key, prefix, &op) {
                             result.push((key_str, value.to_vec()));
                         }
@@ -424,6 +423,6 @@ impl KvStore for SledStore {
             Ok(result)
         })
         .await
-        .map_err(|e| ActError::Store(e.to_string()))?
+        .map_err(|e| StoreError::Store(e.to_string()))?
     }
 }

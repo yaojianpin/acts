@@ -1,6 +1,9 @@
 use crate::{
-    AccessControl, ActPackage, ActPlugin, Config, Engine, config::ConfigLog,
-    package::ActPackageRegister, scheduler::Runtime, store::KvStore,
+    AccessControl, ActPackage, ActPlugin, Config, Engine,
+    config::ConfigLog,
+    package::ActPackageRegister,
+    scheduler::Runtime,
+    store::{IntoStorage, Storage},
 };
 use std::{path::Path, sync::Arc};
 use tracing::{info, warn};
@@ -9,7 +12,7 @@ pub struct EngineBuilder {
     config: Config,
     plugins: Vec<Arc<dyn ActPlugin>>,
     packages: Vec<ActPackageRegister>,
-    store: Option<Arc<dyn KvStore>>,
+    store: Option<Arc<dyn Storage>>,
     acl: Option<Arc<dyn AccessControl>>,
 }
 
@@ -261,9 +264,9 @@ impl EngineBuilder {
 
     /// set the store
     ///
-    /// The store backend is created externally and set here. When unset, an
-    /// in-memory store is used. Only one store can be set — calling this
-    /// again panics.
+    /// The store backend is created externally and set here. When unset, the
+    /// non-KV in-memory `MemoryStore` from `acts-store` is used (no
+    /// persistence). Only one store can be set — calling this again panics.
     ///
     /// ## Example
     ///
@@ -285,13 +288,14 @@ impl EngineBuilder {
     /// matching feature and import the backend from there, e.g. with feature
     /// `sqlite`: `use acts_store::SqliteStore;
     /// set_store(Arc::new(SqliteStore::open(path).await?))`. Any type
-    /// implementing [`KvStore`](crate::KvStore) is accepted.
-    pub fn set_store(mut self, store: Arc<dyn KvStore>) -> Self {
+    /// implementing [`Storage`](crate::Storage) is accepted, and a key-value
+    /// [`KvStore`](crate::KvStore) can be wrapped with `acts_store::KvStorage`.
+    pub fn set_store<S: IntoStorage>(mut self, store: S) -> Self {
         assert!(
             self.store.is_none(),
             "store already set: only one backend is allowed"
         );
-        self.store = Some(store);
+        self.store = Some(store.into_storage());
         self
     }
 

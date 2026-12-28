@@ -1471,17 +1471,17 @@ fn details(status: &Status) -> serde_json::Value {
 /// to pin a dispatch mid-flight deterministically — the write-behind writer
 /// awaits the backend, and the dispatch awaits the writer.
 struct GateStore {
-    inner: acts::MemoryStore,
+    inner: acts::KvMemoryStore,
     gate: tokio::sync::watch::Receiver<bool>,
 }
 
 #[async_trait::async_trait]
 impl acts::KvStore for GateStore {
-    async fn one(&self, key: &str) -> acts::Result<Option<Vec<u8>>> {
+    async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, acts::StoreError> {
         self.inner.one(key).await
     }
 
-    async fn put(&self, key: &str, value: Vec<u8>) -> acts::Result<()> {
+    async fn put(&self, key: &str, value: Vec<u8>) -> std::result::Result<(), acts::StoreError> {
         // Startup writes must pass: the gate only ever shuts after the
         // engine is up, and reopens before the next phase asserts.
         while !*self.gate.borrow() {
@@ -1489,12 +1489,12 @@ impl acts::KvStore for GateStore {
                 .clone()
                 .changed()
                 .await
-                .map_err(|_| acts::ActError::Store("gate dropped".to_string()))?;
+                .map_err(|_| acts::StoreError::Store("gate dropped".to_string()))?;
         }
         self.inner.put(key, value).await
     }
 
-    async fn delete(&self, key: &str) -> acts::Result<()> {
+    async fn delete(&self, key: &str) -> std::result::Result<(), acts::StoreError> {
         self.inner.delete(key).await
     }
 
@@ -1502,13 +1502,13 @@ impl acts::KvStore for GateStore {
         &self,
         ops: &[acts::StoreBatchOp],
         guards: &[acts::StoreGuard],
-    ) -> acts::Result<bool> {
+    ) -> std::result::Result<bool, acts::StoreError> {
         while !*self.gate.borrow() {
             self.gate
                 .clone()
                 .changed()
                 .await
-                .map_err(|_| acts::ActError::Store("gate dropped".to_string()))?;
+                .map_err(|_| acts::StoreError::Store("gate dropped".to_string()))?;
         }
         self.inner.batch(ops, guards).await
     }
@@ -1517,7 +1517,7 @@ impl acts::KvStore for GateStore {
         &self,
         key: &str,
         options: acts::ScanOptions,
-    ) -> acts::Result<Vec<(String, Vec<u8>)>> {
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, acts::StoreError> {
         self.inner.scan_prefix(key, options).await
     }
 }
@@ -1526,7 +1526,7 @@ fn gated_store() -> (Arc<dyn acts::KvStore>, tokio::sync::watch::Sender<bool>) {
     let (tx, rx) = tokio::sync::watch::channel(true);
     (
         Arc::new(GateStore {
-            inner: acts::MemoryStore::new(),
+            inner: acts::KvMemoryStore::new(),
             gate: rx,
         }),
         tx,

@@ -302,11 +302,11 @@ impl StoreWriter {
     /// Whether the write path is refusing new work right now — the store is
     /// not keeping up with its writes. Two pressures make up the answer: this
     /// writer's backlog (a queue full or a producer waiting for room) and the
-    /// backend's own bounded write pipeline ([`KvStore::saturated`]), so a
+    /// backend's own bounded write pipeline ([`Storage::saturated`]), so a
     /// saturated database also stops new engine work instead of only stalling
     /// the shard already inside it.
     pub(crate) fn saturated(&self) -> bool {
-        self.backlog.is_saturated() || self.store.kv().saturated()
+        self.backlog.is_saturated() || self.store.saturated()
     }
 
     /// Block until all previously enqueued writes have been applied: a barrier
@@ -517,7 +517,7 @@ fn remove_workdir(pid: &str, dir: Option<std::path::PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{KvStore, MemoryStore, ScanOptions, StoreBatchOp, StoreGuard};
+    use crate::store::{KvMemoryStore, KvStorage, KvStore, ScanOptions, StoreBatchOp, StoreGuard};
     use crate::utils::shared;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -532,7 +532,7 @@ mod tests {
     /// task inside an in-flight write), or to hold every `put` until
     /// [`TestKv::arm_join`] of them are inside one at the same time.
     struct TestKv {
-        inner: MemoryStore,
+        inner: KvMemoryStore,
         fail_put: AtomicBool,
         gate: AtomicBool,
         in_gate: AtomicBool,
@@ -549,7 +549,7 @@ mod tests {
         open: AtomicBool,
         peak: AtomicUsize,
         /// The backend's own write-pipeline pressure, reported through
-        /// [`KvStore::saturated`].
+        /// [`Storage::saturated`].
         stressed: AtomicBool,
     }
 
@@ -566,7 +566,7 @@ mod tests {
     impl TestKv {
         fn new() -> Self {
             Self {
-                inner: MemoryStore::new(),
+                inner: KvMemoryStore::new(),
                 fail_put: AtomicBool::new(false),
                 gate: AtomicBool::new(false),
                 in_gate: AtomicBool::new(false),
@@ -662,11 +662,15 @@ mod tests {
 
     #[async_trait::async_trait]
     impl KvStore for TestKv {
-        async fn one(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        async fn one(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, crate::StoreError> {
             self.inner.one(key).await
         }
 
-        async fn put(&self, key: &str, value: Vec<u8>) -> Result<()> {
+        async fn put(
+            &self,
+            key: &str,
+            value: Vec<u8>,
+        ) -> std::result::Result<(), crate::StoreError> {
             let _gate = self.join_gate().await;
             if self.gate.load(Ordering::SeqCst) || self.key_gated(key) {
                 self.entered.fetch_add(1, Ordering::SeqCst);
@@ -676,12 +680,12 @@ mod tests {
                 }
             }
             if self.fail_put.load(Ordering::SeqCst) {
-                return Err(ActError::Runtime("injected put failure".to_string()));
+                return Err(crate::StoreError::Store("injected put failure".to_string()));
             }
             self.inner.put(key, value).await
         }
 
-        async fn delete(&self, key: &str) -> Result<()> {
+        async fn delete(&self, key: &str) -> std::result::Result<(), crate::StoreError> {
             self.inner.delete(key).await
         }
 
@@ -689,7 +693,7 @@ mod tests {
             &self,
             key: &str,
             options: ScanOptions,
-        ) -> Result<Vec<(String, Vec<u8>)>> {
+        ) -> std::result::Result<Vec<(String, Vec<u8>)>, crate::StoreError> {
             self.inner.scan_prefix(key, options).await
         }
 
@@ -697,7 +701,11 @@ mod tests {
             self.stressed.load(Ordering::SeqCst)
         }
 
-        async fn batch(&self, ops: &[StoreBatchOp], guards: &[StoreGuard]) -> Result<bool> {
+        async fn batch(
+            &self,
+            ops: &[StoreBatchOp],
+            guards: &[StoreGuard],
+        ) -> std::result::Result<bool, crate::StoreError> {
             for guard in guards {
                 let stored = self.inner.one(&guard.key).await?;
                 if !guard.matches(stored.as_deref()) {
@@ -716,7 +724,7 @@ mod tests {
 
     fn test_writer() -> (Arc<Store>, Arc<TestKv>, StoreWriter) {
         let kv = Arc::new(TestKv::new());
-        let store = Arc::new(Store::new(kv.clone()));
+        let store = Arc::new(Store::new(Arc::new(KvStorage::new(kv.clone()))));
         let writer = StoreWriter::spawn(store.clone(), SHARDS, CAPACITY, shared(SHARDS));
         (store, kv, writer)
     }
@@ -838,7 +846,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn flush_keeps_the_first_of_two_dropped_barrier_acks() {
         let kv = Arc::new(TestKv::new());
-        let store = Arc::new(Store::new(kv.clone()));
+        let store = Arc::new(Store::new(Arc::new(KvStorage::new(kv.clone()))));
         let writer = StoreWriter::spawn(store, 2, 8, shared(2));
 
         // Park both shard writers inside a write, so both barriers queue
@@ -1021,7 +1029,7 @@ mod tests {
     #[tokio::test]
     async fn writer_tracks_backlog_watermark() {
         let kv = Arc::new(TestKv::new());
-        let store = Arc::new(Store::new(kv.clone()));
+        let store = Arc::new(Store::new(Arc::new(KvStorage::new(kv.clone()))));
         let writer = StoreWriter::spawn(store.clone(), SHARDS, CAPACITY, shared(SHARDS));
 
         kv.arm_gate();
@@ -1046,7 +1054,7 @@ mod tests {
     #[tokio::test]
     async fn a_full_shard_stalls_bookkeeping_and_latches_saturation() {
         let kv = Arc::new(TestKv::new());
-        let store = Arc::new(Store::new(kv.clone()));
+        let store = Arc::new(Store::new(Arc::new(KvStorage::new(kv.clone()))));
         // one shard with one op of room, so the bound is observable
         let writer = StoreWriter::spawn(store.clone(), 1, 1, shared(1));
 
@@ -1083,7 +1091,7 @@ mod tests {
     #[tokio::test]
     async fn backend_pressure_is_reported_as_writer_saturation() {
         let kv = Arc::new(TestKv::new());
-        let store = Arc::new(Store::new(kv.clone()));
+        let store = Arc::new(Store::new(Arc::new(KvStorage::new(kv.clone()))));
         let writer = StoreWriter::spawn(store, 2, 8, shared(2));
         assert!(!writer.saturated());
         kv.stressed.store(true, Ordering::SeqCst);
@@ -1191,7 +1199,7 @@ mod tests {
     #[tokio::test]
     async fn send_fails_when_the_consumer_is_gone() {
         let kv = Arc::new(TestKv::new());
-        let store = Arc::new(Store::new(kv));
+        let store = Arc::new(Store::new(Arc::new(KvStorage::new(kv))));
         let writer = StoreWriter::spawn(store, 1, 4, shared(1));
         for task in writer.tasks.lock().iter() {
             task.abort();
@@ -1206,7 +1214,7 @@ mod tests {
     #[tokio::test]
     async fn flush_reports_a_barrier_whose_consumer_was_aborted() {
         let kv = Arc::new(TestKv::new());
-        let store = Arc::new(Store::new(kv.clone()));
+        let store = Arc::new(Store::new(Arc::new(KvStorage::new(kv.clone()))));
         let writer = StoreWriter::spawn(store, 1, 4, shared(1));
 
         // Park the consumer inside a write so the barrier stays queued.
@@ -1234,7 +1242,7 @@ mod tests {
     #[tokio::test]
     async fn flush_pid_reports_a_barrier_whose_consumer_was_aborted() {
         let kv = Arc::new(TestKv::new());
-        let store = Arc::new(Store::new(kv.clone()));
+        let store = Arc::new(Store::new(Arc::new(KvStorage::new(kv.clone()))));
         let writer = StoreWriter::spawn(store, 1, 4, shared(1));
 
         kv.arm_gate();

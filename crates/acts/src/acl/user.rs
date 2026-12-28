@@ -383,12 +383,12 @@ impl DbCollectionIden for AclUser {
         1
     }
 
-    fn upcast(value: JsonValue) -> Result<Self> {
+    fn upcast(value: JsonValue) -> std::result::Result<Self, crate::StoreError> {
         let v = value.get("v").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
         if v == Self::version() {
             return Self::upcast_current(value);
         }
-        Err(ActError::Store(format!(
+        Err(crate::StoreError::Store(format!(
             "unsupported acl user version: {v} — this build reads schema {} only; \
              an older 0.x store has to be reset (clear the '{USERS_PREFIX}' collection \
              or the data directory) before this engine starts",
@@ -494,12 +494,12 @@ impl DbCollectionIden for AclSession {
         1
     }
 
-    fn upcast(value: JsonValue) -> Result<Self> {
+    fn upcast(value: JsonValue) -> std::result::Result<Self, crate::StoreError> {
         let v = value.get("v").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
         if v == Self::version() {
             return Self::upcast_current(value);
         }
-        Err(ActError::Store(format!(
+        Err(crate::StoreError::Store(format!(
             "unsupported acl session version: {v} — this build reads schema {} only; \
              an older 0.x store has to be reset (clear the '{SESSIONS_PREFIX}' collection \
              or the data directory) before this engine starts",
@@ -539,12 +539,12 @@ impl DbCollectionIden for AclTombstone {
         1
     }
 
-    fn upcast(value: JsonValue) -> Result<Self> {
+    fn upcast(value: JsonValue) -> std::result::Result<Self, crate::StoreError> {
         let v = value.get("v").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
         if v == Self::version() {
             return Self::upcast_current(value);
         }
-        Err(ActError::Store(format!(
+        Err(crate::StoreError::Store(format!(
             "unsupported acl tombstone version: {v}"
         )))
     }
