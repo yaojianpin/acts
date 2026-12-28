@@ -170,6 +170,17 @@ pub struct GraphVar {
     pub value: JsonValue,
 }
 
+/// A model's declared graph (`model:graph`): every declared node in
+/// declaration order, without run state. The nodes have the same shape as
+/// [`ProcessGraph`]'s, so a client renders a model's flow and merges a run's
+/// state onto it by `nid`.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct ModelGraph {
+    pub id: String,
+    pub name: String,
+    pub nodes: Vec<GraphNode>,
+}
+
 /// A run's graph (`proc:graph`): the model's declaration expanded over the
 /// aggregate's execution instances, in declaration order.
 #[derive(Debug, Deserialize, Serialize, Clone)]

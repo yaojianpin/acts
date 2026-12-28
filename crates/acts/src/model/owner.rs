@@ -136,23 +136,31 @@ pub enum ResourceRef {
     Unit {
         name: String,
     },
+    /// A team within the organization.
+    Team {
+        name: String,
+    },
 }
 
 impl ResourceRef {
     /// The resource kind, as the wire spells it (`project`, `department`,
-    /// `unit`).
+    /// `unit`, `team`).
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Project { .. } => "project",
             Self::Department { .. } => "department",
             Self::Unit { .. } => "unit",
+            Self::Team { .. } => "team",
         }
     }
 
     /// The resource's name.
     pub fn name(&self) -> &str {
         match self {
-            Self::Project { name } | Self::Department { name } | Self::Unit { name } => name,
+            Self::Project { name }
+            | Self::Department { name }
+            | Self::Unit { name }
+            | Self::Team { name } => name,
         }
     }
 
@@ -174,8 +182,11 @@ impl ResourceRef {
             "unit" => Ok(Self::Unit {
                 name: name.to_string(),
             }),
+            "team" => Ok(Self::Team {
+                name: name.to_string(),
+            }),
             other => Err(ActError::Model(format!(
-                "unknown resource kind '{other}'; expected project, department or unit"
+                "unknown resource kind '{other}'; expected project, department, unit or team"
             ))),
         }
     }
@@ -911,13 +922,54 @@ mod tests {
                 name: "rd-dept".to_string()
             }
         );
-        assert!(ResourceRef::new("team", "x").is_err());
+        let team = ResourceRef::new("team", "growth").unwrap();
+        assert_eq!(
+            team,
+            ResourceRef::Team {
+                name: "growth".to_string()
+            }
+        );
+        assert_eq!(team.kind(), "team");
+        assert_eq!(team.name(), "growth");
+        assert_eq!(
+            serde_json::to_value(&team).unwrap(),
+            json!({"resource": "team", "name": "growth"})
+        );
+        let parsed: ResourceRef =
+            serde_json::from_value(json!({"resource": "team", "name": "growth"})).unwrap();
+        assert_eq!(parsed, team);
         assert!(ResourceRef::new("unit", " ").is_err());
+        assert!(
+            ResourceRef::new("section", "x")
+                .unwrap_err()
+                .to_string()
+                .contains("team")
+        );
         let value = serde_json::to_value(ResourceRef::Project {
             name: "P1".to_string(),
         })
         .unwrap();
         assert_eq!(value, json!({"resource": "project", "name": "P1"}));
+    }
+
+    #[test]
+    fn a_team_owners_of_expression_round_trips() {
+        let expr = json!({
+            "kind": "owners_of",
+            "resource": { "resource": "team", "name": "platform" },
+            "duty": "principal"
+        });
+        let parsed: CandidateExpr = serde_json::from_value(expr.clone()).unwrap();
+        assert_eq!(
+            parsed,
+            CandidateExpr::OwnersOf {
+                resource: ResourceRef::Team {
+                    name: "platform".to_string(),
+                },
+                duty: Duty::Principal,
+            }
+        );
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), expr);
     }
 
     #[test]

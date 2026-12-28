@@ -639,9 +639,10 @@ pub use acl::user::{
 };
 pub use acl::{
     ACTION_DISABLE_USER, ACTION_ENABLE_USER, ACTION_LOGIN, ACTION_LOGOUT, ACTION_LOGOUT_USER,
-    ACTION_REFRESH, ACTION_SETUSER, ACTION_SUBSCRIBE, ACTION_WHOAMI, ANONYMOUS_ROLE, AccessControl,
-    AclError, AnonymousAcl, AuthenticationResult, CATALOG_GROUPS, DisabledAcl, LoginTokens,
-    Principal, ScopePolicy, UserPolicy, UserSpec, action_catalog, carries_own_credential,
+    ACTION_PING, ACTION_REFRESH, ACTION_SETUSER, ACTION_SUBSCRIBE, ACTION_WHOAMI, ANONYMOUS_ROLE,
+    AccessControl, AclError, AnonymousAcl, AuthenticationResult, CATALOG_GROUPS, DisabledAcl,
+    LoginTokens, Principal, ScopePolicy, UserPolicy, UserSpec, action_catalog,
+    carries_own_credential,
 };
 #[cfg(feature = "ui")]
 pub use acl::{ACTION_UI_DATA, ACTION_UI_FETCH, ACTION_UI_GET, ACTION_UI_PUBLISH, ACTION_UI_RM};

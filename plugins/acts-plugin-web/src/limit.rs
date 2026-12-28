@@ -147,8 +147,10 @@ pub fn route_action(path: &str) -> Option<String> {
     let action = match path {
         "/model/list" => "model:ls",
         "/model/get" => "model:get",
+        "/model/graph" => "model:graph",
         "/model/rm" => "model:rm",
         "/model/deploy" => "model:deploy",
+        "/ping" => "ping",
         "/proc/start" => "proc:start",
         "/pack/list" => "pack:ls",
         "/pack/catalogs" => "pack:ls",

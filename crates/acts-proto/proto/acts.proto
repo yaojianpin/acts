@@ -26,9 +26,22 @@ message Message {
   optional bytes data = 4;
 }
 
+// ping request
+message PingRequest {}
+
+// ping answer
+message PingResponse {
+  bool pong = 1;
+  // engine crate version that answered
+  string version = 2;
+  // server wall clock, milliseconds since the unix epoch
+  int64 timestamp = 3;
+}
+
 // acts service
 service ActsService {
   rpc Send(Message) returns (Message) {}
+  rpc Ping(PingRequest) returns (PingResponse) {}
   // rpc OnFlow(Message) returns (stream Message) {}
   // rpc OnStep(Message) returns (stream Message) {}
   // rpc OnAct(Message) returns (stream Message) {}

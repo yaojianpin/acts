@@ -14,6 +14,9 @@
 `assign.owner` 只允许写在人类决策叶子上（`ActRunAs::Irq` 的包，如
 `acts.core.irq`、`acts.core.decide`，以及自定义 IRQ 包）。
 
+候选人表达式、本地与业务系统的计算顺序、集合运算和应答契约见
+[参与人计算规则](./participants.md)。
+
 ```yml
 - id: approve
   name: approve
@@ -123,7 +126,7 @@ assign:
 | `kind` | 含义 |
 | --- | --- |
 | `user` / `role` / `group` | 静态用户、角色、组 |
-| `owners_of` | 资源的负责人；`resource` 为 `project`/`department`/`unit`，`duty` 为 `all`（默认）/`principal`/`deputy`/`member` |
+| `owners_of` | 资源的负责人；`resource` 为 `project`/`department`/`unit`/`team`，`duty` 为 `all`（默认）/`principal`/`deputy`/`member` |
 | `context` | 运行时上下文变量 |
 | `relate` | 关系变换，如 `department_of`、`manager_of`；关系可写成字符串或 `{ rel, value }` |
 | `any_of` / `all_of` / `except` | 并集 / 交集 / 差集 |
@@ -143,6 +146,12 @@ assign:
 - `previous_approver`：当前操作人之前的那次决策；按决策次数计数，不按人去重。
 - `var`：工作流变量。`ty` 为 `user`/`users`/`role`/`group`/`project`/
   `department`/`unit`；资源类型按 `duty` 查负责人。
+- `owners_of` 的 `resource` 支持 `team`，例如
+  `{ kind: owners_of, resource: { resource: team, name: platform }, duty: principal }`；
+  具体成员/负责人由业务系统解析。
+
+参与人表达式的完整语法、集合运算规则、`team` 资源和更多示例见
+[参与人计算规则](./participants.md)。
 
 表达式也可以写成 `$initiator`、`$actor`、`$previous_approver(n)`。它们的值来自
 **业务变量 `actor`**（启动参数或 `act:*` 的 options），与 ACL 用户无关。

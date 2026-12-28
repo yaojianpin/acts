@@ -51,6 +51,9 @@ steps:
 | ---- | ---- |
 | [Step](./model/step.md) | The basic execution unit of a workflow, specifying a package via `uses` |
 | [Branch](./model/branch.md) | Conditional branching, determining execution paths via `if` condition |
+| [Step rules](./model/rules.md) | Start-time validation, skip and automatic decisions (`Step.rules`) |
+| [Participants](./model/participants.md) | Candidate expressions, local/business computation rules and fan-out |
 | [Act](./model/act.md) | The actual action execution body, specifying a package via `uses` |
+| [Declared UI](./ui.md) | UI metadata declared on human acts, rendered to protocol messages by a UI provider |
 | [Setup](./model/setup.md) | Global workflow configuration including variables, events, I/O |
 | [Package](./model/pack.md) | Reusable functional modules in three categories: core, transform, event |

@@ -36,8 +36,16 @@ steps:
 | timeouts | Timeouts | Timeout handling, type `Vec<Step>` |
 | branches | Branches | Step branches, a step can have multiple branches |
 | next | Next | Jump to a specified step after the step completes |
+| rules | Rules | Start-time validation, skip and automatic decision rules; see [Step rules](./rules.md) |
+| ui | Declared UI | UI declaration of a human act; see [Declared UI](../ui.md) |
 | options | Options | Extra options, e.g. `exposes` to export variables |
 | metadata | Metadata | Extra info for UI styling, not sent to client |
+
+`rules` is evaluated when the act starts, before `Created` is announced: the
+first holding rule can fail, skip or automatically decide the act; see
+[Step rules](./rules.md). `ui` is meaningful only on human decision acts and is
+rendered by the UI provider under the step's `uses` package; see
+[Declared UI](../ui.md).
 
 A `while` step is a bounded loop: the condition is re-evaluated before each
 iteration and the step re-executes while it holds; once it fails the step is

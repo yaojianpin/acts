@@ -8,7 +8,8 @@ use tokio::{
 use tonic::{Code, Response, Status};
 
 use crate::{
-    ActsChannel, ActsOptions, Message, MessageOptions, SubscriptionError, Vars,
+    ActsChannel, ActsOptions, Message, MessageOptions, PingRequest, PingResponse,
+    SubscriptionError, Vars,
     acts_service_server::ActsService,
     model,
     tests::{serve_service, server_addr},
@@ -26,6 +27,8 @@ struct MockService {
     send_error: Option<Status>,
     /// statuses for named actions, checked before `send_error`
     errors: std::collections::HashMap<String, Status>,
+    /// when set, every `Ping` fails with this status
+    ping_error: Option<Status>,
     /// when set, the `OnMessage` handshake fails with this status
     subscribe_error: Option<Status>,
     /// stream items `OnMessage` replays before closing
@@ -57,6 +60,20 @@ fn payload(id: &str) -> Vec<u8> {
 #[tonic::async_trait]
 impl ActsService for MockService {
     type OnMessageStream = MessageStream;
+
+    async fn ping(
+        &self,
+        _request: tonic::Request<PingRequest>,
+    ) -> Result<Response<PingResponse>, Status> {
+        if let Some(status) = &self.ping_error {
+            return Err(status.clone());
+        }
+        Ok(Response::new(PingResponse {
+            pong: true,
+            version: "mock".to_string(),
+            timestamp: 42,
+        }))
+    }
 
     async fn send(&self, request: tonic::Request<Message>) -> Result<Response<Message>, Status> {
         if let Some(sent) = &self.sent {
@@ -100,6 +117,16 @@ async fn connect(service: MockService) -> (ActsChannel, oneshot::Sender<()>) {
     let url = format!("http://{}:{port}", server_addr());
     let client = ActsChannel::connect(&url).await.unwrap();
     (client, tx)
+}
+
+#[tokio::test]
+async fn ping_answers_pong_version_and_timestamp() {
+    let (mut client, tx) = connect(MockService::default()).await;
+    let pong = client.ping().await.unwrap();
+    assert!(pong.pong);
+    assert_eq!(pong.version, "mock");
+    assert_eq!(pong.timestamp, 42);
+    tx.send(()).unwrap();
 }
 
 #[tokio::test]

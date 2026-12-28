@@ -177,6 +177,17 @@ pub async fn apply_as(
     if name == crate::acl::ACTION_WHOAMI {
         return Ok(principal.to_value());
     }
+    // `ping` is the transport liveness probe: it answers for the anonymous
+    // caller and needs no grant, like `acl:whoami`. An invalid credential is
+    // still refused by the transport before dispatch; a client uses the probe
+    // to detect a restarted server and whether its session still resolves.
+    if name == crate::acl::ACTION_PING {
+        return Ok(json!({
+            "pong": true,
+            "version": crate::VERSION,
+            "timestamp": crate::utils::time::time_millis(),
+        }));
+    }
     // `acl:login`, `acl:refresh` and `acl:logout` carry their own credential
     // and are the only other operations reachable without one.
     if name == crate::acl::ACTION_LOGIN {
@@ -389,6 +400,10 @@ pub async fn apply_as(
             let id = pop(&mut options, "id")?;
             let fmt = options.get::<String>("fmt").unwrap_or("text".to_string());
             value(executor.model().get(&id, &fmt).await)
+        }
+        "model:graph" => {
+            let id = pop(&mut options, "id")?;
+            value(executor.model().graph(&id).await)
         }
         "model:deploy" => {
             let model_text = options
@@ -2399,6 +2414,82 @@ mod tests {
                 .unwrap(),
             json!(false)
         );
+    }
+
+    /// `model:graph` answers a deployed model's declared nodes (workflow,
+    /// branch, step) in declaration order with their kinds, without run state.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn model_graph_answers_the_declared_nodes() {
+        let engine = Engine::builder().start().await.unwrap();
+        let principal = crate::Principal::unrestricted();
+        let model = "id: declared-graph\nname: Declared Graph\nver: 0.1.0\nsteps:\n  - id: s1\n    name: first\n    branches:\n      - id: b1\n        if: 'true'\n        steps:\n          - id: nested\n            name: nested\n  - id: s2\n    name: second\n";
+        apply_as(
+            &engine,
+            &principal,
+            "model:deploy",
+            Vars::new().with("model", model),
+        )
+        .await
+        .unwrap();
+        let graph = apply_as(
+            &engine,
+            &principal,
+            "model:graph",
+            Vars::new().with("id", "declared-graph"),
+        )
+        .await
+        .unwrap();
+        let graph: crate::ModelGraph = serde_json::from_value(graph).unwrap();
+        assert_eq!(graph.id, "declared-graph");
+        assert_eq!(graph.name, "Declared Graph");
+        assert_eq!(
+            graph
+                .nodes
+                .iter()
+                .map(|node| (node.nid.as_str(), node.kind.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("$", "workflow"),
+                ("s1", "step"),
+                ("b1", "branch"),
+                ("nested", "step"),
+                ("s2", "step"),
+            ]
+        );
+        assert_eq!(graph.nodes[2].parent.as_deref(), Some("s1"));
+        assert!(graph.nodes.iter().all(|node| node.tid.is_none()));
+        assert!(graph.nodes.iter().all(|node| node.state.is_none()));
+        let err = apply_as(
+            &engine,
+            &principal,
+            "model:graph",
+            Vars::new().with("id", "gone"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)), "got: {err}");
+        engine.close().await;
+    }
+
+    /// `ping` answers the liveness probe without a grant, even for the
+    /// anonymous caller: it reports pong, the engine version and the clock.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ping_answers_for_the_anonymous_caller() {
+        let engine = Engine::builder().start().await.unwrap();
+        let anonymous = engine.anonymous();
+        let before = crate::utils::time::time_millis();
+        let answer = apply_as(&engine, &anonymous, crate::acl::ACTION_PING, Vars::new())
+            .await
+            .unwrap();
+        let after = crate::utils::time::time_millis();
+        assert_eq!(answer["pong"], json!(true));
+        assert_eq!(answer["version"], json!(crate::VERSION));
+        let timestamp = answer["timestamp"].as_i64().expect("a timestamp");
+        assert!(
+            (before..=after).contains(&timestamp),
+            "timestamp {timestamp} outside {before}..={after}"
+        );
+        engine.close().await;
     }
 
     /// `proc:graph` answers the run's declared model over the wire: the model

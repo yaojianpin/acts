@@ -216,6 +216,7 @@ impl WebPlugin {
         let api = Router::new()
             .route("/model/list", capped("/model/list", post(routes::list)))
             .route("/model/get", capped("/model/get", post(routes::get)))
+            .route("/model/graph", capped("/model/graph", post(routes::graph)))
             .route("/model/rm", capped("/model/rm", post(routes::rm)))
             .route(
                 "/model/deploy",
@@ -249,6 +250,7 @@ impl WebPlugin {
             )
             .route("/ui/get", capped("/ui/get", post(routes::ui_get)))
             .route("/ui/rm", capped("/ui/rm", post(routes::ui_rm)))
+            .route("/ping", capped("/ping", get(routes::ping)))
             .route_layer(middleware::from_fn_with_state(
                 engine.clone(),
                 auth::require_auth,

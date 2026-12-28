@@ -24,5 +24,6 @@ pub use vars::Vars;
 // reaches for the client keeps finding the messages and the service stubs
 // under this crate, as it always has.
 pub use acts_proto::{
-    Message, MessageOptions, acts_service_client, acts_service_server, create_seq,
+    Message, MessageOptions, PingRequest, PingResponse, acts_service_client, acts_service_server,
+    create_seq,
 };

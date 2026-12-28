@@ -102,6 +102,9 @@ impl ActPackage for UsersPackage {
                     { "kind": "owners_of",
                       "resource": { "resource": "department", "name": "rd-dept" },
                       "duty": "principal" },
+                    { "kind": "owners_of",
+                      "resource": { "resource": "team", "name": "platform" },
+                      "duty": "member" },
                     { "kind": "relate",
                       "from": { "kind": "context", "var": { "type": "current_actor" } },
                       "rel": { "rel": "resource", "value": "department_of" },
@@ -249,6 +252,11 @@ mod tests {
     fn the_params_parse_as_documented_expressions() {
         for params in [
             json!({ "kind": "role", "name": "reviewer" }),
+            json!({
+                "kind": "owners_of",
+                "resource": { "resource": "team", "name": "platform" },
+                "duty": "member"
+            }),
             json!("alice"),
             json!({ "candidates": { "kind": "role", "name": "reviewer" } }),
         ] {
@@ -257,6 +265,23 @@ mod tests {
         for params in [JsonValue::Null, json!({ "name": "x" }), json!(3)] {
             assert!(UsersPackage::expression(&params).is_err(), "{params}");
         }
+    }
+
+    #[test]
+    fn a_team_resource_expression_is_accepted() {
+        let params = json!({
+            "kind": "owners_of",
+            "resource": { "resource": "team", "name": "platform" },
+            "duty": "principal"
+        });
+        let expression = UsersPackage::expression(&params).unwrap();
+        assert!(matches!(
+            expression,
+            crate::model::CandidateExpr::OwnersOf {
+                resource: crate::model::ResourceRef::Team { .. },
+                ..
+            }
+        ));
     }
 
     #[test]

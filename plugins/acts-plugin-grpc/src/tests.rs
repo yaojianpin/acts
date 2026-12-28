@@ -17,7 +17,7 @@ use acts::AclUsers;
 use acts::query::Query as StoreQuery;
 use acts::{ChannelOptions, Engine, Vars, Workflow};
 use acts_proto::{
-    Message, MessageOptions, acts_service_client::ActsServiceClient,
+    Message, MessageOptions, PingRequest, acts_service_client::ActsServiceClient,
     acts_service_server::ActsService,
 };
 use serde_json::json;
@@ -185,6 +185,64 @@ async fn test_snap_provider_add_remove_over_grpc() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// The Ping RPC is the transport liveness probe: it answers pong/version/time
+/// through the shared action dispatch, and `model:graph` answers a deployed
+/// model's declared nodes including branches.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_ping_and_model_graph_over_grpc() {
+    let port = free_port();
+    let engine = engine_with_grpc(port).await;
+    let url = format!("http://127.0.0.1:{port}");
+    let mut client = loop {
+        match ActsServiceClient::connect(url.clone()).await {
+            Ok(client) => break client,
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    };
+
+    let pong = client.ping(PingRequest {}).await.unwrap().into_inner();
+    assert!(pong.pong);
+    assert_eq!(pong.version, acts::VERSION);
+    assert!(pong.timestamp > 0);
+
+    let model = Workflow::new()
+        .with_id("grpc-model-graph")
+        .with_step(|step| {
+            step.with_id("s1").with_branch(|branch| {
+                branch
+                    .with_id("b1")
+                    .with_if("true")
+                    .with_step(|inner| inner.with_id("nested"))
+            })
+        });
+    engine
+        .executor(&acts::Principal::unrestricted())
+        .model()
+        .deploy(&model, None)
+        .await
+        .unwrap();
+    let answer = client
+        .send(action("model:graph", json!({"id": "grpc-model-graph"})))
+        .await
+        .unwrap()
+        .into_inner();
+    let graph: acts::ModelGraph = serde_json::from_value(payload(&answer)).unwrap();
+    assert_eq!(graph.id, "grpc-model-graph");
+    assert!(
+        graph
+            .nodes
+            .iter()
+            .any(|node| node.nid == "b1" && node.kind == "branch")
+    );
+    assert!(
+        graph
+            .nodes
+            .iter()
+            .any(|node| node.nid == "nested" && node.parent.as_deref() == Some("b1"))
+    );
+    engine.close().await;
 }
 
 /// The gRPC action path carries the assignment actions to the same shared
@@ -724,6 +782,37 @@ async fn test_send_enforces_acl() {
         .send(send_request("msg:clear", Some(&token)))
         .await
         .expect("an allowed action must run");
+
+    // ping needs no grant: any caller (anonymous included) gets pong, while
+    // an invalid bearer is refused like every other request
+    let pong = server
+        .ping(tonic::Request::new(PingRequest {}))
+        .await
+        .expect("an anonymous ping must answer")
+        .into_inner();
+    assert!(pong.pong);
+    let mut authed = tonic::Request::new(PingRequest {});
+    authed
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    assert!(
+        server
+            .ping(authed)
+            .await
+            .expect("a valid session ping must answer")
+            .into_inner()
+            .pong
+    );
+    let mut bogus = tonic::Request::new(PingRequest {});
+    bogus
+        .metadata_mut()
+        .insert("authorization", "Bearer bogus".parse().unwrap());
+    let err = server
+        .ping(bogus)
+        .await
+        .expect_err("an invalid bearer must be refused")
+        .code();
+    assert_eq!(err, tonic::Code::Unauthenticated);
 
     // the subscribe stream is closed to an anonymous caller too
     let anonymous = server

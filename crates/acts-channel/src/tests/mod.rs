@@ -100,6 +100,12 @@ async fn serve_service<S: ActsService>(service: S, rx: Receiver<()>) -> u16 {
 /// its own action table for every `act:`/`model:`/`pack:` name, kept in step
 /// with the shipped one by hand.
 async fn serve(rx: Receiver<()>, disable_acl: bool) -> (Engine, u16) {
+    serve_on_port(rx, disable_acl, free_port()).await
+}
+
+/// The same server bound to an explicit port, so a test can stop it and
+/// restart a second engine on the same address.
+async fn serve_on_port(rx: Receiver<()>, disable_acl: bool, port: u16) -> (Engine, u16) {
     let dir = std::env::temp_dir().join(format!(
         "acts-channel-{}-{}",
         std::process::id(),
@@ -107,7 +113,6 @@ async fn serve(rx: Receiver<()>, disable_acl: bool) -> (Engine, u16) {
     ));
     std::fs::create_dir_all(&dir).expect("a scratch directory for the test server");
     let addr = server_addr();
-    let port = free_port();
     let config_path = dir.join("acts.toml");
     // `[grpc] host` follows `server_addr()`: the plugin must bind the address
     // the client dials (its own default is loopback only), or the bridge

@@ -244,6 +244,23 @@ plus secure-variable operations (`snap:add`, `snap:rm`, `snap:ls`,
 `snap:reply`). Over HTTP the endpoints are `/api/snap/add`,
 `/api/snap/rm`, `/api/snap/ls` and `/api/snap/reply`.
 
+`ping` is the liveness/credential probe: gRPC `Ping` and HTTP
+`GET /api/ping` answer `{ pong, version, timestamp }` (HTTP wraps it in the
+standard response envelope) without requiring a grant, while an invalid
+credential is still refused. A client that lost the server polls it to detect
+the restart, then reconnects and re-subscribes; the server keeps the persisted
+subscription rows and resumes their backlog. `GET /health` remains the open,
+unauthenticated process probe.
+
+`model:graph` (`POST /api/model/graph` with `{ "id": "<model-id>" }`, or gRPC
+`Send { name: "model:graph", data: { "id": … } }`) returns the deployed model's
+declared nodes (`ModelGraph { id, name, nodes }`) in declaration order: each
+node has the same `GraphNode` shape as `proc:graph` (`nid`, `name`, `kind` of
+`workflow`/`branch`/`step`, `uses`, `parent`, `order`, `next`, `params`, `vars`,
+`virtual`) with no run state, including container inline acts as virtual
+wrappers. A client draws the flow from the model graph and applies run states
+and approvers by `nid` as the process/messages arrive.
+
 ### Access control
 
 Access control is always on, and it is no longer configured in the file: an
@@ -265,15 +282,16 @@ the rotation). `acl:logout` revokes it, and the store keeps only the tokens'
 sha256 digests. A caller the engine cannot attribute to a user — no token, or
 an unknown/expired one — gets nothing: every action is refused as
 `unauthenticated`, the model/package catalogue included. Only `acl:login`,
-`acl:refresh` and `acl:logout` (their own payload is the credential) and the
-identity probe `acl:whoami` answer without a session.
+`acl:refresh` and `acl:logout` (their own payload is the credential), the
+identity probe `acl:whoami` and the liveness probe `ping` answer without a
+session (`ping` needs no grant; an invalid credential is still refused).
 `Engine::builder().disable_acl()` is the explicit opt-out: every caller is
 unrestricted.
 
 | Transport | Credential |
 |-----------|------------|
 | gRPC | `authorization: Bearer <token>` metadata, on actions and the `on_message` subscription |
-| HTTP | `authorization: Bearer <token>` header; `/health` stays open |
+| HTTP | `authorization: Bearer <token>` header; `/health` stays open; `/api/ping` is the API liveness probe (`ping`) |
 | NATS | the `token` field of the action JSON body |
 
 Grants are the Redis-ACL shape. `allow`/`deny` hold command patterns over

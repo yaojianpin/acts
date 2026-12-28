@@ -56,6 +56,12 @@ use std::sync::Arc;
 /// so it can be used as a startup check without opening a hole.
 pub const ACTION_WHOAMI: &str = "acl:whoami";
 
+/// Action name of the liveness probe (`ping`): answers pong, the engine
+/// version and the server clock without requiring a grant. A transport still
+/// refuses an invalid credential before dispatch, so a client can use it to
+/// detect a restarted server and whether its session still resolves.
+pub const ACTION_PING: &str = "ping";
+
 /// Action name a subscription is checked against. A stream of workflow
 /// messages is a read of the message face, so opening one is an operation like
 /// any other: a user may subscribe only if `msg:sub` is in its `allow` list.
@@ -455,9 +461,9 @@ pub fn action_catalog(action: &str) -> &'static str {
     match action {
         "sys:status" => "write",
         "model:ls" | "model:get" | "pack:ls" | "pack:get" | "proc:ls" | "proc:get"
-        | "proc:graph" | "task:ls" | "task:get" | "msg:ls" | "msg:get" | "msg:channels"
-        | "msg:channel" | "evt:ls" | "evt:get" | "snap:ls" | ACTION_WHOAMI | ACTION_GETUSER
-        | ACTION_USERS | ACTION_SUBSCRIBE => "read",
+        | "proc:graph" | "model:graph" | "task:ls" | "task:get" | "msg:ls" | "msg:get"
+        | "msg:channels" | "msg:channel" | "evt:ls" | "evt:get" | "snap:ls" | ACTION_PING
+        | ACTION_WHOAMI | ACTION_GETUSER | ACTION_USERS | ACTION_SUBSCRIBE => "read",
         // the declared-ui reads (the `ui` feature)
         #[cfg(feature = "ui")]
         ACTION_UI_FETCH | ACTION_UI_DATA | ACTION_UI_GET => "read",
@@ -1180,6 +1186,8 @@ mod tests {
         assert_eq!(action_catalog("msg:sub"), "read");
         assert_eq!(action_catalog("acl:getuser"), "read");
         assert_eq!(action_catalog("proc:graph"), "read");
+        assert_eq!(action_catalog("model:graph"), "read");
+        assert_eq!(action_catalog(ACTION_PING), "read");
         assert_eq!(action_catalog("model:deploy"), "deploy");
         assert_eq!(action_catalog("pack:publish"), "deploy");
         assert_eq!(action_catalog("proc:start"), "execute");

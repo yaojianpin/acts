@@ -106,6 +106,8 @@ fn route_action_maps_the_whole_surface() {
         ("/api/model/deploy", Some("model:deploy".to_string())),
         ("/model/deploy", Some("model:deploy".to_string())),
         ("/api/model/list", Some("model:ls".to_string())),
+        ("/api/model/graph", Some("model:graph".to_string())),
+        ("/api/ping", Some("ping".to_string())),
         ("/proc/start", Some("proc:start".to_string())),
         ("/api/act/complete", Some("act:complete".to_string())),
         ("/api/hooks/pid:trg", Some("evt:start".to_string())),

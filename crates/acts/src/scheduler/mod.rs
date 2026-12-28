@@ -51,6 +51,7 @@ pub(crate) mod tests;
 pub use self::core::decision::RunOutcome;
 pub(crate) use self::core::decision::run_outcome;
 pub use self::core::health::{HealthState, SchedulerHealth};
+pub(crate) use self::shell::graph::model_graph;
 pub use self::shell::{Context, Scope, ScopeNode, ScopeSpec, ScopeTask};
 
 #[cfg(test)]

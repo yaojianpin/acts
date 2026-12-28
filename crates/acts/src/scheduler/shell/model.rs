@@ -118,7 +118,7 @@ pub(crate) const SUBFLOW_PACKAGE: &str = "acts.core.subflow";
 /// The container step keeps its own package and params: it still announces
 /// itself (the legacy step message) and its params still resolve, so a
 /// schema violation fails the act exactly where it always did.
-fn materialize_container_acts(workflow: &mut crate::model::Workflow) {
+pub(crate) fn materialize_container_acts(workflow: &mut crate::model::Workflow) {
     for step in workflow.steps.iter_mut() {
         materialize_step(step);
     }

@@ -87,6 +87,34 @@ pub async fn get(
     call(&state, &principal, "model:get", payload).await
 }
 
+/// One model's declared node graph (`model:graph`): the workflow, branch and
+/// step nodes (container inline acts included, flagged virtual) a client
+/// draws before or across runs.
+pub async fn graph(
+    State(state): State<Arc<Engine>>,
+    Extension(principal): Extension<Principal>,
+    Json(req): Json<PacakgeId>,
+) -> Result<impl IntoResponse, AppError> {
+    call(
+        &state,
+        &principal,
+        "model:graph",
+        Vars::new().with("id", req.id),
+    )
+    .await
+}
+
+/// Liveness and credential probe (`ping`): answers pong, the engine version
+/// and the server clock. It needs no grant (like `acl:whoami`), so a client
+/// can poll it to detect a restarted server; an invalid credential still
+/// fails the auth middleware with `401`.
+pub async fn ping(
+    State(state): State<Arc<Engine>>,
+    Extension(principal): Extension<Principal>,
+) -> Result<impl IntoResponse, AppError> {
+    call(&state, &principal, acts::ACTION_PING, Vars::new()).await
+}
+
 pub async fn rm(
     State(state): State<Arc<Engine>>,
     Extension(principal): Extension<Principal>,

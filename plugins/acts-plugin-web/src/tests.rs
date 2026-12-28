@@ -631,6 +631,33 @@ async fn routes_cover_the_model_surface() {
         .unwrap_or_else(|_| panic!("fmt {fmt} must be answered"));
         assert_eq!(resp.into_response().status(), StatusCode::OK);
     }
+    // graph: the declared nodes with their kinds, and an unknown model
+    let resp = routes::graph(
+        state.clone(),
+        principal.clone(),
+        Json(PacakgeId {
+            id: "web-model".to_string(),
+        }),
+    )
+    .await
+    .expect("model:graph must answer");
+    assert_eq!(resp.into_response().status(), StatusCode::OK);
+    assert!(
+        routes::graph(
+            state.clone(),
+            principal.clone(),
+            Json(PacakgeId {
+                id: "no-such-model".to_string(),
+            }),
+        )
+        .await
+        .is_err()
+    );
+    // ping answers for the anonymous caller without a grant
+    let resp = routes::ping(state.clone(), principal.clone())
+        .await
+        .expect("ping must answer");
+    assert_eq!(resp.into_response().status(), StatusCode::OK);
     assert!(
         routes::get(
             state.clone(),
@@ -2105,6 +2132,7 @@ async fn server_with_web(extra_web: &str) -> (acts::Engine, u16, String) {
             allow: Some(vec![
                 "model:ls".to_string(),
                 "model:get".to_string(),
+                "model:graph".to_string(),
                 "model:deploy".to_string(),
                 "evt:start".to_string(),
                 "msg:sub".to_string(),
@@ -2255,6 +2283,70 @@ async fn body_caps_follow_the_route_profiles() {
         413,
         "a hook body past 1 MiB is refused"
     );
+
+    engine.close().await;
+}
+
+/// The ping route is an open liveness/credential probe (no token answers,
+/// an invalid token is still `401`), and the model graph route answers the
+/// declared nodes including branches.
+#[tokio::test(flavor = "multi_thread")]
+async fn http_ping_and_model_graph_routes() {
+    let (engine, port, token) = server_with_web("").await;
+
+    let (status, body) = http_call(port, "GET", "/api/ping", &[], None).await;
+    assert_eq!(status, 200, "ping answers without a token: {body}");
+    let ping: serde_json::Value = serde_json::from_str(&body).expect("the ping answer is json");
+    assert_eq!(ping["data"]["pong"], json!(true));
+    assert_eq!(ping["data"]["version"], json!(acts::VERSION));
+    assert!(ping["data"]["timestamp"].as_i64().is_some());
+
+    let (status, _) = http_call(
+        port,
+        "GET",
+        "/api/ping",
+        &[("authorization", "Bearer not-a-token")],
+        None,
+    )
+    .await;
+    assert_eq!(status, 401, "an invalid credential fails the probe");
+
+    let workflow = Workflow::new()
+        .with_id("http-graph")
+        .with_name("HTTP Graph")
+        .with_step(|step| {
+            step.with_id("s1").with_branch(|branch| {
+                branch
+                    .with_id("b1")
+                    .with_if("true")
+                    .with_step(|inner| inner.with_id("nested"))
+            })
+        });
+    let deployed = engine
+        .executor(&Principal::unrestricted())
+        .model()
+        .deploy(&workflow, None)
+        .await;
+    assert!(deployed.is_ok());
+    let auth = format!("Bearer {token}");
+    let (status, body) = http_call(
+        port,
+        "POST",
+        "/api/model/graph",
+        &[("authorization", &auth)],
+        Some(r#"{"id":"http-graph"}"#),
+    )
+    .await;
+    assert_eq!(status, 200, "model graph must answer: {body}");
+    let graph: serde_json::Value = serde_json::from_str(&body).expect("the graph answer is json");
+    assert_eq!(graph["data"]["id"], json!("http-graph"));
+    let nodes = graph["data"]["nodes"].as_array().expect("a node list");
+    assert!(
+        nodes
+            .iter()
+            .any(|node| node["kind"] == json!("branch") && node["nid"] == json!("b1"))
+    );
+    assert!(nodes.iter().any(|node| node["nid"] == json!("nested")));
 
     engine.close().await;
 }

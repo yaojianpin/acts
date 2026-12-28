@@ -488,3 +488,76 @@ fn model_step_assign_named_pools_parse_without_flatten() {
     );
     assert_eq!(assign.others["notice"].uses, "acts.core.users");
 }
+
+#[test]
+fn model_step_yml_rules_and_team_candidate_expression() {
+    let text = r#"
+    id: m1
+    steps:
+      - id: review
+        uses: acts.core.irq
+        assign:
+          candidates:
+            params:
+              kind: owners_of
+              resource: { resource: team, name: platform }
+              duty: principal
+        rules:
+          - if: "amount <= 0"
+            message: amount must be positive
+          - if: "auto_submit"
+            action: submit
+            params:
+              auto_submit: false
+    "#;
+    let m = Workflow::from_yml(text).unwrap();
+    let step = m.steps.first().unwrap();
+    assert_eq!(step.rules.len(), 2);
+    assert_eq!(step.rules[0].r#if, "amount <= 0");
+    assert_eq!(step.rules[0].action, crate::event::EventAction::Error);
+    assert_eq!(
+        step.rules[0].message.as_deref(),
+        Some("amount must be positive")
+    );
+    assert_eq!(step.rules[1].action, crate::event::EventAction::Submit);
+    assert_eq!(
+        step.rules[1]
+            .params
+            .as_ref()
+            .unwrap()
+            .get_value("auto_submit"),
+        Some(&json!(false))
+    );
+
+    let assign = step.assign.as_ref().unwrap();
+    assert!(matches!(
+        assign.candidates.as_ref().unwrap().params,
+        crate::model::CandidateExpr::OwnersOf {
+            resource: crate::model::ResourceRef::Team { .. },
+            duty: crate::model::Duty::Principal,
+        }
+    ));
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn model_step_yml_ui_declaration_parses_with_provider_package() {
+    let text = r#"
+    id: m-ui
+    steps:
+      - id: submit
+        uses: acts.ui.a2ui
+        ui:
+          sendDataModel: true
+          dataModel:
+            amount: "${{ amount }}"
+          components:
+            - { id: root, component: Text, text: "hello" }
+    "#;
+    let m = Workflow::from_yml(text).unwrap();
+    let step = m.steps.first().unwrap();
+    assert_eq!(step.uses.as_deref(), Some("acts.ui.a2ui"));
+    let ui = step.ui.as_ref().expect("the ui declaration is preserved");
+    assert_eq!(ui["sendDataModel"], json!(true));
+    assert_eq!(ui["components"][0]["id"], json!("root"));
+}

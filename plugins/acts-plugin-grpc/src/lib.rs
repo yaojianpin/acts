@@ -6,7 +6,7 @@ use acts::{
     ActPlugin, Channel, ChannelOptions, Engine, InflightCounter, SubscriptionKey, TRANSPORT_GRPC,
     Vars,
 };
-use acts_proto::{Message, MessageOptions, acts_service_server::*};
+use acts_proto::{Message, MessageOptions, PingRequest, PingResponse, acts_service_server::*};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -704,6 +704,51 @@ impl ActsService for GrpcServer {
             streams: self.streams.clone(),
         });
         Ok(Response::new(chan_stream))
+    }
+
+    async fn ping(
+        &self,
+        request: tonic::Request<PingRequest>,
+    ) -> Result<tonic::Response<PingResponse>, tonic::Status> {
+        let token = Self::bearer_token(&request);
+        let client_timeout = request
+            .metadata()
+            .get("grpc-timeout")
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_grpc_timeout);
+        // The probe runs through the shared action dispatch (quiesce, auth,
+        // ingress permits, metrics, timeout and the external-error contract);
+        // the action answers pong/version/timestamp and needs no grant.
+        let response = self
+            .do_action(
+                Message {
+                    name: acts::ACTION_PING.to_string(),
+                    seq: String::new(),
+                    ack: None,
+                    data: None,
+                },
+                token,
+                client_timeout,
+            )
+            .await?;
+        let data = response.into_inner().data.unwrap_or_default();
+        let value: serde_json::Value = serde_json::from_slice(&data)
+            .map_err(|err| Status::internal(format!("ping: invalid response payload: {err}")))?;
+        Ok(Response::new(PingResponse {
+            pong: value
+                .get("pong")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false),
+            version: value
+                .get("version")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            timestamp: value
+                .get("timestamp")
+                .and_then(|value| value.as_i64())
+                .unwrap_or_default(),
+        }))
     }
 
     async fn send(

@@ -39,6 +39,23 @@ pub struct Message {
     #[prost(bytes = "vec", optional, tag = "4")]
     pub data: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
+/// ping request
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PingRequest {}
+/// ping answer
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PingResponse {
+    #[prost(bool, tag = "1")]
+    pub pong: bool,
+    /// engine crate version that answered
+    #[prost(string, tag = "2")]
+    pub version: ::prost::alloc::string::String,
+    /// server wall clock, milliseconds since the unix epoch
+    #[prost(int64, tag = "3")]
+    pub timestamp: i64,
+}
 /// Generated client implementations.
 pub mod acts_service_client {
     #![allow(
@@ -152,6 +169,27 @@ pub mod acts_service_client {
                 .insert(GrpcMethod::new("acts.grpc.ActsService", "Send"));
             self.inner.unary(req, path, codec).await
         }
+        pub async fn ping(
+            &mut self,
+            request: impl tonic::IntoRequest<super::PingRequest>,
+        ) -> std::result::Result<tonic::Response<super::PingResponse>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/acts.grpc.ActsService/Ping",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("acts.grpc.ActsService", "Ping"));
+            self.inner.unary(req, path, codec).await
+        }
         /// rpc OnFlow(Message) returns (stream Message) {}
         /// rpc OnStep(Message) returns (stream Message) {}
         /// rpc OnAct(Message) returns (stream Message) {}
@@ -198,6 +236,10 @@ pub mod acts_service_server {
             &self,
             request: tonic::Request<super::Message>,
         ) -> std::result::Result<tonic::Response<super::Message>, tonic::Status>;
+        async fn ping(
+            &self,
+            request: tonic::Request<super::PingRequest>,
+        ) -> std::result::Result<tonic::Response<super::PingResponse>, tonic::Status>;
         /// Server streaming response type for the OnMessage method.
         type OnMessageStream: tonic::codegen::tokio_stream::Stream<
                 Item = std::result::Result<super::Message, tonic::Status>,
@@ -317,6 +359,49 @@ pub mod acts_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = SendSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/acts.grpc.ActsService/Ping" => {
+                    #[allow(non_camel_case_types)]
+                    struct PingSvc<T: ActsService>(pub Arc<T>);
+                    impl<T: ActsService> tonic::server::UnaryService<super::PingRequest>
+                    for PingSvc<T> {
+                        type Response = super::PingResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::PingRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ActsService>::ping(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = PingSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

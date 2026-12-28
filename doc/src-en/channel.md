@@ -21,21 +21,29 @@ cargo add acts-channel
 ## Basic Usage
 
 ```rust
-use acts_channel::{Client, ChannelOptions};
+use acts_channel::{ActsChannel, ActsOptions, Vars};
 
-let mut client = Client::new("http://localhost:8080", &ChannelOptions::default());
-
-// Connect to the service
-client.connect().await?;
+// Connect and log in (or use ActsChannel::connect for an anonymous channel)
+let mut client = ActsChannel::connect_with_password(
+    "http://127.0.0.1:10080",
+    "alice",
+    "s3cret",
+).await?;
 
 // Subscribe to messages
-client.subscribe("client1", "act*", None, None).await?;
+let options = ActsOptions::default();
+let subscription = client
+    .subscribe("client1", |message| { /* handle */ }, |err| { /* handle */ }, &options)
+    .await?;
 
 // Deploy a model
-client.deploy(&model_str).await?;
+client.deploy(&model_str, Some("model_id")).await?;
 
 // Start a workflow
 let mut vars = Vars::new();
 vars.set("input", 100);
 client.start("model_id", vars).await?;
 ```
+
+See [Connect](./channel/connect.md) for the connection forms (anonymous, token,
+session reuse, user name and password), `connect_with_password` and examples.

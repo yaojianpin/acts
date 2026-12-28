@@ -203,6 +203,41 @@ async fn a_stale_access_token_is_refreshed_transparently() {
     tx.send(()).unwrap();
 }
 
+/// `ping()` is a transport-level call, so an expired access token with a live
+/// refresh token is rotated transparently and the probe is retried, just like
+/// any action request. It also proves `connect_with_password`'s session can be
+/// persisted and resumed with `connect_with_session`.
+#[tokio::test]
+async fn ping_refreshes_an_expired_session_and_reports_the_server() {
+    let (_engine, port, tx) = auth_server().await;
+    let url = url(port);
+
+    let login = ActsChannel::connect_with_password(&url, "reader", "s3cret")
+        .await
+        .unwrap();
+    let live = login.session().expect("connect_with_password logs in");
+    let stale = SessionTokens {
+        token: "at_expired".to_string(),
+        refresh_token: live.refresh_token,
+        expires_at: crate::utils::time_millis() - 1,
+        refresh_expires_at: live.refresh_expires_at,
+    };
+    let mut client = ActsChannel::connect_with_session(&url, stale.clone())
+        .await
+        .unwrap();
+
+    let pong = client.ping().await.unwrap();
+    assert!(pong.pong);
+    assert_eq!(pong.version, acts::VERSION);
+    assert!(pong.timestamp > 0);
+
+    let rotated = client.session().expect("ping refreshed the session");
+    assert_ne!(rotated.token, stale.token);
+    assert_ne!(rotated.refresh_token, stale.refresh_token);
+    assert_eq!(client.token().as_deref(), Some(rotated.token.as_str()));
+    tx.send(()).unwrap();
+}
+
 /// A session whose refresh token the server no longer knows cannot be revived:
 /// the refresh's own refusal is what the caller sees, not the original one.
 #[tokio::test]

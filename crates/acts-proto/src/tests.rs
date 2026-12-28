@@ -282,6 +282,7 @@ async fn client_streaming_call_yields_an_empty_stream() {
 
 struct StubActs {
     send_hits: Arc<AtomicUsize>,
+    ping_hits: Arc<AtomicUsize>,
     on_message_hits: Arc<AtomicUsize>,
 }
 
@@ -289,6 +290,7 @@ impl StubActs {
     fn new() -> Self {
         Self {
             send_hits: Arc::new(AtomicUsize::new(0)),
+            ping_hits: Arc::new(AtomicUsize::new(0)),
             on_message_hits: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -304,6 +306,18 @@ impl ActsService for StubActs {
         let mut message = request.into_inner();
         message.ack = Some("server-ack".to_owned());
         Ok(tonic::Response::new(message))
+    }
+
+    async fn ping(
+        &self,
+        _request: tonic::Request<PingRequest>,
+    ) -> std::result::Result<tonic::Response<PingResponse>, tonic::Status> {
+        self.ping_hits.fetch_add(1, Ordering::SeqCst);
+        Ok(tonic::Response::new(PingResponse {
+            pong: true,
+            version: "test".to_owned(),
+            timestamp: 42,
+        }))
     }
 
     type OnMessageStream =
@@ -399,6 +413,7 @@ async fn server_dispatches_both_rpcs() {
     let stub = StubActs::new();
     let mut server = ActsServiceServer::new(StubActs {
         send_hits: stub.send_hits.clone(),
+        ping_hits: stub.ping_hits.clone(),
         on_message_hits: stub.on_message_hits.clone(),
     });
 
@@ -442,4 +457,39 @@ async fn server_dispatches_both_rpcs() {
         .unwrap();
     assert_eq!(response.status(), http::StatusCode::OK);
     assert_eq!(stub.on_message_hits.load(Ordering::SeqCst), 1);
+
+    let ping_stub = MockClient::default();
+    let mut client = ActsServiceClient::new(ping_stub.clone());
+    assert!(client.ping(PingRequest {}).await.is_err());
+    let body = ping_stub
+        .captured
+        .lock()
+        .take()
+        .expect("ping request captured")
+        .into_body();
+
+    let response = server
+        .call(request("/acts.grpc.ActsService/Ping", body))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(stub.ping_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn client_ping_uses_the_generated_path() {
+    let stub = MockClient::default();
+    let mut client = ActsServiceClient::new(stub.clone());
+    // The headers-only stub response has no body, so decoding fails; the
+    // request still travels the generated Ping path.
+    let error = client.ping(PingRequest {}).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Internal);
+    let captured = stub.captured.lock().take().expect("ping request captured");
+    assert_eq!(captured.uri().path(), "/acts.grpc.ActsService/Ping");
+    let method = captured
+        .extensions()
+        .get::<tonic::codegen::GrpcMethod<'static>>()
+        .expect("grpc method extension");
+    assert_eq!(method.service(), "acts.grpc.ActsService");
+    assert_eq!(method.method(), "Ping");
 }

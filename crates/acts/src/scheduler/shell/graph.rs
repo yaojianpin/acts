@@ -223,6 +223,84 @@ fn push_placeholder(
     });
 }
 
+/// The model's declared graph (`model:graph`): the materialized declaration
+/// walked exactly like the unreached placeholders of [`process_graph`], with
+/// no executions, states or messages. A container package's inline acts
+/// appear as their kernel-materialized children with the ids a run's messages
+/// will carry, flagged virtual when the declaration does not name them.
+pub(crate) fn model_graph(workflow: &crate::model::Workflow) -> Result<crate::ModelGraph> {
+    let mut prepared = workflow.prepared()?;
+    super::model::materialize_container_acts(&mut prepared);
+    let mut nodes = Vec::new();
+    let root = crate::utils::consts::TASK_ROOT_TID;
+    let root_spec = NodeSpec {
+        nid: root.to_string(),
+        name: prepared.name.clone(),
+        kind: crate::NodeKind::Workflow.to_string(),
+        uses: None,
+        parent: None,
+        next: None,
+        params: serde_json::Value::Null,
+        vars: Vec::new(),
+        r#virtual: false,
+    };
+    push_placeholder(&mut nodes, root_spec, None, "");
+    for step in &prepared.steps {
+        walk_model_step(&mut nodes, step, root);
+    }
+    Ok(crate::ModelGraph {
+        id: prepared.id.clone(),
+        name: prepared.name.clone(),
+        nodes,
+    })
+}
+
+fn walk_model_step(nodes: &mut Vec<crate::GraphNode>, step: &crate::model::Step, parent: &str) {
+    let spec = NodeSpec {
+        nid: step.id.clone(),
+        name: step.name.clone(),
+        kind: crate::NodeKind::Step.to_string(),
+        uses: step.uses.clone().filter(|uses| !uses.trim().is_empty()),
+        parent: Some(parent.to_string()),
+        next: step.next.clone(),
+        params: step.params.clone(),
+        vars: step.vars.clone(),
+        r#virtual: step.r#virtual,
+    };
+    push_placeholder(nodes, spec, None, "");
+    for branch in super::model::step_branches(step).unwrap_or_default() {
+        walk_model_branch(nodes, branch, &step.id);
+    }
+    for catch in &step.catches {
+        walk_model_step(nodes, catch, &step.id);
+    }
+    for timeout in &step.timeouts {
+        walk_model_step(nodes, timeout, &step.id);
+    }
+}
+
+fn walk_model_branch(
+    nodes: &mut Vec<crate::GraphNode>,
+    branch: &crate::model::Branch,
+    parent: &str,
+) {
+    let spec = NodeSpec {
+        nid: branch.id.clone(),
+        name: branch.name.clone(),
+        kind: crate::NodeKind::Branch.to_string(),
+        uses: None,
+        parent: Some(parent.to_string()),
+        next: None,
+        params: serde_json::Value::Null,
+        vars: branch.vars.clone(),
+        r#virtual: branch.r#virtual,
+    };
+    push_placeholder(nodes, spec, None, "");
+    for inner in &branch.steps {
+        walk_model_step(nodes, inner, &branch.id);
+    }
+}
+
 /// Walk one materialized model into its node list, expanding each node over
 /// the executions the aggregate holds for it. The aggregate's outbox log —
 /// every message record the run announced, durable in the snapshot — folds

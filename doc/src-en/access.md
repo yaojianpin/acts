@@ -14,8 +14,8 @@ A request the engine cannot attribute to a user — no token at all, or an
 unknown/expired one — is refused: **nothing** is answered without a session,
 the model/package catalogue included. The only actions reachable without a
 credential are `acl:login`, `acl:refresh` and `acl:logout` (their own payload is
-the credential) plus the identity probe `acl:whoami`; everything else requires a
-login.
+the credential), the identity probe `acl:whoami` and the liveness probe `ping`;
+everything else requires a login.
 
 The one deliberate opt-out is written in code, not config:
 `Engine::builder().disable_acl()` makes every caller unrestricted — the
@@ -161,6 +161,11 @@ A caller becomes someone by logging in:
   startup check. `workdir_root` is the principal's own filesystem root; it is
   reserved and stays `null`, because the directory root is the engine's global
   `workdir` setting (see [Process directory](#process-directory)).
+- `ping` needs no grant either (gRPC `Ping`, HTTP `GET /api/ping`, or the
+  action name on any transport): it answers `{pong, version, timestamp}`, so a
+  client can poll it to detect a restarted server and whether its credential
+  still resolves. An anonymous caller is answered too; an invalid credential is
+  refused by the transport like every other request.
 
 ## Grants
 
@@ -184,7 +189,7 @@ silently granting — or denying — nothing.
 
 | Group | Actions |
 | --- | --- |
-| `@read` | `model:ls` `model:get` `pack:ls` `pack:get` `proc:ls` `proc:get` `task:ls` `task:get` `msg:ls` `msg:get` `evt:ls` `evt:get` `snap:ls` `msg:sub` `acl:whoami` `acl:getuser` `acl:users` |
+| `@read` | `model:ls` `model:get` `model:graph` `pack:ls` `pack:get` `proc:ls` `proc:get` `proc:graph` `task:ls` `task:get` `msg:ls` `msg:get` `evt:ls` `evt:get` `snap:ls` `msg:sub` `ping` `acl:whoami` `acl:getuser` `acl:users` |
 | `@deploy` | `model:deploy` `pack:publish` `snap:add` `snap:rm` |
 | `@execute` | `proc:start` `proc:start_from_model` `evt:start` `act:push` `act:remove` `act:submit` `act:complete` `act:abort` `act:cancel` `act:back` `act:skip` `act:error` `msg:ack` |
 | `@write` | `model:rm` `pack:rm` `msg:rm` `msg:redo` `msg:redo_all` `msg:clear` `msg:unsub` `snap:reply` `acl:setuser` `acl:deluser` `acl:logout_user` `acl:disable_user` `acl:enable_user` `ext:register_var`, plus `acl:login` `acl:refresh` `acl:logout` (which need no grant at all) |

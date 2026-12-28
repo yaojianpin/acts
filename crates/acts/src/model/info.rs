@@ -50,8 +50,8 @@ pub struct TaskInfo {
     pub timestamp: i64,
 }
 
-/// One node of a run's graph, as `proc:graph` answers it: a model declaration
-/// node, or one execution instance of it.
+/// One node of a model or run graph, as `model:graph` and `proc:graph`
+/// answer it: a model declaration node, or one execution instance of it.
 ///
 /// `nid` is the model node id — the key a [`crate::Message`] carries as its
 /// `nid` and the read model's rows carry as theirs. `tid` is the execution
@@ -59,7 +59,8 @@ pub struct TaskInfo {
 /// the task rows) onto the graph by instance, not just by model node. A
 /// declaration the flow has not reached appears once with no `tid` and no
 /// `state`; a node instantiated more than once (a fan-out item, a `while`
-/// turn) appears once per execution.
+/// turn) appears once per execution. A model graph carries the declaration
+/// only: `tid`, `state`, `generation` and `messages` are empty.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct GraphNode {
     /// The model node id (`Message.nid`).
@@ -186,6 +187,21 @@ impl GraphNode {
             format!(" {}", counts.join(" "))
         }
     }
+}
+
+/// The model's declared graph (`model:graph`): every node the materialized
+/// declaration carries, in declaration order, without run state. The node
+/// shape is [`GraphNode`], the same one `proc:graph` uses, so a client can
+/// render a model's flow before a run exists and merge a run's state and
+/// approvers onto it by `nid`. Container packages' inline acts appear as the
+/// kernel-materialized virtual nodes the run graph will carry.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct ModelGraph {
+    /// The model id (`ModelInfo.id`).
+    pub id: String,
+    /// The model name.
+    pub name: String,
+    pub nodes: Vec<GraphNode>,
 }
 
 /// The run's graph (`proc:graph`): the durable (materialized) model expanded

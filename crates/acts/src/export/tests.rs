@@ -476,6 +476,121 @@ async fn export_manager_model_get_tree() {
     );
 }
 
+/// `model:graph` answers the declared workflow, branches and steps without
+/// run state, with the same `GraphNode` shape `proc:graph` uses.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn export_manager_model_graph_lists_declared_nodes() {
+    let engine = Engine::builder().start().await.unwrap();
+    let manager = engine.executor(&crate::Principal::unrestricted());
+    let model = Workflow::new()
+        .with_id("graph-declared")
+        .with_name("Graph Declared")
+        .with_step(|step| {
+            step.with_id("s1")
+                .with_name("first")
+                .with_var("token", 7)
+                .with_branch(|branch| {
+                    branch
+                        .with_id("b1")
+                        .with_name("left")
+                        .with_if("true")
+                        .with_step(|inner| {
+                            inner
+                                .with_id("inner")
+                                .with_uses("acts.core.msg", Vars::new())
+                        })
+                })
+        })
+        .with_step(|step| step.with_id("s2").with_name("second"));
+    manager.model().deploy(&model, None).await.unwrap();
+
+    let graph = manager.model().graph(&model.id).await.unwrap();
+    assert_eq!(graph.id, "graph-declared");
+    assert_eq!(graph.name, "Graph Declared");
+    assert_eq!(
+        graph
+            .nodes
+            .iter()
+            .map(|node| (node.nid.as_str(), node.kind.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("$", "workflow"),
+            ("s1", "step"),
+            ("b1", "branch"),
+            ("inner", "step"),
+            ("s2", "step"),
+        ]
+    );
+    assert_eq!(
+        graph
+            .nodes
+            .iter()
+            .map(|node| node.parent.as_deref())
+            .collect::<Vec<_>>(),
+        vec![None, Some("$"), Some("s1"), Some("b1"), Some("$")]
+    );
+    assert_eq!(
+        graph
+            .nodes
+            .iter()
+            .map(|node| node.order)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 4]
+    );
+    assert_eq!(graph.nodes[1].vars[0].name, "token");
+    assert_eq!(graph.nodes[1].vars[0].value, json!(7));
+    assert_eq!(graph.nodes[3].uses.as_deref(), Some("acts.core.msg"));
+    for node in &graph.nodes {
+        assert!(!node.r#virtual);
+        assert!(node.tid.is_none());
+        assert!(node.parent_tid.is_none());
+        assert!(node.state.is_none());
+        assert!(node.generation.is_none());
+        assert!(node.messages.is_empty());
+    }
+
+    // Container inline acts appear as the kernel-materialized virtual nodes
+    // with the ids the run's messages will carry.
+    let container = Workflow::new()
+        .with_id("container-graph")
+        .with_step(|step| {
+            step.with_id("box").with_uses(
+                "acts.core.block",
+                Vars::new().with("mode", "sequence").with(
+                    "steps",
+                    vec![
+                        crate::model::Step::new()
+                            .with_id("inline")
+                            .with_uses("acts.core.msg", Vars::new()),
+                    ],
+                ),
+            )
+        });
+    manager.model().deploy(&container, None).await.unwrap();
+    let graph = manager.model().graph(&container.id).await.unwrap();
+    let branch = graph
+        .nodes
+        .iter()
+        .find(|node| node.nid == "box#acts")
+        .expect("the materialized container branch");
+    assert_eq!(branch.kind, "branch");
+    assert!(branch.r#virtual);
+    assert_eq!(branch.parent.as_deref(), Some("box"));
+    let inline = graph
+        .nodes
+        .iter()
+        .find(|node| node.nid == "inline")
+        .expect("the inline act");
+    assert_eq!(inline.parent.as_deref(), Some("box#acts"));
+
+    assert!(matches!(
+        manager.model().graph("no-such-model").await,
+        Err(crate::ActError::NotFound(_))
+    ));
+    engine.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn export_manager_model_remove() {

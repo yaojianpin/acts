@@ -1,5 +1,5 @@
 use crate::{
-    ActionResult, Message, MessageOptions, Vars,
+    ActionResult, Message, MessageOptions, PingRequest, PingResponse, Vars,
     acts_service_client::*,
     model::{self, Package},
 };
@@ -261,6 +261,29 @@ impl ActsChannel {
         Ok(ret.data.unwrap_or(false))
     }
 
+    /// Probe the server (`Ping` RPC): answers pong, the server's engine
+    /// version and its clock. The channel reconnects on the next call after
+    /// the server restarts, so a reconnect loop polls this until it succeeds
+    /// and then re-subscribes with the same client id (the persisted channel
+    /// resumes its backlog). An expired access token is refreshed when a
+    /// refresh token is in hand.
+    pub async fn ping(&mut self) -> Result<PingResponse, Status> {
+        match self.client.ping(PingRequest {}).await {
+            Ok(response) => Ok(response.into_inner()),
+            Err(status) if status.code() == Code::Unauthenticated && self.session.is_some() => {
+                self.refresh().await.map_err(|err| {
+                    if err.code() == Code::Unauthenticated {
+                        err
+                    } else {
+                        status.clone()
+                    }
+                })?;
+                Ok(self.client.ping(PingRequest {}).await?.into_inner())
+            }
+            Err(status) => Err(status),
+        }
+    }
+
     /// Subscribe to the server messages matching `options`; decoded messages
     /// are handed to `on_message` in arrival order.
     ///
@@ -286,6 +309,16 @@ impl ActsChannel {
         }
         self.on_message(&mut client, client_id, on_message, on_error, options)
             .await
+    }
+
+    /// One model's declared node graph (`model:graph`): workflow, branch and
+    /// step nodes (container inline acts included, flagged virtual) in
+    /// declaration order.
+    pub async fn model_graph(
+        &mut self,
+        id: &str,
+    ) -> Result<ActionResult<model::ModelGraph>, Status> {
+        self.send("model:graph", Vars::new().with("id", id)).await
     }
 
     pub async fn deploy(

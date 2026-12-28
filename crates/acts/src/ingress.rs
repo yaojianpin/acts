@@ -262,6 +262,7 @@ const AUTH_ACTIONS: &[&str] = &["acl:login", "acl:refresh"];
 const SMALL_ACTIONS: &[&str] = &[
     "model:ls",
     "model:get",
+    "model:graph",
     "model:rm",
     "pack:ls",
     "pack:get",
@@ -278,6 +279,7 @@ const SMALL_ACTIONS: &[&str] = &[
     "snap:ls",
     "msg:sub",
     "msg:unsub",
+    "ping",
     "acl:whoami",
     "acl:getuser",
     "acl:users",

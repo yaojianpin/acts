@@ -16,7 +16,7 @@ mod tests;
 pub use branch::Branch;
 pub use catch::Catch;
 pub use info::{
-    EventInfo, GraphMessage, GraphNode, MessageInfo, ModelInfo, PackageInfo, ProcInfo,
+    EventInfo, GraphMessage, GraphNode, MessageInfo, ModelGraph, ModelInfo, PackageInfo, ProcInfo,
     ProcessGraph, TaskInfo,
 };
 pub use join::{DECIDE_PACKAGE, JoinRule, PartialThreshold};

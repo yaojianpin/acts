@@ -168,7 +168,10 @@ pub enum CandidateExpr {
 - `Relation`：命名字符串（`department_of`、`manager_of`、…）或
   `{ "rel": "resource", "value": "department_of" }` 的部署自定义形式。
 - `VarType`：`user`（默认）、`users`、`role`、`group`、`project`、
-  `department`、`unit`。
+  `department`、`unit`。`ResourceRef` 的资源类型为 `project`、`department`、
+  `unit`、`team`；`team` 可用于 `owners_of` 表达式，由业务系统解析其成员。
+- `previous_approver_nth { back }`：`back: 0` 与 `previous_approver` 等价，
+  `back: 1` 再往前一次决策。
 
 文档中的三个例子：
 

@@ -290,8 +290,8 @@ impl Sys {
                     Duty::Deputy | Duty::Custom(_) => Vec::new(),
                 }
             }
-            // No projects in this model.
-            ResourceRef::Project { .. } => Vec::new(),
+            // No projects or teams in this model.
+            ResourceRef::Project { .. } | ResourceRef::Team { .. } => Vec::new(),
         }
     }
 

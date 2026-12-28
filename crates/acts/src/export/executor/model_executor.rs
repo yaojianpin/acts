@@ -1,6 +1,6 @@
 use crate::{
-    ModelInfo, Principal, Result, Workflow, query::Query, scheduler::Runtime, store::PageData,
-    store::Store,
+    ModelGraph, ModelInfo, Principal, Result, Workflow, query::Query, scheduler::Runtime,
+    store::PageData, store::Store,
 };
 use serde_json::Value as JsonValue;
 use std::sync::Arc;
@@ -10,6 +10,8 @@ use tracing::instrument;
 pub(crate) const LS: &str = "model:ls";
 /// `model:get` — read one deployed model.
 pub(crate) const GET: &str = "model:get";
+/// `model:graph` — read a deployed model's declared node graph.
+pub(crate) const GRAPH: &str = "model:graph";
 /// `model:deploy` — write a model (and its triggers) into the catalogue.
 pub(crate) const DEPLOY: &str = "model:deploy";
 /// `model:rm` — delete a model and its triggers.
@@ -77,6 +79,22 @@ impl ModelExecutor {
         }
 
         Ok(model)
+    }
+
+    /// The model's declared graph (`model:graph`): its declared nodes and
+    /// kinds (workflow, branch, step — container inline acts included as the
+    /// virtual wrappers the run graph carries), in declaration order and
+    /// without run state. The node shape is the same `GraphNode` `proc:graph`
+    /// answers, so a client draws a model's flow before or across runs.
+    #[instrument(skip(self), fields(id = %id))]
+    pub async fn graph(&self, id: &str) -> Result<ModelGraph> {
+        self.principal.check(GRAPH)?;
+        let m =
+            self.store.models().find(id).await?.ok_or_else(|| {
+                crate::ActError::NotFound(format!("cannot find models by '{id}'"))
+            })?;
+        let model: ModelInfo = m.into();
+        crate::scheduler::model_graph(&model.workflow()?)
     }
 
     #[instrument(skip(self), fields(id = %id))]

@@ -9,8 +9,8 @@
 
 引擎认不出身份的请求——完全没带 token，或带了一个未知/过期的——一律拒绝：
 没有会话就**什么都不给**，模型/包的目录也一样。唯一不需要凭证就能到达的动作是
-`acl:login`、`acl:refresh`、`acl:logout`（凭据就在它们自己的载荷里）以及身份探测
-`acl:whoami`；其余一切都要求先登录。
+`acl:login`、`acl:refresh`、`acl:logout`（凭据就在它们自己的载荷里）、身份探测
+`acl:whoami` 以及存活探测 `ping`；其余一切都要求先登录。
 
 唯一的、写在代码里而非配置里的主动退出姿势是 `Engine::builder().disable_acl()`：
 它让所有调用者不受限——开启 ACL 之前的行为，也是测试、演示或单租户嵌入式部署用的设置。
@@ -133,6 +133,9 @@ let engine = Engine::builder().with_user_acl().start().await?;
   也会得到应答，只是 `"authenticated": false`——正因如此它可以当启动自检用。
   `workdir_root` 是该主体自己的文件系统根：它是预留字段，恒为 `null`，因为目录根是引擎的
   全局 `workdir` 设置（见[流程目录](#流程目录)）。
+- `ping` 同样不需要授权（gRPC `Ping`、HTTP `GET /api/ping`，或任意传输上的同名动作）：
+  它返回 `{pong, version, timestamp}`，客户端可定时探测以发现服务端重启以及自己的凭证
+  是否仍然有效。匿名调用者也会得到应答；无效凭证仍和其他请求一样被传输层拒绝。
 
 ## 授权
 
@@ -152,7 +155,7 @@ let engine = Engine::builder().with_user_acl().start().await?;
 
 | 分组 | 动作 |
 | --- | --- |
-| `@read` | `model:ls` `model:get` `pack:ls` `pack:get` `proc:ls` `proc:get` `task:ls` `task:get` `msg:ls` `msg:get` `evt:ls` `evt:get` `snap:ls` `msg:sub` `acl:whoami` `acl:getuser` `acl:users` |
+| `@read` | `model:ls` `model:get` `model:graph` `pack:ls` `pack:get` `proc:ls` `proc:get` `proc:graph` `task:ls` `task:get` `msg:ls` `msg:get` `evt:ls` `evt:get` `snap:ls` `msg:sub` `ping` `acl:whoami` `acl:getuser` `acl:users` |
 | `@deploy` | `model:deploy` `pack:publish` `snap:add` `snap:rm` |
 | `@execute` | `proc:start` `proc:start_from_model` `evt:start` `act:push` `act:remove` `act:submit` `act:complete` `act:abort` `act:cancel` `act:back` `act:skip` `act:error` `msg:ack` |
 | `@write` | `model:rm` `pack:rm` `msg:rm` `msg:redo` `msg:redo_all` `msg:clear` `msg:unsub` `snap:reply` `acl:setuser` `acl:deluser` `acl:logout_user` `acl:disable_user` `acl:enable_user` `ext:register_var` `ext:register_function`，另有 `acl:login` `acl:refresh` `acl:logout`（这三个本就不需要授权） |

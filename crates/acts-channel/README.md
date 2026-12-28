@@ -37,11 +37,49 @@ if let Err(err) = sub.wait().await {
 }
 ```
 
+The channel's tonic connection reconnects on the next request after a server
+restart; an open `OnMessage` stream ends with the old server, so reconnect by
+polling `ping()` and subscribing again with the same client id (the server
+resumes the persisted channel's backlog):
+
+```rust,ignore
+loop {
+    match client.ping().await {
+        Ok(_) => {
+            let sub = client
+                .subscribe("my-client", handler, on_error, &ActsOptions::default())
+                .await?;
+            if let Err(err) = sub.wait().await {
+                eprintln!("subscription ended ({err}); reconnecting");
+            }
+        }
+        Err(err) => {
+            eprintln!("server unavailable ({err}); retrying");
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+}
+```
+
 ### Actions
 
 ```rust,ignore
+// connect and log in with a user name and password
+let mut client = ActsChannel::connect_with_password(
+    "http://127.0.0.1:10080",
+    "alice",
+    "s3cret",
+)
+.await?;
+
 // deploy a model
 client.deploy(yml_str, Some("model-id")).await?;
+
+// read a model's declared node graph (workflow/branch/step)
+let graph = client.model_graph("model-id").await?.data;
+
+// probe the server and its credential
+let pong = client.ping().await?;
 
 // start a process
 client.submit("pid", "tid", vars).await?;
@@ -66,6 +104,7 @@ the wire depend on:
 ```protobuf
 service ActsService {
   rpc Send(Message) returns (Message) {}
+  rpc Ping(PingRequest) returns (PingResponse) {}
   rpc OnMessage(MessageOptions) returns (stream Message) {}
 }
 ```
