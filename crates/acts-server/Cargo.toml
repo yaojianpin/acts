@@ -1,82 +1,99 @@
 [package]
-authors.workspace = true
-description = "A simple, fast, tiny acts workflow server"
-keywords = ["workflow", "acts", "server"]
-edition.workspace = true
-license.workspace = true
 name = "acts-server"
-repository.workspace = true
-homepage = "https://github.com/yaojianpin/acts"
 version.workspace = true
+authors.workspace = true
+edition.workspace = true
 rust-version.workspace = true
+description = "A simple, fast, tiny acts workflow server"
+homepage = "https://github.com/yaojianpin/acts"
+repository.workspace = true
+license.workspace = true
+keywords = ["acts", "server", "workflow"]
+
+[features]
+default = []
 
 [dependencies]
-anyhow = { workspace = true }
 # the shipped user registry (`acts::acl::user`), the secure-variable
 # registry (`acts::snap`) and the assignment surface (`assign`): `[acl]`
 # config, the login/session face, the `snap:*` actions and the
 # `act:transfer`/`act:delegate`/`act:undelegate`/`act:remind` actions run on
 # them
-acts = { workspace = true, features = [
+acts = {
+  workspace = true,
+  features = [
     "acl",
+    "assign",
     "delivery",
     "snap",
-    "assign",
     "ui",
-] }
-serde = { workspace = true }
-serde_json = { workspace = true }
-time = { version = "0.3.36", features = ["macros"] }
-tokio = { features = ["full"], workspace = true }
-tracing = { workspace = true }
-tracing-appender = "0.2.5"
-tracing-subscriber = { features = [
-    "local-time",
-    "env-filter",
-], workspace = true }
+  ]
+}
 acts-package-http = { workspace = true }
+acts-package-javascript = { workspace = true }
+acts-package-nats = { workspace = true }
 acts-package-shell = { workspace = true }
 acts-package-state = { workspace = true }
-acts-package-nats = { workspace = true }
-acts-package-javascript = { workspace = true }
 acts-plugin-grpc = { workspace = true }
-acts-plugin-web = { workspace = true }
 acts-plugin-nats = { workspace = true }
 acts-plugin-ui = { workspace = true }
-acts-store = { workspace = true, features = [
+acts-plugin-web = { workspace = true }
+acts-store = {
+  workspace = true,
+  features = [
     "sled",
     "sqlite",
     "postgres",
     "rocksdb",
-] }
+  ]
+}
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+time = { version = "0.3.36", features = ["macros"] }
+tokio = { workspace = true, features = ["full"] }
+tracing = { workspace = true }
+tracing-appender = "0.2.5"
+tracing-subscriber = {
+  workspace = true,
+  features = [
+    "env-filter",
+    "local-time",
+  ]
+}
+
 [dev-dependencies]
 acts = { workspace = true, features = ["delivery", "test-utils", "ui"] }
 async-nats = { workspace = true }
 async-trait = { workspace = true }
 toml = { workspace = true }
 
-# the fs_hardening integration tests read back the DACL the module applied
-[target.'cfg(windows)'.dev-dependencies]
-windows-sys = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Security_Authorization",
-    "Win32_System_Threading",
-    "Win32_System_SystemServices",
-] }
-
 # filesystem hardening: an explicit safe umask on unix, an exclusive DACL
 # (the service account, SYSTEM and Administrators) on windows.
-[target.'cfg(unix)'.dependencies]
+[target."cfg(unix)".dependencies]
 libc = { workspace = true }
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = [
+
+# the fs_hardening integration tests read back the DACL the module applied
+[target."cfg(windows)".dev-dependencies]
+windows-sys = {
+  workspace = true,
+  features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
-    "Win32_System_Threading",
     "Win32_System_SystemServices",
-] }
+    "Win32_System_Threading",
+  ]
+}
 
-[features]
-default = []
+[target."cfg(windows)".dependencies]
+windows-sys = {
+  workspace = true,
+  features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+  ]
+}

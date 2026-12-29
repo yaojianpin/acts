@@ -105,6 +105,32 @@ pub struct GraphNode {
     pub messages: Vec<GraphMessage>,
 }
 
+/// One persisted subscription channel, as `msg:channels` / `msg:channel`
+/// answer it: the channel key (`{subject}/{client_id}`), the subject the
+/// delivery gate answers, the declared filters and the registration times.
+/// A channel's deliveries are gated by the subject's resource (`rn`) grants
+/// per message; `msg:unsub` removes the coverage.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct ChannelInfo {
+    /// the channel key `{subject}/{client_id}`
+    pub id: String,
+    /// the subscribing principal's subject
+    pub subject: String,
+    /// the declared filters (globs) the channel was built with
+    pub r#type: String,
+    pub state: String,
+    pub uses: String,
+    pub rn: String,
+    /// the custom option globs, as their json map text
+    pub options: String,
+    /// whether the channel required acks (delivery rows)
+    pub ack: bool,
+    pub create_time: i64,
+    /// the last registration — the stale pass sweeps rows past the horizon
+    pub update_time: i64,
+    pub timestamp: i64,
+}
+
 /// The task-level notice types the display annotates (`notice` covers an
 /// `acts.core.msg` delivery and a remind alike — a `step`'s own lifecycle
 /// records are the step itself and get no annotation).
@@ -470,30 +496,4 @@ mod tests {
         assert_eq!(back.count, 1);
         assert_eq!(back.rows.len(), 1);
     }
-}
-
-/// One persisted subscription channel, as `msg:channels` / `msg:channel`
-/// answer it: the channel key (`{subject}/{client_id}`), the subject the
-/// delivery gate answers, the declared filters and the registration times.
-/// A channel's deliveries are gated by the subject's resource (`rn`) grants
-/// per message; `msg:unsub` removes the coverage.
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct ChannelInfo {
-    /// the channel key `{subject}/{client_id}`
-    pub id: String,
-    /// the subscribing principal's subject
-    pub subject: String,
-    /// the declared filters (globs) the channel was built with
-    pub r#type: String,
-    pub state: String,
-    pub uses: String,
-    pub rn: String,
-    /// the custom option globs, as their json map text
-    pub options: String,
-    /// whether the channel required acks (delivery rows)
-    pub ack: bool,
-    pub create_time: i64,
-    /// the last registration — the stale pass sweeps rows past the horizon
-    pub update_time: i64,
-    pub timestamp: i64,
 }
