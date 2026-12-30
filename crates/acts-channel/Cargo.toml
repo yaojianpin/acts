@@ -1,27 +1,26 @@
 [package]
 name = "acts-channel"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 description = "acts client channel for acts-server"
 documentation = "https://github.com/yaojianpin/acts"
-keywords = ["workflow-channel"]
-version.workspace = true
-rust-version.workspace = true
-authors.workspace = true
-license.workspace = true
 repository.workspace = true
-edition.workspace = true
+license.workspace = true
+keywords = ["workflow-channel"]
 
 [dependencies]
-parking_lot = { workspace = true }
 acts-proto = { workspace = true }
 anyhow = { workspace = true }
-serde = { features = ["derive"], workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-serde_yaml = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true, features = ["net"] }
 # `transport` carries the `server` + `channel` features the client and its test
 # harness use (`tonic::transport::{Channel, Endpoint, Server}`).
-tonic = { features = ["transport"], workspace = true }
-tokio = { workspace = true }
-tokio-stream = { features = ["net"], workspace = true }
+tonic = { workspace = true, features = ["transport"] }
 
 [dev-dependencies]
 # `acl` brings the store-backed user registry and `snap` the secure-variable
@@ -30,9 +29,9 @@ tokio-stream = { features = ["net"], workspace = true }
 # `snap:*` actions against a real engine. `delivery` is the server-side
 # subscription surface the client's ack flows exercise; `assign` is the
 # assignment surface the transfer/delegate cases drive against a real engine.
-acts = { workspace = true, features = ["delivery", "ui", "acl", "snap", "assign"] }
-futures = { workspace = true }
+acts = { workspace = true, features = ["acl", "assign", "delivery", "snap", "ui"] }
 # The tests boot the server the way `acts-server` boots it — the shipped engine
 # with the shipped gRPC plugin — so the client is exercised against the server
 # it talks to in production rather than a second implementation of it.
 acts-plugin-grpc = { workspace = true }
+futures = { workspace = true }

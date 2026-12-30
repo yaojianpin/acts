@@ -19,16 +19,7 @@ default = []
 # config, the login/session face, the `snap:*` actions and the
 # `act:transfer`/`act:delegate`/`act:undelegate`/`act:remind` actions run on
 # them
-acts = {
-  workspace = true,
-  features = [
-    "acl",
-    "assign",
-    "delivery",
-    "snap",
-    "ui",
-  ]
-}
+acts = { workspace = true, features = ["acl", "assign", "delivery", "snap", "ui"] }
 acts-package-http = { workspace = true }
 acts-package-javascript = { workspace = true }
 acts-package-nats = { workspace = true }
@@ -38,15 +29,7 @@ acts-plugin-grpc = { workspace = true }
 acts-plugin-nats = { workspace = true }
 acts-plugin-ui = { workspace = true }
 acts-plugin-web = { workspace = true }
-acts-store = {
-  workspace = true,
-  features = [
-    "sled",
-    "sqlite",
-    "postgres",
-    "rocksdb",
-  ]
-}
+acts-store = { workspace = true, features = ["sled", "sqlite", "postgres", "rocksdb"] }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -54,13 +37,7 @@ time = { version = "0.3.36", features = ["macros"] }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 tracing-appender = "0.2.5"
-tracing-subscriber = {
-  workspace = true,
-  features = [
-    "env-filter",
-    "local-time",
-  ]
-}
+tracing-subscriber = { workspace = true, features = ["env-filter", "local-time"] }
 
 [dev-dependencies]
 acts = { workspace = true, features = ["delivery", "test-utils", "ui"] }

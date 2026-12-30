@@ -1,29 +1,42 @@
 [package]
-authors.workspace = true
-description = "storage contracts and backends (in-memory, SeaORM SQL, schema-to-KV sled/rocksdb, sharding) for the acts workflow engine"
-keywords = ["workflow", "store"]
-edition.workspace = true
-license.workspace = true
 name = "acts-store"
-repository.workspace = true
-homepage = "https://github.com/yaojianpin/acts"
 version.workspace = true
+authors.workspace = true
+edition.workspace = true
 rust-version.workspace = true
+description = "storage contracts and backends (in-memory, SeaORM SQL, schema-to-KV sled/rocksdb, sharding) for the acts workflow engine"
+homepage = "https://github.com/yaojianpin/acts"
+repository.workspace = true
+license.workspace = true
+keywords = ["store", "workflow"]
 include = ["src/**/*", "LICENSE"]
+
+[features]
+default = ["memory"]
+memory = []
+postgres = [
+  "dep:sea-orm",
+  "sea-orm/sqlx-postgres",
+]
+rocksdb = ["dep:rocksdb"]
+sled = ["dep:sled"]
+sqlite = [
+  "dep:sea-orm",
+  "sea-orm/sqlx-sqlite",
+]
 
 [dependencies]
 async-trait = { workspace = true }
 futures = { workspace = true }
-jsonschema = { workspace = true }
 parking_lot = { workspace = true }
 rocksdb = { workspace = true, optional = true }
 sea-orm = { workspace = true, optional = true }
-serde = { features = ["derive"], workspace = true }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-strum = { features = ["derive"], workspace = true }
 sled = { version = "0.34", optional = true }
+strum = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
-tokio = { features = ["rt", "sync"], workspace = true }
+tokio = { workspace = true, features = ["rt", "sync"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 xxhash-rust = { workspace = true }
@@ -35,24 +48,13 @@ acts = { workspace = true, features = ["delivery"] }
 nanoid = { workspace = true }
 serde_json = { workspace = true }
 serial_test = { workspace = true }
-tokio = { features = [
+tokio = {
+  workspace = true,
+  features = [
     "macros",
     "rt-multi-thread",
     "sync",
     "time",
-], workspace = true }
-tracing-subscriber = { features = ["env-filter"], workspace = true }
-
-[features]
-default = ["memory"]
-memory = []
-postgres = [
-    "dep:sea-orm",
-    "sea-orm/sqlx-postgres",
-]
-rocksdb = ["dep:rocksdb"]
-sled = ["dep:sled"]
-sqlite = [
-    "dep:sea-orm",
-    "sea-orm/sqlx-sqlite",
-]
+  ]
+}
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
