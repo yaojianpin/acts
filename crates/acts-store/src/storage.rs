@@ -884,7 +884,7 @@ pub(crate) fn evaluate_find_matching(
     Ok(None)
 }
 
-fn validate_filter(filter: Option<&Filter>) -> Result<()> {
+pub(crate) fn validate_filter(filter: Option<&Filter>) -> Result<()> {
     if let Some(filter) = filter {
         validate_filter_node(filter)?;
     }

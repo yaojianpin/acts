@@ -37,6 +37,7 @@ sysinfo = { workspace = true }
 acts-expr = { features = ["json", "regex"], workspace = true }
 serde = { features = ["derive", "rc"], workspace = true }
 serde_json = { workspace = true }
+serde_repr = { workspace = true }
 serde_yaml = { workspace = true }
 strum = { features = ["derive"], workspace = true }
 sha2 = { workspace = true }

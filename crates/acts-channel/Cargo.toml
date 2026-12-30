@@ -35,3 +35,4 @@ acts = { workspace = true, features = ["acl", "assign", "delivery", "snap", "ui"
 # it talks to in production rather than a second implementation of it.
 acts-plugin-grpc = { workspace = true }
 futures = { workspace = true }
+serde_yaml = { workspace = true }
