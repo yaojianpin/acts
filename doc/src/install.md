@@ -10,9 +10,9 @@
 cargo add acts
 ```
 
-从源码构建需要 Rust 1.91 及以上版本：这是每个 crate 承诺的下限（各 manifest 中的
-`rust-version`，由工作区统一继承），也是当前依赖图本身的要求。CI 用该下限
-（`1.91.0`）和 `stable` 各构建一次，`rust-toolchain.toml` 则为本地检出选择 stable。
+从源码构建需要 Rust 1.95 及以上版本：这是每个 crate 承诺的下限（各 manifest 中的
+`rust-version`，由工作区统一继承）。CI 用该下限（`1.95.0`）和 `stable` 各构建一次，
+`rust-toolchain.toml` 则为本地检出选择 stable。
 
 ## 安装外部存储
 

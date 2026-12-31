@@ -11,19 +11,21 @@ name: stress
 # as badges and in the report, never gated against a fixed number.
 #
 # A pull request runs a 1,000-workflow performance smoke at concurrency 16 for
-# every store. The publishing shape is one 100,000-workflow baseline per store,
-# sized to the 4-vCPU runner: 4 scheduler workers (the write-behind path shares
-# that concurrency), 4 physical shards for the durable stores (memory keeps one),
-# and concurrency 16 (the measured throughput knee). The runner is CPU-bound on
+# memory, sled, RocksDB and Postgres. The publishing shape is one baseline per
+# store, sized to the 4-vCPU runner: 4 scheduler workers (the write-behind path
+# shares that concurrency), 4 physical shards for sled and RocksDB (memory and
+# Postgres keep one), and concurrency 16 (the measured throughput knee). Memory,
+# sled and RocksDB run 100,000 workflows; Postgres runs 10,000 because every
+# transition commits through one SQL database and the shared SQL write lock,
+# keeping its baseline inside the job's 3-hour cap. The runner is CPU-bound on
 # scheduler and writer work (4/4 already peaks at 354-385% of 400%), so more
 # workers, more shards, or larger counts cannot add throughput; 4 shards keep the
 # scan fan-out and RocksDB's per-database background threads matched to the
 # vCPUs. Every harness step has a hard timeout sized to that store's measured
 # baseline, so a stalled run fails the gate instead of consuming the job's
-# 3-hour cap: memory 60 minutes, sled 90, RocksDB 90. Memory keeps one store and
-# one shard, at 100,000 workflows. A manual dispatch can still request a
-# concurrency ramp (for example 16,32,64), a longer cleanup wait, or a soak; the
-# published report is the baseline run.
+# 3-hour cap: memory 60 minutes, sled 90, RocksDB 90, Postgres 120. A manual
+# dispatch can still request a concurrency ramp (for example 16,32,64), a longer
+# cleanup wait, or a soak; the published report is the baseline run.
 on:
   pull_request:
     paths:
@@ -73,6 +75,24 @@ jobs:
   stress:
     runs-on: ubuntu-latest
     timeout-minutes: 180
+
+    services:
+      # The Postgres leg runs the harness against a live SQL database, the same
+      # service `test.yml` gives the acts-store suite; leave it attached for the
+      # KV legs too, where startup costs a few seconds.
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: yao
+          POSTGRES_DB: tests
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
     strategy:
       fail-fast: false
       matrix:
@@ -97,6 +117,15 @@ jobs:
             workers: 4
             count: 100000
             timeout: 90
+          # Postgres is one SQL database (the harness rejects sharded SQL):
+          # every transition commits through the shared transaction path, so
+          # the baseline is smaller and its step earns the larger timeout.
+          - store: postgres
+            tier: baseline
+            shards: 1
+            workers: 4
+            count: 10000
+            timeout: 120
 
     steps: &stress_steps
       - uses: actions/checkout@v4
@@ -160,9 +189,15 @@ jobs:
           if [ -n "${{ matrix.workers }}" ]; then
             extra+=(--workers "${{ matrix.workers }}")
           fi
-          if [ "${{ matrix.store }}" != "memory" ]; then
-            extra+=(--store-url "$STRESS_OUTPUT/${{ matrix.store }}-${{ matrix.tier }}-store")
-          fi
+          case "${{ matrix.store }}" in
+            memory) ;;
+            postgres)
+              extra+=(--store-url "postgres://postgres:yao@localhost:5433/tests")
+              ;;
+            *)
+              extra+=(--store-url "$STRESS_OUTPUT/${{ matrix.store }}-${{ matrix.tier }}-store")
+              ;;
+          esac
           target/release/acts-example-stress \
             --count "${{ steps.plan.outputs.count }}" \
             --concurrency "${{ steps.plan.outputs.concurrency }}" \
@@ -271,7 +306,7 @@ jobs:
           mkdir -p publish
           # shellcheck source=badge.sh
           source .github/scripts/badge.sh
-          for store in memory sled rocksdb; do
+          for store in memory sled rocksdb postgres; do
             # One baseline artifact per store. A failed run has no report, so
             # the previous report and its badges stay in place and only the
             # status badge turns FAIL.

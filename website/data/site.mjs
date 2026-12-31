@@ -39,7 +39,7 @@ export const hero = {
   stats: [
     { value: "v0.26.1", label: "on crates.io" },
     { value: "Apache-2.0", label: "license" },
-    { value: "Rust 1.91", label: "MSRV · edition 2024" },
+    { value: "Rust 1.95", label: "MSRV · edition 2024" },
     { value: "5 backends", label: "memory · sled · RocksDB · SQLite · Postgres" },
   ],
   codeTabs: [
@@ -182,7 +182,7 @@ export const quickstart = {
     "Start a run: <code class=\"inline\">executor.proc().start(&amp;workflow.id, vars)</code>.",
   ],
   install: "$ cargo add acts",
-  note: "Building from source needs Rust 1.91 or newer — the floor every crate promises.",
+  note: "Building from source needs Rust 1.95 or newer — the floor every crate promises.",
   eventsCode: {
     id: "chan",
     label: "events.rs",

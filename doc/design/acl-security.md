@@ -526,7 +526,7 @@ CI 无 postgres/NATS 时:双实例语义用 sqlite 覆盖(文件锁即跨进程�
 | 配额 ε 超额(跨实例计数竞态) | 上界 = 并发登录数;依赖精确上界则需 per-user 原子计数行,收益不足 |
 | 模式 B 无广播 2 s/5 s 窗口 | 审计 10.8 接受有界窗口;广播可选关闭 |
 | Argon2id 登录延迟 ~50–150 ms/核 | 信号量限吞吐;预算表进 README |
-| 新依赖 argon2(+password-hash/blake2/subtle 传递) | workspace 单版本策略,`cargo deny check bans` 过门;MSRV 1.91 满足 |
+| 新依赖 argon2(+password-hash/blake2/subtle 传递) | workspace 单版本策略,`cargo deny check bans` 过门;MSRV 1.95 满足 |
 | `AccessControl` 外部实现者的兼容 | `resolve` 带默认实现,旧 `authenticate` 语义不变 |
 | 加索引字段必须升 version + 清库 | 0.x 约定已声明(§14);1.0 前不构成约束 |
 | GC 任务无独立 shutdown 钩子 | 随 runtime 结束消亡;循环内 sleep,无泄漏面 |

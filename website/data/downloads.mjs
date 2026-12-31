@@ -90,7 +90,7 @@ export const downloadsPage = {
   sourceSection: {
     eyebrow: "From source",
     title: "Build it yourself.",
-    lead: "Building from source needs Rust 1.91 or newer — the floor every crate promises.",
+    lead: "Building from source needs Rust 1.95 or newer — the floor every crate promises.",
     steps: [
       "git clone https://github.com/yaojianpin/acts.git",
       "cd acts",
@@ -98,5 +98,5 @@ export const downloadsPage = {
     ],
   },
 
-  requirements: ["Rust 1.91+ · edition 2024", "Apache-2.0", "Windows · macOS · Linux", "no mandatory broker"],
+  requirements: ["Rust 1.95+ · edition 2024", "Apache-2.0", "Windows · macOS · Linux", "no mandatory broker"],
 };

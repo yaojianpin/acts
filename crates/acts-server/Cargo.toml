@@ -52,25 +52,19 @@ libc = { workspace = true }
 
 # the fs_hardening integration tests read back the DACL the module applied
 [target."cfg(windows)".dev-dependencies]
-windows-sys = {
-  workspace = true,
-  features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Security_Authorization",
-    "Win32_System_SystemServices",
-    "Win32_System_Threading",
-  ]
-}
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
+] }
 
 [target."cfg(windows)".dependencies]
-windows-sys = {
-  workspace = true,
-  features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Security_Authorization",
-    "Win32_System_SystemServices",
-    "Win32_System_Threading",
-  ]
-}
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
+] }

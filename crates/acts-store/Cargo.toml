@@ -53,13 +53,5 @@ acts = { workspace = true, features = ["delivery"] }
 nanoid = { workspace = true }
 serde_json = { workspace = true }
 serial_test = { workspace = true }
-tokio = {
-  workspace = true,
-  features = [
-    "macros",
-    "rt-multi-thread",
-    "sync",
-    "time",
-  ]
-}
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }

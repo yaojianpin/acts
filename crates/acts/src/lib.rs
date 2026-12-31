@@ -61,11 +61,10 @@
 //! cargo add acts
 //! ```
 //!
-//! Building from source needs Rust 1.91 or newer: it is the floor every crate
-//! promises (`rust-version` in each manifest, inherited from the workspace) and
-//! what the current dependency graph already requires. CI builds that floor
-//! (`1.91.0`) beside `stable`, and `rust-toolchain.toml` selects the stable channel
-//! for a checkout.
+//! Building from source needs Rust 1.95 or newer: it is the floor every crate
+//! promises (`rust-version` in each manifest, inherited from the workspace). CI
+//! builds that floor (`1.95.0`) beside `stable`, and `rust-toolchain.toml`
+//! selects the stable channel for a checkout.
 //!
 //! ## Documents
 //! [`Chinese`](https://yaojianpin.github.io/acts/zh/)

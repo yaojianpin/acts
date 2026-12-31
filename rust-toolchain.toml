@@ -4,7 +4,7 @@
 #
 # This is deliberately *not* the MSRV. The floor the crates promise lives in
 # `rust-version` in Cargo.toml and has a leg of its own in
-# `.github/workflows/rust.yml` (1.88.0), because the two answer different
+# `.github/workflows/rust.yml` (1.95.0), because the two answer different
 # questions: this file says what the project develops against, that one says
 # what an installer is allowed to have.
 #
