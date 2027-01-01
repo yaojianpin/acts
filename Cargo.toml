@@ -54,12 +54,12 @@ serde_repr = "0.1"
 # SQL backend of `acts-store`: SeaORM 2.0.0-rc.38 is the pinned release line;
 # 2.0.4 raised its own floor to 1.94, and this line already shares the
 # workspace's strum 0.28 / sqlx 0.8 generation.
-sea-orm = { version = "=2.0.0-rc.38", default-features = false, features = [
+sea-orm = { version = "=2.0.4", default-features = false, features = [
     "macros",
     "with-json",
     "runtime-tokio-rustls",
 ] }
-sea-orm-migration = { version = "=2.0.0-rc.38", default-features = false, features = [
+sea-orm-migration = { version = "=2.0.4", default-features = false, features = [
     "runtime-tokio-rustls",
 ] }
 tokio-util = "0.7.18"
