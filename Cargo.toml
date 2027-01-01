@@ -98,7 +98,7 @@ jiff = "0.2"
 regex = "1.11"
 globset = { version = "0.4", default-features = false }
 nanoid = "0.5"
-parking_lot = "0.12"
+parking_lot = "0.13"
 # cron expressions; the jiff backend keeps the engine's scheduling off chrono.
 croner = { version = "4.0", default-features = false, features = ["jiff"] }
 strum = { version = "0.28", features = ["derive"] }
