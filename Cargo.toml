@@ -76,7 +76,7 @@ reqwest = { version = "0.12.18", features = ["rustls-tls", "json", "stream"] }
 # sites are untouched.
 serde_yaml = { version = "0.9.42", package = "serde_norway" }
 toml = "1.1.6"
-jsonschema = { version = "0.61.2", default-features = false }
+jsonschema = { version = "0.68.0", default-features = false }
 # logging
 tracing = "0.1"
 tracing-subscriber = "0.3"
